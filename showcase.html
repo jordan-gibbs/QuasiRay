@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#f7f2e9" />
+    <meta name="theme-color" content="#ffffff" />
     <link rel="author" href="/assets/still_life/ORBIT_CREDITS.txt" />
     <meta name="description" content="Ray tracing approximation in your browser · Orbit a kitchen still life rendered in real time with WebGPU." />
     <meta property="og:title" content="QuasiRay" />
@@ -14,27 +14,35 @@
     <meta property="og:image:width" content="1280" />
     <meta property="og:image:height" content="640" />
     <meta name="twitter:card" content="summary_large_image" />
-    <noscript><style>#loading-label { display: none; }</style></noscript>
+    <link rel="stylesheet" href="/src/showcase.css" />
     <title>QuasiRay · Ray tracing approximation in your browser</title>
   </head>
   <body>
     <main>
-      <canvas id="showcase-canvas" tabindex="0"
+      <canvas id="showcase-canvas" tabindex="0" inert
         aria-label="Kitchen still life with an apple, lime and pomegranate"
         aria-description="Drag or use the arrow keys to orbit. Scroll, pinch or use plus and minus to zoom. Double-click or press Home to reset.">
       </canvas>
-      <picture id="loading-veil" aria-hidden="true">
-        <source media="(max-aspect-ratio: 3/4)" srcset="/assets/orbit-tall.webp" />
-        <source media="(max-aspect-ratio: 6/5)" srcset="/assets/orbit-square.webp" />
-        <img src="/assets/orbit-full.webp" alt="" fetchpriority="high" />
-      </picture>
-      <header id="intro">
+      <section id="loading-veil" aria-label="Loading QuasiRay">
+        <div class="load-info">
+          <div class="load-line">
+            <span id="loading-label" role="status">Loading QuasiRay</span>
+            <span id="load-percent" aria-hidden="true"></span>
+          </div>
+          <progress id="load-progress" aria-label="Loading progress" max="100"></progress>
+          <div id="load-time">Estimating time…</div>
+          <button id="load-retry" type="button" hidden>Try again</button>
+          <noscript><style>.load-line, #load-progress, #load-time { display: none }</style>
+            Enable JavaScript to view the interactive scene.
+          </noscript>
+        </div>
+      </section>
+      <header id="intro" hidden>
         <div class="intro-copy">
           <h1>QuasiRay</h1>
           <p>Ray tracing approximation<br>in your browser</p>
           <div class="orbit-hint" role="status">
-            <span id="loading-label">Loading the 3D scene…</span>
-            <noscript>Enable JavaScript to orbit the scene.</noscript>
+            <span id="preview-note" hidden></span>
             <span class="orbit-action">
               <svg viewBox="0 0 32 22" fill="none" aria-hidden="true">
                 <path d="M12 17.4C5 16.7 1.8 14.2 1.8 11s5.7-6.5 14-6.5S30 7.2 30 11c0 3.2-4.6 5.9-12 6.4m3-3.6-3.8 3.7 4.3 3.2"

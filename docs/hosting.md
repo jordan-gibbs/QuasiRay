@@ -10,9 +10,13 @@ npm run build:demo
 npm run preview:demo
 ```
 
-Open the URL printed by Vite. The home page must show the kitchen, and the controls should appear after the models and shaders finish loading. The first download includes a 4K HDR environment. The poster is also the fallback if WebGPU cannot start.
+Open the URL printed by Vite. The white loading screen estimates the remaining time using actual download progress and shader preparation. The scene appears after GPU warmup. Dragging hides the title without recentering the camera. WebGPU errors or an unavailable adapter bring up a still preview.
 
-Upload **the contents of `dist-demo/`**, with `index.html` at the root. On a Git-connected static host use Node 24, the build command `npm ci && npm run build:demo` and the publish directory `dist-demo`. For [Cloudflare Pages direct upload](https://developers.cloudflare.com/pages/get-started/direct-upload/), zip the contents with no enclosing folder. The builder checks the [25 MiB per-file limit](https://developers.cloudflare.com/pages/platform/limits/) and the dashboard file count.
+The first build generates five self-contained GLB files and a 2K HDR environment from the full-resolution local inputs. The browser uses their exact byte counts for loading progress. Keep the generated manifest and assets together by releasing the entire build. Avoid host-side image optimization that rewrites HDR or GLB files. The lab retains the original scans and 4K environment.
+
+Upload **the contents of `dist-demo/`**, with `index.html` at the root. On a Git-connected static host use Node 24, the build command `npm ci && npm run build:demo` and the publish directory `dist-demo`.
+
+For [Cloudflare Pages direct upload](https://developers.cloudflare.com/pages/get-started/direct-upload/), run `npm run zip:demo` and upload `artifacts/quasiray-demo.zip`. The builder checks the [25 MiB per-file limit](https://developers.cloudflare.com/pages/platform/limits/) and the dashboard file count. The zip command verifies each file after extraction.
 
 ## Inside an existing site
 
@@ -32,8 +36,8 @@ Run `npm run build:lab` and serve `dist/` at the origin root. The lab uses root-
 
 ## Before sharing a URL
 
-- Confirm the title, poster and initial render on desktop and a narrow viewport. Check the still fallback on a device without WebGPU.
-- Orbit, zoom and reset. The title should fade when the camera moves.
+- Confirm the progress estimate, title and initial render on desktop and a narrow viewport. Check the still fallback on a device without WebGPU.
+- Orbit, zoom and reset. The title should disappear on the first drag without a second camera movement.
 - Check that JS is served as JavaScript, glTF files as JSON or `model/gltf+json`, and `.hdr` and `.bin` as binary data. A file opened directly from disk cannot provide the same loading environment.
 - Retain `LICENSE.txt`, `THIRD_PARTY.txt` and the credits. Cache hashed bundles for a long time only if their URLs change on each build. Keep unversioned models, textures and HTML revalidatable.
 - For a subpath, test both spellings of the URL and the parent site's homepage after copying the build.

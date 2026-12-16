@@ -48,11 +48,19 @@ if (site) {
 }
 await writeFile(index, entry);
 
-// Follow the viewer's asset references and every external glTF buffer and texture.
+// The viewer maps the lab's glTF identifiers to one embedded GLB per scan.
+const manifest = JSON.parse(await read(join(root, 'src/showcaseFiles.json')));
 const files = new Set();
-for (const source of ['showcase.html', 'src/showcaseMain.ts', 'src/scenes/kitchenOrbitScene.ts', 'src/scenes/kitchenProps.ts']) {
+for (const source of ['showcase.html', 'src/showcaseMain.ts']) {
   const text = await read(join(root, source));
   for (const match of text.matchAll(/["']\/(assets\/[\w./-]+)["']/g)) files.add(match[1]);
+}
+for (const { path, bytes } of Object.values(manifest)) {
+  const file = path.replace(/^\//, '');
+  if ((await stat(join(root, 'public', file))).size !== bytes) {
+    throw new Error('Run npm run pack:demo to regenerate ' + file);
+  }
+  files.add(file);
 }
 for (const file of files) {
   if (!file.startsWith('assets/') || file.includes('..') || file.includes('\\')) {
@@ -62,12 +70,6 @@ for (const file of files) {
   const dst = join(output, file);
   await mkdir(dirname(dst), { recursive: true });
   await copyFile(src, dst);
-  if (file.endsWith('.gltf')) {
-    const json = JSON.parse(await read(src));
-    for (const { uri } of [...(json.buffers ?? []), ...(json.images ?? [])]) {
-      if (uri && !uri.startsWith('data:')) files.add(posix.join(posix.dirname(file), decodeURIComponent(uri)));
-    }
-  }
 }
 
 await includeNotices(output, 'public/assets/still_life/ORBIT_CREDITS.txt');
@@ -90,6 +92,7 @@ for (const name of ['index.html', ...(await readdir(join(output, 'assets')))
   // JavaScript builds runtime paths by prefixing /assets/... with the same base.
   const normalized = source.replaceAll(base + 'assets/', '/assets/');
   for (const [, asset] of normalized.matchAll(/["']\/(assets\/[\w./-]+)["']/g)) {
+    if (asset.endsWith('.gltf') && manifest[posix.basename(asset)]) continue;
     if (!(await stat(join(output, asset))).isFile()) throw new Error('Missing ' + asset);
   }
 }

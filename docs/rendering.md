@@ -16,6 +16,12 @@ The Gaussian samples come from the input mesh. A scan, training pass or saved sp
 
 The [SDK](../src/sdk/QuasiRayRenderer.ts), [kitchen](../src/showcaseMain.ts) and [lab](../src/main.ts) share the same hybrid engine, material pass, jitter and display pipeline. [Shared defaults](../src/pipelines/hybridSettings.ts) keep their starting settings aligned. The kitchen disables caustics and extra glass samples for its opaque subject. The lab also has comparison modes and scene-specific controls. Match lighting, camera, exposure, material preparation and quality before comparing images between the three.
 
+## Loading a scene without spoiling the first frame
+
+The [kitchen packer](../scripts/pack-kitchen.mjs) leaves the four foreground base-color images intact, reduces supporting maps and embeds each scan in one GLB. It averages linear radiance before encoding the smaller environment so a bright window retains its energy. The lab keeps the original sources. For close inspections of a sharp environment reflection, try the full HDRI before changing the shader.
+
+[ShowcaseLoad](../src/showcaseLoad.ts) counts bytes while five models and the environment download. The renderer compiles pipelines concurrently. Finishing a download does not mean an interactive frame is ready. The demo waits for decoding, scene upload and several warmup frames. A one-time queue fence keeps the initial exposure transition out of view. Adding that same wait inside every animation frame would force the CPU to idle behind the GPU.
+
 ## Lessons from camera motion
 
 **Give diffuse lighting and reflections different histories.** Repeatedly resampling an already converged diffuse field can make broad reflections drift. QuasiRay can hold that field stable while continuing to shade the camera-dependent view. Moving a light, blocker or participating particle can invalidate the assumption. For a light drag, use `notifyLightGliding()` as it moves and `notifyLightChanged()` at release.

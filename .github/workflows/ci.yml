@@ -23,6 +23,7 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run check
+      - run: node scripts/zip-demo.mjs
       - run: npm run build:demo -- --mount quasiray
         env:
           SITE_ORIGIN: https://jordangibbs.xyz

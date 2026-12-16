@@ -5,6 +5,7 @@ import { applyFruitFinish } from './fruitFinish';
 import { applyCarvedWoodFinish } from './bowlFinish';
 
 const gltfLoader = new GLTFLoader();
+export type KitchenLoader = Pick<GLTFLoader, 'loadAsync'>;
 
 interface ScanFinish {
   waxVariation?: number;
@@ -128,8 +129,8 @@ export function preparePhotoscanModel(
  * Measure the transformed vertices after tilting the scan. A transformed
  * box corner can be several millimeters below the lowest point of a fruit.
  */
-export async function loadStillLifeProp(opts: StillLifePropOpts): Promise<THREE.Group> {
-  const gltf = await gltfLoader.loadAsync(opts.url);
+export async function loadStillLifeProp(opts: StillLifePropOpts, loader: KitchenLoader = gltfLoader): Promise<THREE.Group> {
+  const gltf = await loader.loadAsync(opts.url);
   const model = gltf.scene;
   model.name = `${opts.name}-mesh`;
   preparePhotoscanModel(model, opts);
@@ -159,8 +160,8 @@ export async function loadStillLifeProp(opts: StillLifePropOpts): Promise<THREE.
  * Loads the 4K planked farmhouse wooden table (`wooden_table_02`) and aligns its flat tabletop
  * surface to exact Y = 0.0000 so every still-life prop rests directly on the wood planks.
  */
-export async function loadKitchenWoodenTable(scale: number, assetRoot = ''): Promise<THREE.Group> {
-  const gltf = await gltfLoader.loadAsync(assetRoot + '/assets/still_life/wooden_table_02/wooden_table_02_4k.gltf');
+export async function loadKitchenWoodenTable(scale: number, assetRoot = '', loader: KitchenLoader = gltfLoader): Promise<THREE.Group> {
+  const gltf = await loader.loadAsync(assetRoot + '/assets/still_life/wooden_table_02/wooden_table_02_4k.gltf');
   const model = gltf.scene;
   model.name = 'wooden-table-mesh';
   preparePhotoscanModel(model, {

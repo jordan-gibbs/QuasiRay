@@ -1,9 +1,8 @@
-import './showcase.css';
+import { ShowcaseLoad } from './showcaseLoad';
 import * as THREE from 'three/webgpu';
 import { hybridDefaults, tierSettings } from './pipelines/hybridSettings';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 
-import { loadKitchenOrbitScene } from './scenes/kitchenOrbitScene';
 import { buildGaussianProxyFromScene } from './proxy/meshToGaussianProxy';
 import { HybridGaussianPtEngine, HybridPtSettings, UpscaleMode } from './experiments/hybridGaussianPtEngine';
 import { registerGpuUpscalerDevice } from './experiments/gpuTextureUpscaler';
@@ -13,19 +12,46 @@ import { LabPipelines } from './pipelines/labPipelines';
 
 const canvas = document.getElementById('showcase-canvas') as HTMLCanvasElement;
 const intro = document.getElementById('intro')!;
-const loadingVeil = document.getElementById('loading-veil') as HTMLPictureElement;
-const loadingLabel = document.getElementById('loading-label') as HTMLSpanElement;
+const loadingVeil = document.getElementById('loading-veil')!;
+const assetRoot = import.meta.env.BASE_URL.replace(/\/$/, '');
+const loading = new ShowcaseLoad();
+
+async function showPreview(message: string) {
+  loading.stop();
+  const note = document.getElementById('preview-note')!;
+  const image = new Image();
+  image.id = 'still-preview';
+  image.alt = canvas.getAttribute('aria-label') || '';
+  const ratio = window.innerWidth / window.innerHeight;
+  image.src = assetRoot + (ratio <= 0.75 ? '/assets/orbit-tall.webp' :
+    ratio <= 1.2 ? '/assets/orbit-square.webp' : '/assets/orbit-full.webp');
+  try {
+    await image.decode();
+    canvas.replaceWith(image);
+    document.querySelector<HTMLElement>('.orbit-action')!.hidden = true;
+    note.textContent = message;
+    note.hidden = false;
+    intro.hidden = false;
+    loadingVeil.hidden = true;
+  } catch {
+    document.getElementById('loading-label')!.textContent = 'Could not load the scene';
+    document.getElementById('load-progress')!.hidden = true;
+    document.getElementById('load-percent')!.hidden = true;
+    document.getElementById('load-time')!.textContent = '';
+    const retry = document.getElementById('load-retry')!;
+    retry.hidden = false;
+    retry.onclick = () => window.location.reload();
+  }
+}
 
 async function bootShowcase(): Promise<void> {
   if (!navigator.gpu) {
-    loadingLabel.textContent = 'Still preview. Enable WebGPU to orbit.';
-    return;
+    return showPreview('Still preview. Enable WebGPU to orbit.');
   }
 
   const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
   if (!adapter) {
-    loadingLabel.textContent = "Still preview. WebGPU is unavailable on this device.";
-    return;
+    return showPreview('Still preview. WebGPU is unavailable on this device.');
   }
 
   const adapterInfo: any = (adapter as any)?.info ?? (await (adapter as any)?.requestAdapterInfo?.());
@@ -45,6 +71,10 @@ async function bootShowcase(): Promise<void> {
   renderer.toneMappingExposure = 1.0;
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.shadowMap.enabled = true;
+  // Decoding and shader compilation can run during the same transfer.
+  const kitchen = loading.kitchen(assetRoot);
+  // Observe early network errors while the renderer initializes.
+  void kitchen.catch(() => {});
   await renderer.init();
 
   const device: GPUDevice = (renderer.backend as any).device;
@@ -112,16 +142,11 @@ async function bootShowcase(): Promise<void> {
   }
   resize(true);
 
-  const assetRoot = import.meta.env.BASE_URL.replace(/\/$/, '');
-  const [sceneHandle, hdriBuf] = await Promise.all([
-    loadKitchenOrbitScene(assetRoot),
-    fetch(assetRoot + '/assets/studio_country_hall_4k.hdr').then(r => {
-      if (!r.ok) throw new Error(`Kitchen HDRI failed to load (${r.status})`);
-      return r.arrayBuffer();
-    }),
-    hybridEngine.ready,
+  const [{ scene: sceneHandle, lighting: hdriBuf }] = await Promise.all([
+    kitchen,
+    hybridEngine.ready.then(() => loading.gpuReady()),
   ]);
-  loadingLabel.textContent = 'Lighting the kitchen…';
+  loading.preparingFrame();
   const hdri = parseRadianceHDR(hdriBuf, 'Studio Country Hall', Math.PI / 2);
   hybridEngine.setHdriEnv(hdri);
   sceneHandle.scene.environment = createThreeEnvTextureFromHdri(hdri);
@@ -149,16 +174,15 @@ async function bootShowcase(): Promise<void> {
   controls.maxPolarAngle = Math.PI * 0.48;
   controls.target.set(...preset.target);
 
-  // Shift the lens for the title, keeping the orbit pivot on the fruit.
+  // The opening composition is also the orbit composition. Only a change
+  // in aspect ratio may move the framing, never a change to the title.
   // The hybrid pipeline uses view offsets itself for subpixel sampling.
-  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
   const openingOffset = new THREE.Vector3(...preset.position).sub(controls.target);
   const initialPosition = new THREE.Vector3();
   const planeHeight = 2 * Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5));
   let aspect = 0;
   let fit = 1;
   let introVisible = true;
-  let introMix = 1;
 
   function composeView() {
     const previousFit = fit;
@@ -170,12 +194,11 @@ async function bootShowcase(): Promise<void> {
       camera.position.sub(controls.target).multiplyScalar(fit / previousFit).add(controls.target);
     }
     controls.maxDistance = 2 * Math.sqrt(fit);
-    const shift = THREE.MathUtils.smoothstep(introMix, 0, 1) * planeHeight;
-    const height = preset.target[1] + (stacked ? 0.115 * shift * openingOffset.length() * fit : 0);
+    const height = preset.target[1] + (stacked ? 0.115 * planeHeight * openingOffset.length() * fit : 0);
     camera.position.y += height - controls.target.y;
     controls.target.y = height;
     camera.aspect = aspect;
-    camera.filmOffset = stacked ? 0 : -0.178 * shift * aspect * camera.getFilmWidth();
+    camera.filmOffset = stacked ? 0 : -0.178 * planeHeight * aspect * camera.getFilmWidth();
     camera.updateProjectionMatrix();
     if (introVisible) initialPosition.copy(camera.position);
   }
@@ -188,8 +211,7 @@ async function bootShowcase(): Promise<void> {
     controls.target.set(...preset.target);
     camera.position.copy(controls.target).addScaledVector(openingOffset, fit);
     introVisible = true;
-    introMix = 1;
-    intro.classList.remove('hidden');
+    intro.hidden = false;
     composeView();
     controls.update();
     hybridSettings.afSnapImmediate = true;
@@ -213,7 +235,15 @@ async function bootShowcase(): Promise<void> {
   });
 
   let lastTime = performance.now();
-  let firstFrameDone = false;
+  // Warm up exposure and the temporal buffers behind the opaque white veil.
+  // The fence is one-shot and never blocks an interactive frame.
+  let warmupFrames = 5;
+  function reveal() {
+    loading.complete();
+    canvas.inert = false;
+    loadingVeil.hidden = true;
+    lastTime = performance.now();
+  }
   function animate(now: number) {
     const dtMs = Math.min(50, Math.max(0.5, now - lastTime));
     lastTime = now;
@@ -224,11 +254,7 @@ async function bootShowcase(): Promise<void> {
     // movement all take effect immediately, including over the text.
     if (introVisible && camera.position.distanceToSquared(initialPosition) > 1e-10) {
       introVisible = false;
-      intro.classList.add('hidden');
-    }
-    if (!introVisible && introMix > 0) {
-      introMix = reducedMotion.matches ? 0 : Math.max(0, introMix - dtMs / 380);
-      composeView();
+      intro.hidden = true;
     }
     hybridSettings.dofFocusDist = controls.getDistance();
     pipelines.setViewParams('live', 0.5, 1.0, 1.0);
@@ -239,9 +265,8 @@ async function bootShowcase(): Promise<void> {
       hybridEngine.isCameraMoving(), true
     );
     if (govRes.tierChanged) applyTier(govRes.config, govRes.dprChanged);
-    if (!firstFrameDone) {
-      firstFrameDone = true;
-      loadingVeil.classList.add('done');
+    if (warmupFrames > 0 && --warmupFrames === 0) {
+      void device.queue.onSubmittedWorkDone().then(reveal, () => showPreview('Still preview. Reload to retry.'));
     }
     requestAnimationFrame(animate);
   }
@@ -250,5 +275,5 @@ async function bootShowcase(): Promise<void> {
 
 bootShowcase().catch(err => {
   console.error('[QuasiRay]', err);
-  loadingLabel.textContent = 'Still preview. Reload to try the interactive scene again.';
+  void showPreview('Still preview. Reload to try the interactive scene again.');
 });

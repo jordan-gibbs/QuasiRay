@@ -18,9 +18,29 @@ test('all scene assets are present using the exact on-disk case', async () => {
     }
   }
   for (const file of assets) {
-    if (/\.(gltf|hdr)$/.test(file)) assert(references.has(file), 'Unreferenced ' + file);
+    if (!file.startsWith('assets/orbit/') && /\.(gltf|hdr)$/.test(file)) assert(references.has(file), 'Unreferenced ' + file);
   }
   assert(references.size > 0);
+});
+
+test('the download progress manifest matches the packed HDR and self-contained GLBs', async () => {
+  const manifest = JSON.parse(await read('src/showcaseFiles.json'));
+  assert.equal(Object.keys(manifest).length, 6);
+  for (const [key, { path, bytes }] of Object.entries(manifest)) {
+    assert(assets.has(path.slice(1)), path);
+    const data = await readFile('public' + path);
+    assert.equal(data.length, bytes, key);
+    if (key === 'lighting') {
+      assert(data.subarray(0, 10).toString().startsWith('#?RADIANCE'));
+      continue;
+    }
+    assert.equal(data.toString('ascii', 0, 4), 'glTF');
+    assert.equal(data.readUInt32LE(4), 2);
+    assert.equal(data.readUInt32LE(8), bytes);
+    const model = JSON.parse(data.toString('utf8', 20, 20 + data.readUInt32LE(12)));
+    assert(model.images.every(im => !im.uri && model.bufferViews[im.bufferView]));
+    assert(model.buffers.every(buf => !buf.uri));
+  }
 });
 
 test('each glTF buffer and image resolves locally and each model is credited', async () => {

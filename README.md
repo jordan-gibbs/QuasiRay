@@ -10,7 +10,7 @@ QuasiRay rasterizes the visible surfaces of ordinary triangle meshes. Compute sh
 
 ## Run it locally
 
-Use Node.js 24 and a WebGPU browser. The repository includes the scenes, HDR environments and textures. No models or API keys are needed after installation.
+Use Node.js 24 and a WebGPU browser. The repository includes the scenes, HDR environments and textures. The first run packs the kitchen assets locally. There are no separate downloads or API keys for the renderer.
 
 ```sh
 git clone https://github.com/jordan-gibbs/QuasiRay.git
@@ -67,6 +67,7 @@ Read the [scene notes](docs/scenes.md) for the material choices behind these ima
 | --- | --- |
 | `npm test` | Type-check the sources and example, validate model buffers, textures and credits. |
 | `npm run build:demo` | Portable kitchen site in `dist-demo/` with its own assets and notices. |
+| `npm run zip:demo` | Verified upload archive at `artifacts/quasiray-demo.zip`. |
 | `npm run build:lab` | Full lab, kitchen and SDK example in `dist/`. |
 | `npm run build:sdk` | Standalone ES module package in `dist-sdk/`. |
 | `npm run check` | Run tests, build all three targets and compile the example against the built declarations. |

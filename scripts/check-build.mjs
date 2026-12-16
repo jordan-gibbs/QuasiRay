@@ -58,6 +58,10 @@ for (const dir of ['dist', 'dist-demo']) {
 for (const page of ['dist/showcase.html', 'dist/examples/basic/index.html', 'dist-demo/index.html']) {
   assert((await text(page)).includes('QuasiRay'));
 }
-assert.equal((await readdir('dist-demo/assets', { recursive: true })).filter(f => f.endsWith('.gltf')).length, 5);
+const demo = await readdir('dist-demo/assets', { recursive: true });
+assert.equal(demo.filter(f => f.endsWith('.glb')).length, 5);
+assert.equal(demo.filter(f => f.endsWith('.hdr')).length, 1);
+assert(!demo.some(f => f.endsWith('.gltf') || f.endsWith('.bin')));
+assert((await text('dist-demo/index.html')).includes('id="load-progress"'));
 assert(!(await readdir('dist-demo/assets')).includes('sunlit_loft'));
 console.log('SDK interface, TypeScript example, lab and portable demo passed.');
