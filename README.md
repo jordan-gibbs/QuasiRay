@@ -1,12 +1,22 @@
 # QuasiRay
 
+**Ray tracing approximation in your browser.**
+
+QuasiRay is a real-time WebGPU renderer for Three.js. It traces rays against ordinary triangle meshes and uses **Gaussian splatting** to cache lighting on their surfaces. As you move the camera, the renderer reuses that light while updating reflections for the new view.
+
 [![QuasiRay — Ray tracing approximation in your browser. An apple, lime and pomegranate on a sunlit cutting board.](docs/hero.png)](https://jordangibbs.xyz/quasiray/)
 
 [Live kitchen demo](https://jordangibbs.xyz/quasiray/) · [SDK guide](docs/sdk.md) · [How it works](docs/rendering.md) · [Scene notes](docs/scenes.md) · [Hosting](docs/hosting.md)
 
-QuasiRay is an experimental real-time renderer for Three.js and WebGPU. Drag the kitchen scene to see reflections move across the apple while the soft light under the fruit stays in place.
+## How QuasiRay uses Gaussian splatting
 
-QuasiRay rasterizes the visible surfaces of ordinary triangle meshes. Compute shaders trace rays through the scene and reuse indirect lighting stored at points on those surfaces. The camera can move without rebuilding the lighting cache. The lab includes a progressive path tracer for comparison.
+QuasiRay [generates Gaussian splats directly from the mesh](src/proxy/meshToGaussianProxy.ts). Each splat covers a small patch of surface and stores an estimate of the light leaving it. The original triangles still define the visible geometry. No training step or precomputed splat file is required.
+
+Rasterization determines what the camera sees. WebGPU shaders trace rays for shadows, reflections and refraction. To estimate light bouncing between surfaces, QuasiRay [blends nearby splats](src/experiments/shaders/updateSurfelCache.wgsl), giving more weight to samples that are close to the ray hit and face the same way. This lets many rays reuse the same lighting estimate instead of tracing every bounce from scratch.
+
+With caustics enabled, the renderer also [traces photons through glass](src/experiments/shaders/causticSplats.wgsl). Where a photon lands, it distributes its energy across nearby splats to capture patterns of focused light.
+
+Orbit the [kitchen](https://jordangibbs.xyz/quasiray/) and watch the highlight move across the apple while the soft light beneath it stays in place. In the local lab, press **G** to see the splats or **7** to compare the scene with a progressive path tracer.
 
 ## Run it locally
 
