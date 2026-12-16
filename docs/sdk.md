@@ -1,6 +1,12 @@
 # QuasiRay SDK
 
-QuasiRay renders Three.js meshes using WebGPU. The SDK ships as an ES module with TypeScript declarations and embedded WGSL.
+**Ray tracing approximation in your browser.**
+
+QuasiRay is a real-time WebGPU renderer for Three.js. It traces rays against ordinary triangle meshes and uses **Gaussian splatting** to cache lighting on their surfaces. The SDK ships as an ES module with TypeScript declarations and embedded WGSL.
+
+When you call `gi.init()`, QuasiRay generates oriented Gaussian splats from your meshes. Each splat stores an estimate of the light leaving a small patch of surface. You can use an ordinary Three.js scene or a GLB without training a model or loading a splat file.
+
+On each `gi.render()` call, rasterization determines which surfaces are visible. The renderer traces rays for shadows, reflections and refraction, then blends nearby splats to estimate bounced light. Orbiting the camera changes the reflections while the lighting cache stays in place. Call `gi.rebuildScene()` when you add geometry or replace a material map. See [how QuasiRay renders a frame](https://github.com/jordan-gibbs/QuasiRay/blob/main/docs/rendering.md) for the individual passes.
 
 ## Install the local package
 
