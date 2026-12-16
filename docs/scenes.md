@@ -6,6 +6,8 @@ These scenes isolate problems that were easy to miss with a stationary camera. E
 
 [Orbit the kitchen](https://jordangibbs.xyz/quasiray/) · [Lighting and placement](../src/scenes/kitchenOrbitScene.ts) · [Fruit finish](../src/scenes/fruitFinish.ts)
 
+Drag to orbit, hold Shift and drag to pan, and scroll to zoom. Double-click or press Home to reset the view.
+
 The apple had detailed color and pore normals, but its roughness varied very little. A uniform highlight made it look plastic. The finish pass separates pale flecks and broader pigment changes from the registered color map, then bakes a small variation into roughness once. The original normal map still describes the pores. The apple uses stronger wax variation than the lime.
 
 Try moving a broad rectangular light across a stationary object. If the highlight stays uniform while the color changes, inspect the green channel of the packed roughness texture. Keep that map in the same UV space as the color map. A sharper normal map alone can add sparkle without fixing the shape of the highlight.
@@ -42,6 +44,14 @@ Reserve `opticalGlass` for a solid polished optic. Inspect the mesh boundaries i
 The labels showed black rectangles when the transparent border was lost. Two label images now carry alpha in PNGs. Follow the glTF image references when converting textures. A JPEG with the same base name can discard that information.
 
 Separate the glass shell from the liquid. The loft uses index of refraction 1.52 for glass and 1.34 for wine. The wine color goes into `attenuationColor` with a finite `attenuationDistance`. A white base color avoids tinting the ray again at every boundary. Compare the thin edge to the middle of a bottle against a bright background.
+
+## Glass dragon · Follow the checkered cloth through the glass
+
+[![Amber glass dragon and a checkered backdrop](gallery/06-glass-dragon.png)](gallery/06-glass-dragon.png)
+
+Follow a check across the dragon’s back to see how refraction bends the pattern. The thin horns stay pale gold while the thicker body turns deep amber. That shift comes from the distance light travels through the glass.
+
+This frame came from the real-time renderer using the [Dragon Attenuation sample](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/DragonAttenuation). See the [model credits and terms](../THIRD_PARTY.md#glass-dragon).
 
 ## Loft · Check the window before raising the light level
 

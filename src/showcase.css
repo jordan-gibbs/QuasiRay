@@ -1,8 +1,16 @@
+@font-face {
+  font-family: "Google Sans";
+  src: url("./fonts/google-sans-latin.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+}
+
 body {
   margin: 0;
   overflow: hidden;
   background: #fff;
-  font: 400 14px/1.4 "Segoe UI", system-ui, sans-serif;
+  font: 400 14px/1.4 "Google Sans", system-ui, sans-serif;
   color: #271609;
 }
 
@@ -79,8 +87,10 @@ body {
 
 h1 {
   margin: 0 0 0 -0.04em;
-  font: 400 min(6.5vw, 13.9vh)/1 "Times New Roman", Times, serif;
-  letter-spacing: -0.044em;
+  font-size: min(6.5vw, 13.9vh);
+  font-weight: 500;
+  line-height: 1;
+  letter-spacing: -0.055em;
   white-space: nowrap;
 }
 
@@ -96,6 +106,7 @@ h1 {
   display: flex;
   align-items: center;
   gap: 0.62em;
+  white-space: nowrap;
 }
 
 .orbit-hint {
@@ -107,7 +118,17 @@ h1 {
   font-weight: 600;
 }
 
-.orbit-hint svg { width: 2.25em; }
+.orbit-hint svg { width: 2.25em; flex: none; }
+
+.pan-hint {
+  padding-left: 0.75em;
+  border-left: 1px solid #31201566;
+  line-height: 1;
+}
+
+@media (hover: none) and (pointer: coarse) {
+  .pan-hint { display: none; }
+}
 
 /* The camera reserves space above the board on narrow screens. */
 @media (max-aspect-ratio: 6/5) {
