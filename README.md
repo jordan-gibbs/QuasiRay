@@ -66,10 +66,10 @@ The [SDK guide](docs/sdk.md) covers installation, lighting, moving objects, resi
 | [![Lounge lit by a window](docs/gallery/01-lounge.png)](docs/gallery/01-lounge.png) | [![Rangefinder camera with a polished lens](docs/gallery/02-rangefinder.png)](docs/gallery/02-rangefinder.png) |
 | --- | --- |
 | Daylight and indirect light in an enclosed room | Glass, brushed metal and fine markings |
-| [![Glass bottles and labels](docs/gallery/03-bottles-in-the-loft.png)](docs/gallery/03-bottles-in-the-loft.png) | [![White studio still life](docs/gallery/04-white-studio.png)](docs/gallery/04-white-studio.png) |
-| Transmission and printed labels | Contact shadows and diffuse shading |
+| [![Amber glass dragon against checkered cloth](docs/gallery/06-glass-dragon.png)](docs/gallery/06-glass-dragon.png) | [![White studio still life](docs/gallery/04-white-studio.png)](docs/gallery/04-white-studio.png) |
+| Refraction and absorption in amber glass | Contact shadows and diffuse shading |
 
-Read the [scene notes](docs/scenes.md) for the material choices behind these images and the [bronze lion](docs/gallery/05-bronze-detail.png). The [rendering notes](docs/rendering.md) explain where the approximation breaks down and how to compare a change.
+The [scene notes](docs/scenes.md) cover these materials and the [bronze lion](docs/gallery/05-bronze-detail.png). See the [Stanford dragon credits](THIRD_PARTY.md#glass-dragon) for the model source and usage terms. The [rendering notes](docs/rendering.md) explain where the approximation breaks down and how to compare a change.
 
 ## Builds
 

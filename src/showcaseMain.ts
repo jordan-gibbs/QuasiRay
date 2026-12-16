@@ -164,7 +164,9 @@ async function bootShowcase(): Promise<void> {
   hybridSettings.lensRadius = preset.lens?.radius ?? 0;
 
   const controls = new OrbitControls(camera, canvas);
-  controls.enablePan = false;
+  // OrbitControls maps Shift + primary drag to a screen-space pan.
+  controls.enablePan = true;
+  controls.screenSpacePanning = true;
   controls.enableDamping = true;
   controls.dampingFactor = 0.30;
   controls.rotateSpeed = 0.72;
@@ -182,6 +184,7 @@ async function bootShowcase(): Promise<void> {
   const planeHeight = 2 * Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5));
   let aspect = 0;
   let fit = 1;
+  let framingLift = 0;
   let introVisible = true;
 
   function composeView() {
@@ -194,9 +197,11 @@ async function bootShowcase(): Promise<void> {
       camera.position.sub(controls.target).multiplyScalar(fit / previousFit).add(controls.target);
     }
     controls.maxDistance = 2 * Math.sqrt(fit);
-    const height = preset.target[1] + (stacked ? 0.115 * planeHeight * openingOffset.length() * fit : 0);
-    camera.position.y += height - controls.target.y;
-    controls.target.y = height;
+    // Adjust only the responsive framing, preserving any vertical pan.
+    const nextLift = stacked ? 0.115 * planeHeight * openingOffset.length() * fit : 0;
+    camera.position.y += nextLift - framingLift;
+    controls.target.y += nextLift - framingLift;
+    framingLift = nextLift;
     camera.aspect = aspect;
     camera.filmOffset = stacked ? 0 : -0.178 * planeHeight * aspect * camera.getFilmWidth();
     camera.updateProjectionMatrix();
@@ -209,6 +214,7 @@ async function bootShowcase(): Promise<void> {
     controls.update();
     controls.enableDamping = true;
     controls.target.set(...preset.target);
+    framingLift = 0;
     camera.position.copy(controls.target).addScaledVector(openingOffset, fit);
     introVisible = true;
     intro.hidden = false;
