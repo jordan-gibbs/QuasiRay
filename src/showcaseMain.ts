@@ -13,11 +13,13 @@ import { LabPipelines } from './pipelines/labPipelines';
 const canvas = document.getElementById('showcase-canvas') as HTMLCanvasElement;
 const intro = document.getElementById('intro')!;
 const loadingVeil = document.getElementById('loading-veil')!;
+const qualityNote = document.getElementById('quality-note')!;
 const assetRoot = import.meta.env.BASE_URL.replace(/\/$/, '');
 const loading = new ShowcaseLoad();
 
 async function showPreview(message: string) {
   loading.stop();
+  qualityNote.hidden = true;
   const note = document.getElementById('preview-note')!;
   const image = new Image();
   image.id = 'still-preview';
@@ -109,7 +111,12 @@ async function bootShowcase(): Promise<void> {
   pipelines.setToneMapper('preview');
   pipelines.setMicroDetailStrength(0);
 
+  function showQualityNote({ tier }: TierConfig): void {
+    qualityNote.hidden = tier !== 'balanced' && tier !== 'eco';
+  }
+
   function applyTier(cfg: TierConfig, doResize = false): void {
+    showQualityNote(cfg);
     Object.assign(hybridSettings, tierSettings(cfg, true));
     if (doResize) resize(true);
     else hybridEngine.resetHistory();
@@ -245,6 +252,7 @@ async function bootShowcase(): Promise<void> {
   // The fence is one-shot and never blocks an interactive frame.
   let warmupFrames = 5;
   function reveal() {
+    showQualityNote(governor.getConfig());
     loading.complete();
     canvas.inert = false;
     loadingVeil.hidden = true;

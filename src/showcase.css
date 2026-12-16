@@ -120,6 +120,19 @@ h1 {
 
 .orbit-hint svg { width: 2.25em; flex: none; }
 
+/* Keep the title still if the quality tier changes after the first frame. */
+#quality-note {
+  position: absolute;
+  top: calc(100% + 0.85em);
+  left: 0;
+  width: min(37ch, 33vw);
+  font-size: clamp(12px, 0.96vw, 15px);
+  line-height: 1.35;
+  font-weight: 400;
+  text-wrap: balance;
+  text-shadow: 0 0 5px #fffbf3;
+}
+
 .pan-hint {
   padding-left: 0.75em;
   border-left: 1px solid #31201566;
@@ -138,6 +151,7 @@ h1 {
   }
 
   .intro-copy { top: 20%; left: 7.7%; }
+  #quality-note { width: min(38ch, 83vw); }
   h1 { font-size: min(13.1vw, 9.3vh); }
   .intro-copy p { font-size: clamp(18px, min(4.6vw, 3.6vh), 30px); }
   #still-preview { object-position: 50% 60%; }
