@@ -2,6 +2,12 @@
 
 Use Node 24. Run `npm ci` at the root, then `npm run dev`. See the [rendering notes](docs/rendering.md) for the pipeline and [scene notes](docs/scenes.md) for reproducible cases.
 
+## Pull requests
+
+Open a pull request against `main`. Keep it up to date with the base branch, pass the `verify` check and resolve review conversations. [@jordan-gibbs](https://github.com/jordan-gibbs) reviews all contributions, including dependency updates. New code changes dismiss previous approvals.
+
+Pin GitHub Actions to full commit hashes. The repository allows GitHub-owned actions and gives CI read access to the source.
+
 ## Where to change the renderer
 
 - The public entry point is [src/sdk/index.ts](src/sdk/index.ts). Keep the material study working through this interface. Use the same names when testing the installed archive.

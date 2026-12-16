@@ -8,6 +8,8 @@ const text = path => readFile(path, 'utf8');
 const root = JSON.parse(await text('package.json'));
 const manifest = JSON.parse(await text('dist-sdk/package.json'));
 assert.equal(manifest.version, root.version);
+assert.equal(manifest.description, root.description);
+assert.equal(await text('dist-sdk/README.md'), await text('docs/sdk.md'));
 assert.equal(manifest.license, 'MIT');
 assert.equal(manifest.private, true);
 assert.equal(manifest.peerDependencies.three, root.dependencies.three);

@@ -42,7 +42,7 @@
     "typescript": "^5.9.2",
     "vite": "^8.4.2"
   },
-  "description": "A WebGPU renderer for real-time indirect lighting on Three.js meshes.",
+  "description": "Ray tracing approximation in your browser. QuasiRay is a real-time WebGPU renderer for Three.js that uses Gaussian splatting to cache lighting on mesh surfaces.",
   "engines": {
     "node": "^22.13.0 || >=24"
   }
