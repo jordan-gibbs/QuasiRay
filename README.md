@@ -4,9 +4,9 @@
 
 QuasiRay is a real-time WebGPU renderer for Three.js. It traces rays against ordinary triangle meshes and uses **Gaussian splatting** to cache lighting on their surfaces. As you move the camera, the renderer reuses that light while updating reflections for the new view.
 
-[![QuasiRay — Ray tracing approximation in your browser. An apple, lime and pomegranate on a sunlit cutting board.](docs/hero.png)](https://jordangibbs.xyz/quasiray/)
+[![QuasiRay — Ray tracing approximation in your browser. An apple, lime and pomegranate on a sunlit cutting board.](docs/hero.png)](https://quasiray.pages.dev/)
 
-[Live kitchen demo](https://jordangibbs.xyz/quasiray/) · [SDK guide](docs/sdk.md) · [How it works](docs/rendering.md) · [Scene notes](docs/scenes.md) · [Hosting](docs/hosting.md)
+[Live kitchen demo](https://quasiray.pages.dev/) · [SDK guide](docs/sdk.md) · [How it works](docs/rendering.md) · [Scene notes](docs/scenes.md) · [Hosting](docs/hosting.md)
 
 ## How QuasiRay uses Gaussian splatting
 
@@ -16,7 +16,7 @@ Rasterization determines what the camera sees. WebGPU shaders trace rays for sha
 
 With caustics enabled, the renderer also [traces photons through glass](src/experiments/shaders/causticSplats.wgsl). Where a photon lands, it distributes its energy across nearby splats to capture patterns of focused light.
 
-Orbit the [kitchen](https://jordangibbs.xyz/quasiray/) and watch the highlight move across the apple while the soft light beneath it stays in place. In the local lab, press **G** to see the splats or **7** to compare the scene with a progressive path tracer.
+Orbit the [kitchen](https://quasiray.pages.dev/) and watch the highlight move across the apple while the soft light beneath it stays in place. In the local lab, press **G** to see the splats or **7** to compare the scene with a progressive path tracer.
 
 ## Run it locally
 
