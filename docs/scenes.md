@@ -4,7 +4,7 @@ These scenes isolate problems that were easy to miss with a stationary camera. E
 
 ## The kitchen · Break up the highlight before adding more detail
 
-[Orbit the kitchen](https://jordangibbs.xyz/quasiray/) · [Lighting and placement](../src/scenes/kitchenOrbitScene.ts) · [Fruit finish](../src/scenes/fruitFinish.ts)
+[Orbit the kitchen](https://quasiray.pages.dev/) · [Lighting and placement](../src/scenes/kitchenOrbitScene.ts) · [Fruit finish](../src/scenes/fruitFinish.ts)
 
 Drag to orbit, hold Shift and drag to pan, and scroll to zoom. Double-click or press Home to reset the view.
 
