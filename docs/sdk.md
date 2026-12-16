@@ -4,7 +4,7 @@ QuasiRay renders Three.js meshes using WebGPU. The SDK ships as an ES module wit
 
 ## Install the local package
 
-From the [QuasiRay checkout](https://github.com/jordan-gibbs/QuasiRay) run these commands with Node 24.
+Download the SDK `.tgz` from the artifacts on a [successful main build](https://github.com/jordan-gibbs/QuasiRay/actions/workflows/ci.yml?query=branch%3Amain), or create it from the [QuasiRay checkout](https://github.com/jordan-gibbs/QuasiRay) with Node 24.
 
 ```sh
 npm ci

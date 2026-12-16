@@ -63,6 +63,8 @@ Read the [scene notes](docs/scenes.md) for the material choices behind these ima
 
 ## Builds
 
+For a prebuilt copy, open the latest successful [main build](https://github.com/jordan-gibbs/QuasiRay/actions/workflows/ci.yml?query=branch%3Amain). Under **Artifacts**, download the SDK `.tgz` to install in a Three.js app or `quasiray-demo.zip` to serve the kitchen. These files are kept for seven days. You can also build them locally.
+
 | Command | Result |
 | --- | --- |
 | `npm test` | Type-check the sources and example, validate model buffers, textures and credits. |
@@ -70,6 +72,7 @@ Read the [scene notes](docs/scenes.md) for the material choices behind these ima
 | `npm run zip:demo` | Verified upload archive at `artifacts/quasiray-demo.zip`. |
 | `npm run build:lab` | Full lab, kitchen and SDK example in `dist/`. |
 | `npm run build:sdk` | Standalone ES module package in `dist-sdk/`. |
+| `npm run pack:sdk` | Installable SDK archive in the project root. |
 | `npm run check` | Run tests, build all three targets and compile the example against the built declarations. |
 
 For hosting at a subpath, see [the deployment guide](docs/hosting.md). For a native GPU smoke test or a change to the shaders, see [Contributing](CONTRIBUTING.md).

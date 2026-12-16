@@ -38,3 +38,19 @@ jobs:
           npm install --no-audit --no-fund "./$archive" three@0.187.0 @types/three@0.186.0 typescript@5.9.3
           npx tsc --noEmit --strict --module esnext --moduleResolution bundler --target es2022 main.ts
           node --input-type=module -e "import { QuasiRayRenderer } from 'quasiray'; if (!QuasiRayRenderer) process.exit(1)"
+      - name: Save the tested SDK archive
+        if: github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: quasiray-*.tgz
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
+      - name: Save the portable kitchen site
+        if: github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: artifacts/quasiray-demo.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 7

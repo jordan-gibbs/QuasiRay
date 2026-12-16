@@ -35,9 +35,28 @@ assert.equal(gi.getStats().toneMapping, 'agx-neutral');
 gi.dispose();
 await assert.rejects(gi.init(), /disposed/);
 
-// Compile the actual example against the emitted declarations, with no source fallback.
+// Compile the example and the documented snippets against the emitted declarations.
 const sample = (await text('examples/basic/main.ts')).replace("'../../src/sdk/index'", "'quasiray'");
 assert(sample.includes("from 'quasiray'"));
+function snippets(markdown) {
+  return [...markdown.matchAll(/^```ts\r?\n([\s\S]*?)^```/gm)].map(match => match[1]);
+}
+const guide = snippets(await text('dist-sdk/README.md'));
+const quickstart = snippets(await text('README.md'));
+assert.equal(guide.length, 3, 'Check the setup, model import and teardown together');
+assert.equal(quickstart.length, 1);
+const examples = new Map([
+  ['consumer.ts', sample],
+  ['sdk-guide.ts', guide.join('\n')],
+  ['quickstart.ts', `
+    import type * as THREE from 'three/webgpu';
+    declare const renderer: THREE.WebGPURenderer;
+    declare const camera: THREE.PerspectiveCamera;
+    declare const scene: THREE.Scene;
+    declare const controls: { update(): void };
+    ${quickstart[0]}
+  `],
+]);
 const options = {
   noEmit: true, strict: true, skipLibCheck: false, target: ts.ScriptTarget.ES2022,
   module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler,
@@ -45,8 +64,8 @@ const options = {
 };
 const host = ts.createCompilerHost(options);
 const readFileTS = host.readFile.bind(host);
-host.readFile = path => path.endsWith('consumer.ts') ? sample : readFileTS(path);
-const program = ts.createProgram(['consumer.ts'], options, host);
+host.readFile = path => examples.get(path) ?? readFileTS(path);
+const program = ts.createProgram([...examples.keys()], options, host);
 const diagnostics = ts.getPreEmitDiagnostics(program);
 if (diagnostics.length) throw new Error(ts.formatDiagnosticsWithColorAndContext(diagnostics, host));
 
@@ -64,4 +83,4 @@ assert.equal(demo.filter(f => f.endsWith('.hdr')).length, 1);
 assert(!demo.some(f => f.endsWith('.gltf') || f.endsWith('.bin')));
 assert((await text('dist-demo/index.html')).includes('id="load-progress"'));
 assert(!(await readdir('dist-demo/assets')).includes('sunlit_loft'));
-console.log('SDK interface, TypeScript example, lab and portable demo passed.');
+console.log('SDK interface, TypeScript example, documentation snippets, lab and portable demo passed.');

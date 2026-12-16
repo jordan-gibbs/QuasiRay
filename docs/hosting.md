@@ -4,6 +4,8 @@ The kitchen demo is a static site. It serves its own models, textures and shader
 
 ## Standalone site
 
+For a ready-to-serve build, download `quasiray-demo.zip` from the artifacts on a [successful main build](https://github.com/jordan-gibbs/QuasiRay/actions/workflows/ci.yml?query=branch%3Amain). To build and preview the same site locally, run the following commands.
+
 ```sh
 npm ci
 npm run build:demo

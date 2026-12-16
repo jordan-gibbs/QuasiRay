@@ -11,7 +11,7 @@ Use Node 24. Run `npm ci` at the root, then `npm run dev`. See the [rendering no
 
 ## Check a change
 
-Run `npm run check`. It checks types, validates file names and glTF dependencies, verifies license copies, builds all three targets and compiles the example against the emitted types. CI also builds a mounted demo and installs the SDK archive in an isolated app. CI has no GPU requirement and does not publish anything.
+Run `npm run check`. It checks types, validates file names and glTF dependencies, verifies license copies, builds all three targets and compiles the example and SDK guide against the emitted types. CI also builds a mounted demo and installs the SDK archive in an isolated app. Successful builds on `main` retain the SDK and demo archives as workflow artifacts for seven days. CI requires no GPU and does not deploy the site or publish to npm.
 
 The first dev, type-check or browser build runs [the demo packer](scripts/pack-kitchen.mjs). It generates `public/assets/orbit/` and `src/showcaseFiles.json` from the checked-in source files. Both are ignored by Git. Use `npm run pack:demo` to force a refresh after changing a scan, then restart Vite. The manifest records the byte sizes used by the loading screen.
 
