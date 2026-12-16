@@ -1,0 +1,360 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>QuasiRay Lab</title>
+  </head>
+  <body>
+    <div id="app" class="showcase-mode">
+      <div id="viewport-wrap">
+        <canvas id="viewport"></canvas>
+        <div id="split-divider" class="hidden">
+          <div id="split-handle">
+            <span>◀</span>
+            <span>▶</span>
+          </div>
+          <div class="split-badge left" id="split-label-left">LIVE</div>
+          <div class="split-badge right" id="split-label-right">REFERENCE</div>
+        </div>
+        <div id="drop-overlay" class="hidden">
+          <div class="drop-card">Drop any <code>.glb</code> / <code>.gltf</code> scene (auto white studio + HDRI) or <code>.hdr</code> sky dome</div>
+        </div>
+        <div id="fatal-overlay" class="hidden">
+          <div class="fatal-card showcase-fallback">
+            <div class="fallback-badge">WEBGPU · EXPERIMENTAL</div>
+            <h3 id="fatal-title">Interactive WebGPU Preview</h3>
+            <p id="fatal-msg">Open in a WebGPU-enabled browser to explore the scenes.</p>
+            <button id="btn-fatal-reload" class="btn primary">Retry WebGPU</button>
+          </div>
+        </div>
+        <div id="top-bar">
+          <div class="brand">
+            <span class="dot"></span>
+            <span class="title">QuasiRay</span>
+            <span class="version-chip">alpha</span>
+            <span class="sub" id="gpu-adapter-label">WebGPU</span>
+          </div>
+          <div class="pill-row" id="telemetry-pills">
+            <div class="pill pill-clickable" id="pill-tier" title="Click or press Q to cycle Quality Tier"><span class="k">Tier</span><span class="v good" id="stat-tier">AUTO · ULTRA</span></div>
+            <div class="pill pill-clickable" id="pill-af" title="Click or press B to cycle Auto-Focus Optical Bokeh"><span class="k">AF</span><span class="v good" id="stat-af">f/2.0</span></div>
+            <div class="pill"><span class="k">FPS</span><span class="v" id="stat-fps">--</span></div>
+            <div class="pill"><span class="k">GPU GI</span><span class="v" id="stat-gi-ms">-- ms</span></div>
+            <div class="pill lab-only"><span class="k">3060 Est</span><span class="v" id="stat-3060-ms">-- ms</span></div>
+            <div class="pill lab-only"><span class="k">Gaussians</span><span class="v" id="stat-gaussians">--</span></div>
+            <div class="pill" id="pill-flip"><span class="k">FLIP-like</span><span class="v" id="stat-flip">--</span></div>
+            <div class="pill lab-only"><span class="k">relMSE</span><span class="v" id="stat-relmse">--</span></div>
+            <div class="pill lab-only"><span class="k">Leak</span><span class="v" id="stat-leak">--</span></div>
+            <button id="btn-mode-toggle" class="top-action-btn" title="Switch between Showcase and Full Research Lab">⚙ Lab</button>
+          </div>
+        </div>
+        <div id="showcase-dock">
+          <div class="dock-group">
+            <button class="dock-btn active" data-showcase-scene="leica-hero">Leica M2</button>
+            <button class="dock-btn" data-showcase-scene="still-life-studio">4K Still Life</button>
+            <button class="dock-btn" data-showcase-scene="lion-studio">4K Lion Scan</button>
+            <button class="dock-btn" data-showcase-scene="sunlit-loft">Sunlit Loft</button>
+            <button class="dock-btn" data-showcase-scene="photoscanned-studio">White Studio</button>
+            <button class="dock-btn" data-showcase-scene="cornell-torture">Cornell</button>
+            <button class="dock-btn" id="btn-showcase-glb" title="Load or drag-and-drop any .glb/.gltf model">+ .GLB</button>
+          </div>
+          <span class="dock-sep"></span>
+          <div class="dock-group">
+            <select id="showcase-upscale" class="dock-select" title="Temporal Super-Resolution / DLAA Mode (WebGPU FSR2/TSR)">
+              <option value="dlaa">DLAA 1.0×</option>
+              <option value="tsr-quality" selected>TSR Quality 0.75×</option>
+              <option value="tsr-balanced">TSR Balanced 0.67×</option>
+              <option value="tsr-perf">TSR Perf 0.58×</option>
+              <option value="legacy-taa">Legacy TAA</option>
+              <option value="off">AA Off</option>
+            </select>
+            <select id="showcase-ref-spp" class="dock-select" title="Path Tracer Reference Sample Count (SPP)">
+              <option value="32">32 spp</option>
+              <option value="64">64 spp</option>
+              <option value="128" selected>128 spp</option>
+              <option value="256">256 spp</option>
+              <option value="512">512 spp</option>
+              <option value="1024">1024 spp</option>
+              <option value="2048">2048 spp</option>
+            </select>
+            <button class="dock-btn active" id="btn-showcase-af" title="Cycle Continuous Auto-Focus 7-Blade Optical Bokeh [B]">AF f/2.0</button>
+            <button class="dock-btn active" id="btn-showcase-ae" title="Toggle Physical GPU Auto-Exposure Sensor Metering [E]">AE On</button>
+            <button class="dock-btn accent" id="btn-showcase-compare">Capture Path Trace</button>
+            <button class="dock-btn" id="btn-showcase-png" title="Save high-res PNG snapshot">PNG</button>
+            <a class="dock-btn" href="/showcase.html" title="Orbit the kitchen still life" style="text-decoration:none;display:inline-flex;align-items:center;">Kitchen Orbit ↗</a>
+            <a class="dock-btn" href="/examples/basic/" title="Open the SDK material study" style="text-decoration:none;display:inline-flex;align-items:center;">SDK ↗</a>
+          </div>
+        </div>
+        <div id="showcase-hint">Drag to orbit · Shift+Click to lock focus · [B] AF Bokeh · [E] Auto-Exposure · Drop .GLB / .HDR · [Q] Tier</div>
+        <div id="status-toast" class="hidden"></div>
+      </div>
+
+      <aside id="panel">
+        <div class="panel-header">
+          <div>
+            <h2>QuasiRay Lab</h2>
+            <p class="muted">Zero-RT · 16-Inst TLAS · Drop Any .GLB</p>
+          </div>
+          <button id="btn-toggle-panel" class="icon-btn" title="Return to Showcase Mode">×</button>
+        </div>
+
+        <section class="group">
+          <label class="group-title">Hardware Tier (Adaptive)</label>
+          <select id="quality-select">
+            <option value="auto">Auto (Adaptive quality)</option>
+            <option value="ultra">Ultra · Full-Res · 3× A-Trous · 8K Caustics</option>
+            <option value="high">High · Full-Res · 2× A-Trous · 4K Caustics</option>
+            <option value="balanced">Balanced · Half-Res GI + 4K PBR (Entry HW)</option>
+            <option value="eco">Eco · iGPU / Low-Power · 1× DPR</option>
+          </select>
+          <div id="tier-desc" class="tier-caption">Full-Res GI · 3× A-Trous · 8K Caustics</div>
+          <div class="slider-row" style="margin-top:8px;">
+            <label for="sampling-select">Ray sampling</label>
+            <select id="sampling-select" class="compact-select">
+              <option value="auto">Auto by scene</option>
+              <option value="adaptive">Adaptive</option>
+              <option value="full">Full rate</option>
+            </select>
+          </div>
+          <div class="slider-row" style="margin-top:8px;">
+            <span>Upscaler / AA</span>
+            <select id="upscale-select" class="compact-select">
+              <option value="dlaa">DLAA 1.0× (Native SR)</option>
+              <option value="tsr-quality" selected>TSR Quality 0.75×</option>
+              <option value="tsr-balanced">TSR Balanced 0.67×</option>
+              <option value="tsr-perf">TSR Perf 0.58×</option>
+              <option value="legacy-taa">Legacy TAA 1.0×</option>
+              <option value="off">Off (Raw 1.0×)</option>
+            </select>
+          </div>
+          <div class="slider-row">
+            <span>RCAS Sharp</span>
+            <input type="range" id="slider-rcas-sharp" min="0" max="1" step="0.05" value="0.12" />
+            <span class="val" id="val-rcas-sharp">0.12</span>
+          </div>
+          <div id="upscale-res-desc" class="tier-caption">Output — · Render — · Trace —</div>
+        </section>
+
+        <section class="group">
+          <label class="group-title">Scene &amp; Camera</label>
+          <select id="scene-select">
+            <option value="cornell-torture">Cornell + Thin-Wall Torture Box</option>
+            <option value="cornell-classic">Cornell Classic + Roughness Ramp</option>
+            <option value="sunlit-plant">Sunlit Conservatory Potted Plant (SSS + God Rays)</option>
+            <option value="photoscanned-studio">Photoscanned White Studio (Real .HDR + 4K Scans)</option>
+            <option value="leica-hero">Leica M2 Rangefinder Hero (3×4K Ultra-Detail + Glass)</option>
+            <option value="sunlit-loft">Milanese Sunlit Loft (Architectural Digest Room)</option>
+            <option value="lion-studio">4K Bronze Lion Scan (White Studio · 47K Tris)</option>
+            <option value="still-life-studio">4K Apple &amp; Kitchen Table Still Life (4K Kitchen .HDR)</option>
+          </select>
+          <div class="btn-grid cols-3" id="camera-presets"></div>
+          <div class="slider-row">
+            <span>HDRI Sky</span>
+            <select id="hdri-select" class="compact-select">
+              <option value="none">Scene Default</option>
+              <option value="studio-08-hdr">Studio Small 08 (Real .HDR)</option>
+              <option value="kloofendal-sky-hdr">Kloofendal Daylight Sky (Real .HDR)</option>
+              <option value="kitchen-country-hdr">Sunlit Country Kitchen (Real 2K .HDR)</option>
+              <option value="conservatory">Conservatory Daylight</option>
+              <option value="studio">Photo Studio Softboxes</option>
+              <option value="sunset">Golden Hour Sunset</option>
+            </select>
+          </div>
+          <div class="row-checks">
+            <label class="toggle"><input type="checkbox" id="chk-animate-light" /> Animate Light</label>
+            <label class="toggle"><input type="checkbox" id="chk-animate-blocker" /> Move Blocker</label>
+          </div>
+          <div class="btn-grid cols-3">
+            <button id="btn-step-light" class="btn secondary">Step Light</button>
+            <button id="btn-load-glb" class="btn secondary">Load .GLB…</button>
+            <button id="btn-load-hdr" class="btn secondary">Load .HDR…</button>
+            <input type="file" id="glb-file-input" accept=".glb,.gltf" class="hidden" />
+            <input type="file" id="hdr-file-input" accept=".hdr" class="hidden" />
+          </div>
+        </section>
+
+        <section class="group">
+          <label class="group-title">Renderer / GI Mode</label>
+          <div class="mode-list" id="mode-list">
+            <button data-mode="hybrid-gaussian-pt" class="mode-btn active">
+              <span class="mode-name">★ Hybrid Gaussian GI (Adaptive · Multi-Scatter)</span>
+              <span class="mode-tag">alpha</span>
+            </button>
+            <button data-mode="gaussian-probe" class="mode-btn">
+              <span class="mode-name">Gaussian Probe Micro-Trace (No BVH)</span>
+              <span class="mode-tag">V1</span>
+            </button>
+            <button data-mode="gaussian-analytic" class="mode-btn">
+              <span class="mode-name">Gaussian Analytic Gather (No Occ)</span>
+              <span class="mode-tag">NO-OCC</span>
+            </button>
+            <button data-mode="raster" class="mode-btn">
+              <span class="mode-name">Standard WebGPU Raster</span>
+              <span class="mode-tag">BASE</span>
+            </button>
+            <button data-mode="ssgi" class="mode-btn">
+              <span class="mode-name">three.js SSGINode (Screen-Space)</span>
+              <span class="mode-tag">RIVAL</span>
+            </button>
+            <button data-mode="vxgi" class="mode-btn">
+              <span class="mode-name">three.js VXGINode (Voxel Cone)</span>
+              <span class="mode-tag">RIVAL</span>
+            </button>
+            <button data-mode="pathtracer" class="mode-btn">
+              <span class="mode-name">WebGPU Path Tracer (Live Ref)</span>
+              <span class="mode-tag">TRUTH</span>
+            </button>
+          </div>
+        </section>
+
+        <section class="group">
+          <label class="group-title">Reference &amp; Error Diff</label>
+          <div class="btn-grid cols-2">
+            <button id="btn-capture-ref" class="btn primary">Capture Reference</button>
+            <button id="btn-clear-ref" class="btn secondary">Clear Ref</button>
+          </div>
+          <div class="slider-row">
+            <span>Ref Samples</span>
+            <input type="range" id="slider-ref-spp" min="16" max="2048" step="16" value="128" />
+            <span class="val" id="val-ref-spp">128</span>
+          </div>
+          <div class="slider-row" title="Shared by live glass and the path tracer. Higher values trace deeper lens stacks and cost more GPU time.">
+            <label for="slider-path-depth">Glass / Ref Bounces</label>
+            <input type="range" id="slider-path-depth" min="4" max="21" step="1" value="6" />
+            <span class="val" id="val-path-depth">6</span>
+          </div>
+          <div class="btn-grid cols-3">
+            <button data-view="live" class="view-btn active">Live</button>
+            <button data-view="split" class="view-btn">Split Wipe</button>
+            <button data-view="flip" class="view-btn">FLIP-like Map</button>
+            <button data-view="raw-gi" class="view-btn">Raw GI</button>
+            <button data-view="ao" class="view-btn">AO / Vis</button>
+            <button data-view="ref" class="view-btn">Ref Only</button>
+          </div>
+          <div id="ref-progress-bar" class="progress hidden">
+            <div class="progress-fill" id="ref-progress-fill"></div>
+            <span id="ref-progress-text">0 / 128 spp</span>
+          </div>
+        </section>
+
+        <section class="group">
+          <label class="group-title">Gaussian Light Proxy Controls</label>
+          <div class="slider-row">
+            <span>Proxy Density</span>
+            <input type="range" id="slider-proxy-budget" min="512" max="12288" step="512" value="4096" />
+            <span class="val" id="val-proxy-budget">4096</span>
+          </div>
+          <div class="slider-row">
+            <span>GI Bounce Gain</span>
+            <input type="range" id="slider-gi-gain" min="0" max="3" step="0.05" value="1" />
+            <span class="val" id="val-gi-gain">1.00</span>
+          </div>
+          <div class="slider-row">
+            <span>Multi-Bounce Feedback</span>
+            <input type="range" id="slider-multi-bounce" min="0" max="1" step="0.05" value="1" />
+            <span class="val" id="val-multi-bounce">1.00</span>
+          </div>
+          <div class="slider-row">
+            <span>Glossy Specular GI</span>
+            <input type="range" id="slider-spec-gi" min="0" max="2" step="0.05" value="1" />
+            <span class="val" id="val-spec-gi">1.00</span>
+          </div>
+          <div class="slider-row">
+            <span>Probe Stride (px)</span>
+            <input type="range" id="slider-probe-stride" min="8" max="24" step="4" value="12" />
+            <span class="val" id="val-probe-stride">12</span>
+          </div>
+          <div class="slider-row">
+            <span>Temporal Alpha</span>
+            <input type="range" id="slider-temporal" min="0.05" max="1" step="0.05" value="0.20" />
+            <span class="val" id="val-temporal">0.20</span>
+          </div>
+          <div class="slider-row">
+            <span>SVGF Denoise</span>
+            <input type="range" id="slider-svgf" min="0.2" max="2.5" step="0.1" value="1.0" />
+            <span class="val" id="val-svgf">1.0</span>
+          </div>
+          <div class="slider-row">
+            <span>AI Detail Enhance</span>
+            <input type="range" id="slider-micro-detail" min="0" max="1.5" step="0.05" value="1.0" />
+            <span class="val" id="val-micro-detail">1.00</span>
+          </div>
+          <div class="slider-row">
+            <span>Post-Gauss Grain</span>
+            <input type="range" id="slider-film-grain" min="0" max="2.0" step="0.05" value="0" />
+            <span class="val" id="val-film-grain">0.00</span>
+          </div>
+          <div class="slider-row">
+            <span>Optical HDR Bloom</span>
+            <input type="range" id="slider-bloom" min="0" max="0.16" step="0.005" value="0" />
+            <span class="val" id="val-bloom">OFF</span>
+          </div>
+          <div class="slider-row">
+            <span>Cinema Lens Optics</span>
+            <input type="range" id="slider-lens-optics" min="0" max="1" step="0.05" value="0" />
+            <span class="val" id="val-lens-optics">OFF</span>
+          </div>
+          <div class="slider-row">
+            <span>Tone Mapper</span>
+            <select id="select-tonemapper" style="flex:1; background:#141821; color:#e6ebf5; border:1px solid #2b3447; border-radius:6px; padding:3px 6px; font-size:11px;">
+              <option value="preview" selected>Path Tracer Preview (Three.js ACES)</option>
+              <option value="agx">AgX Cinema (Film)</option>
+              <option value="agx-neutral">AgX Neutral (Cycles 4)</option>
+              <option value="aces">ACES Filmic</option>
+            </select>
+          </div>
+          <div class="slider-row">
+            <span>GPU GI Particles</span>
+            <select id="select-particles" style="flex:1; background:#141821; color:#e6ebf5; border:1px solid #2b3447; border-radius:6px; padding:3px 6px; font-size:11px;">
+              <option value="off" selected>Off (0.00ms)</option>
+              <option value="sunbeam-dust">Sunbeam Dust (BVH4 Mie)</option>
+              <option value="embers">GI Embers (World-Lit!)</option>
+              <option value="mist">Volumetric Mist (Surfel GI)</option>
+            </select>
+          </div>
+          <div class="slider-row">
+            <span>Particle Count</span>
+            <input type="range" id="slider-particle-count" min="256" max="8192" step="256" value="2048" />
+            <span class="val" id="val-particle-count">2048</span>
+          </div>
+          <div class="slider-row">
+            <span>Particle Intensity</span>
+            <input type="range" id="slider-particle-intensity" min="0.2" max="2.5" step="0.05" value="1.0" />
+            <span class="val" id="val-particle-intensity">1.00</span>
+          </div>
+          <div class="row-checks">
+            <label class="toggle"><input type="checkbox" id="chk-half-res" /> Half-Res Trace (50%)</label>
+            <label class="toggle"><input type="checkbox" id="chk-dynamic-orbit" /> Dynamic Orbit Scale</label>
+            <label class="toggle"><input type="checkbox" id="chk-caustics" checked /> Caustic Photons</label>
+            <label class="toggle"><input type="checkbox" id="chk-god-rays" /> Volumetric God Rays</label>
+            <label class="toggle"><input type="checkbox" id="chk-micro-shadows" checked /> Micro-Shadows</label>
+            <label class="toggle"><input type="checkbox" id="chk-normal-partition" checked /> Normal-Partitioned LOD</label>
+            <label class="toggle"><input type="checkbox" id="chk-show-splats" /> Show Gaussian Proxy</label>
+          </div>
+          <div class="slider-row">
+            <span>Proxy Viz Mode</span>
+            <select id="proxy-viz-select" class="compact-select">
+              <option value="radiance">Lit Radiance (L0/L1)</option>
+              <option value="albedo">Base Albedo</option>
+              <option value="normal">Surface Normals</option>
+              <option value="lod1">L1 Merged Clusters</option>
+              <option value="lod2">L2 Macro Emitters</option>
+            </select>
+          </div>
+        </section>
+
+        <section class="group">
+          <label class="group-title">Pass Breakdown &amp; Benchmarks</label>
+          <div id="pass-timings" class="metrics-table"></div>
+          <div id="benchmark-notes" class="metrics-box"></div>
+          <div class="btn-grid cols-2">
+            <button id="btn-copy-bench" class="btn secondary">Copy JSON</button>
+            <button id="btn-save-png" class="btn secondary">Snapshot PNG</button>
+          </div>
+        </section>
+      </aside>
+      <button id="btn-open-panel" class="fab hidden">⚙ Lab</button>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

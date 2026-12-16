@@ -1,0 +1,39 @@
+name: Verify QuasiRay
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run check
+      - run: npm run build:demo -- --mount quasiray
+        env:
+          SITE_ORIGIN: https://jordangibbs.xyz
+      - name: Verify the packed SDK in a separate app
+        run: |
+          archive=$(npm pack ./dist-sdk --silent)
+          mkdir -p "$RUNNER_TEMP/consumer"
+          cp "$archive" "$RUNNER_TEMP/consumer/"
+          sed 's|../../src/sdk/index|quasiray|' examples/basic/main.ts > "$RUNNER_TEMP/consumer/main.ts"
+          cd "$RUNNER_TEMP/consumer"
+          npm init -y
+          npm install --no-audit --no-fund "./$archive" three@0.187.0 @types/three@0.186.0 typescript@5.9.3
+          npx tsc --noEmit --strict --module esnext --moduleResolution bundler --target es2022 main.ts
+          node --input-type=module -e "import { QuasiRayRenderer } from 'quasiray'; if (!QuasiRayRenderer) process.exit(1)"

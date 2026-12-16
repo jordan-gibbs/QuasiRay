@@ -1,0 +1,8 @@
+{
+  "name": "motion-study",
+  "private": true,
+  "dependencies": {
+    "webgpu": "0.6.2",
+    "@napi-rs/canvas": "1.2.1"
+  }
+}

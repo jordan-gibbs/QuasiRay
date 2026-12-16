@@ -1,0 +1,120 @@
+// Build only the public Kitchen Orbit viewer. Vite normally copies the entire lab asset library.
+import { copyFile, mkdir, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises';
+import { dirname, join, posix, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { build, loadConfigFromFile } from 'vite';
+import { includeNotices } from './notices.mjs';
+
+const root = fileURLToPath(new URL('../', import.meta.url));
+// Relative by default, so one folder works at / or at /some-folder/.
+// A named build also works at the slashless URL on sites that serve it directly.
+const args = process.argv.slice(2);
+const mount = args[1];
+if (args.length && (args.length !== 2 || args[0] !== '--mount' ||
+    !/^[a-zA-Z0-9_-]+$/.test(mount))) {
+  throw new Error('Usage: npm run build:demo -- --mount <folder-name>');
+}
+const base = mount ? '/' + mount + '/' : './';
+const output = join(root, mount ? 'dist-site' : 'dist-demo');
+const read = file => readFile(file, 'utf8');
+const { config } = await loadConfigFromFile(
+  { command: 'build', mode: 'production' }, resolve(root, 'vite.config.ts')
+);
+await build({
+  ...config,
+  base,
+  root,
+  configFile: false,
+  build: {
+    ...config.build,
+    copyPublicDir: false,
+    outDir: output,
+    rollupOptions: {
+      ...config.build.rollupOptions,
+      input: join(root, 'showcase.html'),
+    },
+  },
+});
+const index = join(output, 'index.html');
+await rename(join(output, 'showcase.html'), index);
+const sharePath = 'assets/quasiray-social.png';
+const site = process.env.SITE_ORIGIN ? new URL(process.env.SITE_ORIGIN).origin : '';
+if (site && !site.startsWith('https://')) throw new Error('SITE_ORIGIN needs an HTTPS origin.');
+const shareBase = site && !mount ? '/' : base;
+const shareImage = site + shareBase + sharePath;
+let entry = (await read(index)).replace(/(<meta property="og:image" content=")[^"]+/, '$1' + shareImage);
+if (site) {
+  entry = entry.replace('</head>', '  <link rel="canonical" href="' + site + shareBase + '" />\n  </head>');
+}
+await writeFile(index, entry);
+
+// Follow the viewer's asset references and every external glTF buffer and texture.
+const files = new Set();
+for (const source of ['showcase.html', 'src/showcaseMain.ts', 'src/scenes/kitchenOrbitScene.ts', 'src/scenes/kitchenProps.ts']) {
+  const text = await read(join(root, source));
+  for (const match of text.matchAll(/["']\/(assets\/[\w./-]+)["']/g)) files.add(match[1]);
+}
+for (const file of files) {
+  if (!file.startsWith('assets/') || file.includes('..') || file.includes('\\')) {
+    throw new Error('Expected a local scene asset: ' + file);
+  }
+  const src = join(root, 'public', file);
+  const dst = join(output, file);
+  await mkdir(dirname(dst), { recursive: true });
+  await copyFile(src, dst);
+  if (file.endsWith('.gltf')) {
+    const json = JSON.parse(await read(src));
+    for (const { uri } of [...(json.buffers ?? []), ...(json.images ?? [])]) {
+      if (uri && !uri.startsWith('data:')) files.add(posix.join(posix.dirname(file), decodeURIComponent(uri)));
+    }
+  }
+}
+
+await includeNotices(output, 'public/assets/still_life/ORBIT_CREDITS.txt');
+// Keep site-wide routing and cache policy under the host site's control.
+if (!mount) {
+  await writeFile(join(output, '_headers'), `/*
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+
+/assets/*
+  Cache-Control: public, max-age=86400, must-revalidate
+`);
+  await writeFile(join(output, '_redirects'), '/showcase.html / 302\n/showcase / 302\n');
+}
+
+// Check the production bundle too, in case an asset moves to another source file.
+for (const name of ['index.html', ...(await readdir(join(output, 'assets')))
+  .filter(name => /\.(js|css)$/.test(name)).map(name => 'assets/' + name)]) {
+  const source = await read(join(output, name));
+  // JavaScript builds runtime paths by prefixing /assets/... with the same base.
+  const normalized = source.replaceAll(base + 'assets/', '/assets/');
+  for (const [, asset] of normalized.matchAll(/["']\/(assets\/[\w./-]+)["']/g)) {
+    if (!(await stat(join(output, asset))).isFile()) throw new Error('Missing ' + asset);
+  }
+}
+
+// HTML entry points must stay in the chosen directory, including the
+// responsive posters shown before WebGPU starts.
+const html = await read(join(output, 'index.html'));
+const documentURL = new URL(base, 'https://example.invalid/test-folder/');
+for (const [, ref] of html.matchAll(/(?:src|srcset|href)="([^"]+)"/g)) {
+  if (/^(https?:|data:)/.test(ref)) continue;
+  const url = new URL(ref, documentURL);
+  if (!url.href.startsWith(documentURL.href + 'assets/') ||
+      !(await stat(join(output, url.pathname.slice(documentURL.pathname.length)))).isFile()) {
+    throw new Error('Invalid viewer URL at ' + base + ': ' + ref);
+  }
+}
+
+const sizes = [];
+for (const name of await readdir(output, { recursive: true })) {
+  const info = await stat(join(output, name));
+  if (!info.isFile()) continue;
+  if (info.size > 25 * 1024 ** 2) throw new Error('Over the Cloudflare Pages file limit: ' + name);
+  sizes.push(info.size);
+}
+if (sizes.length > 1000) throw new Error('Too many files for Pages dashboard upload.');
+const mib = bytes => (bytes / 1024 ** 2).toFixed(2);
+console.log('Built ' + base + ' in ' + output + ' with ' + sizes.length + ' files, ' + mib(sizes.reduce((a,b) => a+b,0)) +
+  ' MiB total, largest file ' + mib(Math.max(...sizes)) + ' MiB.');

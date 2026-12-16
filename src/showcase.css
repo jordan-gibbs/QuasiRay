@@ -1,0 +1,106 @@
+body {
+  margin: 0;
+  overflow: hidden;
+  background: #f7f2e9;
+  font: 400 14px/1.4 "Segoe UI", system-ui, sans-serif;
+  color: #271609;
+}
+
+#showcase-canvas {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+  cursor: grab;
+}
+
+#showcase-canvas:active { cursor: grabbing; }
+#showcase-canvas:focus-visible { outline: 2px solid #fff8; outline-offset: -3px; }
+
+#intro, #loading-veil {
+  position: fixed;
+  inset: 0;
+  transition: opacity 240ms ease, visibility 240ms;
+}
+
+#loading-veil img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: 70% 50%;
+}
+
+#loading-veil:not(.done) + #intro .orbit-action,
+#loading-veil.done + #intro #loading-label { display: none; }
+
+#intro {
+  --gap: min(1.2vw, 2.4vh);
+  pointer-events: none;
+  user-select: none;
+  background: linear-gradient(90deg, #fbf6ec78, #fbf6ec62 16%, transparent 43%);
+}
+
+#intro.hidden, #loading-veil.done {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.intro-copy {
+  position: absolute;
+  top: 42%;
+  left: 6.7%;
+  transform: translateY(-50%);
+}
+
+h1 {
+  margin: 0 0 0 -0.04em;
+  font: 400 min(6.5vw, 13.9vh)/1 "Times New Roman", Times, serif;
+  letter-spacing: -0.044em;
+  white-space: nowrap;
+}
+
+.intro-copy p {
+  margin: var(--gap) 0 0;
+  color: #39261c;
+  font-size: clamp(17px, min(2.05vw, 4.3vh), 38px);
+  line-height: 1.3;
+  letter-spacing: -0.024em;
+}
+
+.orbit-action {
+  display: flex;
+  align-items: center;
+  gap: 0.62em;
+}
+
+.orbit-hint {
+  max-width: 30vw;
+  margin-top: calc(2 * var(--gap));
+  color: #312015;
+  font-size: clamp(12px, 1.02vw, 16px);
+  line-height: 1.5;
+  font-weight: 600;
+}
+
+.orbit-hint svg { width: 2.25em; }
+
+/* The camera reserves space above the board on narrow screens. */
+@media (max-aspect-ratio: 6/5) {
+  #intro {
+    --gap: min(3.2vw, 2.1vh);
+    background: linear-gradient(#fbf6ecc9, #fbf6ec99 18%, transparent 45%);
+  }
+
+  .intro-copy { top: 20%; left: 7.7%; }
+  h1 { font-size: min(13.1vw, 9.3vh); }
+  .intro-copy p { font-size: clamp(18px, min(4.6vw, 3.6vh), 30px); }
+  #loading-veil img { object-position: 50% 60%; }
+  .orbit-hint { max-width: 82vw; font-size: clamp(13px, 2.3vw, 15px); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #intro, #loading-veil { transition: none; }
+}

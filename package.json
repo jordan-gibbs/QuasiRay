@@ -1,0 +1,41 @@
+{
+  "name": "quasiray",
+  "version": "0.1.0-alpha.1",
+  "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jordan-gibbs/QuasiRay.git"
+  },
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "npm run build:lab && npm run build:demo && npm run build:sdk",
+    "build:lab": "vite build && node scripts/notices.mjs dist",
+    "build:demo": "node scripts/build-demo.mjs",
+    "build:sdk": "node scripts/build-sdk.mjs && tsc -p tsconfig.sdk.json",
+    "pack:sdk": "npm run build:sdk && npm pack ./dist-sdk",
+    "typecheck": "tsc --noEmit",
+    "preview": "vite preview",
+    "preview:demo": "vite preview --outDir dist-demo",
+    "test": "npm run typecheck && node --test tests/*.test.mjs",
+    "check": "npm test && npm run build && node scripts/check-build.mjs",
+    "test:gpu": "npm run build:sdk && node tools/sdk-smoke.mjs"
+  },
+  "dependencies": {
+    "@pmndrs/upscaler": "^0.6.0",
+    "three": "^0.187.0",
+    "three-gpu-pathtracer": "^0.0.31",
+    "three-mesh-bvh": "^0.10.1"
+  },
+  "devDependencies": {
+    "@types/three": "^0.186.0",
+    "@webgpu/types": "^0.1.72",
+    "typescript": "^5.9.2",
+    "vite": "^8.4.2"
+  },
+  "description": "A WebGPU renderer for real-time indirect lighting on Three.js meshes.",
+  "engines": {
+    "node": "^22.13.0 || >=24"
+  }
+}

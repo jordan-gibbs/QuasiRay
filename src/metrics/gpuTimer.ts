@@ -1,0 +1,182 @@
+/**
+ * Non-blocking WebGPU timestamp-query pass profiler.
+ * Measures exact GPU execution time per compute/render pass without stalling the pipeline.
+ */
+export interface PassTiming {
+  name: string;
+  ms: number;
+}
+
+interface QuerySlot {
+  querySet: GPUQuerySet;
+  resolveBuf: GPUBuffer;
+  readBuf: GPUBuffer;
+  inFlight: boolean;
+  passNames: string[];
+  allEntries: { name: string; queryIdx: number }[];
+}
+
+export class WebGPUTimestampProfiler {
+  readonly supported: boolean;
+  private device: GPUDevice;
+  private maxPasses: number;
+  private slots: QuerySlot[] = [];
+  private activeSlot: QuerySlot | null = null;
+  private nextSlotIdx = 0;
+  private smoothedMs = new Map<string, number>();
+  private orderedNames: string[] = [];
+
+  /** Approximate scaling factor from local GPU to RTX 3060 Laptop reference budget */
+  public scaleTo3060 = 1.0;
+
+  constructor(device: GPUDevice, maxPasses = 12) {
+    this.device = device;
+    this.maxPasses = maxPasses;
+    this.supported = device.features.has('timestamp-query');
+
+    if (this.supported) {
+      const numSlots = 3; // triple-buffered non-blocking readback
+      const queryCount = maxPasses * 2;
+      const byteSize = queryCount * 8;
+      for (let i = 0; i < numSlots; i++) {
+        this.slots.push({
+          querySet: device.createQuerySet({ type: 'timestamp', count: queryCount }),
+          resolveBuf: device.createBuffer({
+            size: byteSize,
+            usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC,
+          }),
+          readBuf: device.createBuffer({
+            size: byteSize,
+            usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+          }),
+          inFlight: false,
+          passNames: [],
+          allEntries: [],
+        });
+      }
+    }
+  }
+
+  public calibrateForAdapter(adapterDesc: string): void {
+    const d = adapterDesc.toLowerCase();
+    if (d.includes('5090')) this.scaleTo3060 = 5.0;
+    else if (d.includes('5080') || d.includes('4090')) this.scaleTo3060 = 4.2;
+    else if (d.includes('5070 ti') || d.includes('4080') || d.includes('7900 xtx')) this.scaleTo3060 = 3.4;
+    else if (d.includes('5070') || d.includes('4070') || d.includes('3090') || d.includes('7900') || d.includes('9070') || d.includes('m4 max')) this.scaleTo3060 = 2.6;
+    else if (d.includes('3080') || d.includes('4060') || d.includes('7800') || d.includes('m3 max')) this.scaleTo3060 = 1.8;
+    else if (d.includes('3070') || d.includes('7700') || d.includes('6800') || d.includes('m4 pro') || d.includes('m2 max')) this.scaleTo3060 = 1.45;
+    else if (d.includes('3060') || d.includes('4050') || d.includes('7600') || d.includes('6700') || d.includes('arc a7') || d.includes('m3 pro')) this.scaleTo3060 = 1.0;
+    else if (d.includes('2060') || d.includes('3050') || d.includes('1660') || d.includes('m2 pro') || d.includes('m3') || d.includes('m4')) this.scaleTo3060 = 0.72;
+    else if (d.includes('1650') || d.includes('1060') || d.includes('m1') || d.includes('m2') || d.includes('780m') || d.includes('680m') || d.includes('iris xe')) this.scaleTo3060 = 0.45;
+    else if (d.includes('uhd') || d.includes('vega') || d.includes('intel') || (d.includes('radeon') && !d.includes('rx '))) this.scaleTo3060 = 0.25;
+    else this.scaleTo3060 = 1.5;
+  }
+
+  public beginFrame(): void {
+    this.activeSlot = null;
+    if (!this.supported) return;
+
+    for (let i = 0; i < this.slots.length; i++) {
+      const idx = (this.nextSlotIdx + i) % this.slots.length;
+      const slot = this.slots[idx];
+      if (!slot.inFlight && slot.readBuf.mapState === 'unmapped') {
+        slot.passNames.length = 0;
+        slot.allEntries.length = 0;
+        this.activeSlot = slot;
+        this.nextSlotIdx = (idx + 1) % this.slots.length;
+        return;
+      }
+    }
+  }
+
+  public timestampWritesFor(passName: string): GPUComputePassTimestampWrites | undefined {
+    const slot = this.activeSlot;
+    if (!slot || slot.passNames.length >= this.maxPasses) return undefined;
+    const passIdx = slot.passNames.length;
+    slot.passNames.push(passName);
+    slot.allEntries.push({ name: passName, queryIdx: passIdx });
+    return {
+      querySet: slot.querySet,
+      beginningOfPassWriteIndex: passIdx * 2,
+      endOfPassWriteIndex: passIdx * 2 + 1,
+    };
+  }
+
+  /** Records a skipped half-rate pass as 0.00 ms in-order so EMA reflects true amortized GPU ms with zero UI flicker. */
+  public recordSkippedPass(passName: string): void {
+    const slot = this.activeSlot;
+    if (!slot) return;
+    slot.allEntries.push({ name: passName, queryIdx: -1 });
+  }
+
+  public endFrame(encoder: GPUCommandEncoder): void {
+    const slot = this.activeSlot;
+    if (!slot || slot.passNames.length === 0) return;
+
+    const count = slot.passNames.length * 2;
+    encoder.resolveQuerySet(slot.querySet, 0, count, slot.resolveBuf, 0);
+    encoder.copyBufferToBuffer(slot.resolveBuf, 0, slot.readBuf, 0, count * 8);
+  }
+
+  public submitAndScheduleRead(): void {
+    const slot = this.activeSlot;
+    this.activeSlot = null;
+    if (!slot || slot.passNames.length === 0) return;
+
+    const capturedCount = slot.passNames.length;
+    const capturedEntries = slot.allEntries.map((e) => ({ ...e }));
+    slot.inFlight = true;
+    slot.readBuf
+      .mapAsync(GPUMapMode.READ)
+      .then(() => {
+        const view = new BigInt64Array(slot.readBuf.getMappedRange(0, capturedCount * 16));
+        const alpha = 0.15;
+        this.orderedNames = capturedEntries.map((e) => e.name);
+        for (let i = 0; i < capturedEntries.length; i++) {
+          const entry = capturedEntries[i];
+          let ms = 0.0;
+          if (entry.queryIdx >= 0) {
+            const dtNs = Number(view[entry.queryIdx * 2 + 1] - view[entry.queryIdx * 2]);
+            if (dtNs < 0 || dtNs >= 5e9) continue;
+            ms = dtNs * 1e-6;
+          }
+          const prev = this.smoothedMs.get(entry.name);
+          this.smoothedMs.set(entry.name, prev === undefined ? ms : prev * (1 - alpha) + ms * alpha);
+        }
+        slot.readBuf.unmap();
+        slot.inFlight = false;
+      })
+      .catch(() => {
+        try {
+          if (slot.readBuf.mapState === 'mapped') slot.readBuf.unmap();
+        } catch {
+          // ignore
+        }
+        slot.inFlight = false;
+      });
+  }
+
+  public getTimings(): PassTiming[] {
+    return this.orderedNames.map((name) => ({
+      name,
+      ms: this.smoothedMs.get(name) ?? 0,
+    }));
+  }
+
+  public getTotalMs(): number {
+    let total = 0;
+    for (const name of this.orderedNames) {
+      total += this.smoothedMs.get(name) ?? 0;
+    }
+    return total;
+  }
+
+  public dispose(): void {
+    for (const s of this.slots) {
+      s.querySet.destroy();
+      s.resolveBuf.destroy();
+      s.readBuf.destroy();
+    }
+    this.slots = [];
+  }
+}

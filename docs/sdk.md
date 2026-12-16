@@ -1,0 +1,123 @@
+# QuasiRay SDK
+
+QuasiRay renders Three.js meshes using WebGPU. The SDK ships as an ES module with TypeScript declarations and embedded WGSL.
+
+## Install the local package
+
+From the [QuasiRay checkout](https://github.com/jordan-gibbs/QuasiRay) run these commands with Node 24.
+
+```sh
+npm ci
+npm run pack:sdk
+```
+
+Copy the resulting archive into a Vite app. From the app directory, substitute the actual archive name if the version has changed.
+
+```sh
+npm install ./quasiray-0.1.0-alpha.1.tgz three@0.187.0
+npm install -D @types/three@0.186.0
+```
+
+The second command is for TypeScript. Use `moduleResolution: "bundler"` and include the DOM library. Import rendering classes from `three/webgpu` throughout the app. Keep one installed copy of Three.js so material and light type checks work across package boundaries. There is no dependency on the lab asset folder or a runtime shader loader.
+
+## First frame
+
+Put a `<canvas></canvas>` in the page. This example uses a procedural environment and creates its own mesh, so you can isolate setup issues before importing a model. Serve the app on localhost or HTTPS.
+
+```ts
+import * as THREE from 'three/webgpu';
+import { QuasiRayRenderer } from 'quasiray';
+
+const canvas = document.querySelector('canvas')!;
+const renderer = new THREE.WebGPURenderer({ canvas, antialias: true });
+renderer.setSize(800, 500);
+const camera = new THREE.PerspectiveCamera(35, 800 / 500, 0.05, 50);
+camera.position.set(0, 0, 3);
+const scene = new THREE.Scene();
+const material = new THREE.MeshStandardMaterial({
+  color: 0x9b4934, roughness: 0.32,
+});
+const mesh = new THREE.Mesh(new THREE.SphereGeometry(0.6, 64, 32), material);
+scene.add(mesh);
+
+const gi = new QuasiRayRenderer(renderer, scene, camera, {
+  quality: 'auto',
+  hdri: 'studio',
+  upscaleMode: 'tsr-quality',
+});
+await gi.init();
+renderer.setAnimationLoop(() => gi.render());
+```
+
+Check `navigator.gpu` and handle a rejected `init()` in a production app. Initialization starts the Three.js renderer, compiles the compute pipelines, builds the scene acceleration structures and uploads the surface samples. QuasiRay draws the whole frame. Call `gi.render()` once per animation frame, after controls and object updates. A second call to `renderer.render(scene, camera)` would overwrite that result.
+
+For the full example with orbit controls, resizing and disposal, see [examples/basic/main.ts](https://github.com/jordan-gibbs/QuasiRay/blob/main/examples/basic/main.ts). Its relative import points at the SDK source in the checkout. Change that import to `'quasiray'` in your application.
+
+## Bring your own model
+
+Load the geometry and maps before `init()`. The initial scene must contain visible triangles. Start with a self-contained GLB and standard or physical materials.
+
+```ts
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+const { scene: model } = await new GLTFLoader().loadAsync('/models/chair.glb');
+scene.add(model);
+const bounds = new THREE.Box3().setFromObject(model);
+const center = bounds.getCenter(new THREE.Vector3());
+const radius = Math.max(0.01, bounds.getBoundingSphere(new THREE.Sphere()).radius);
+camera.position.copy(center).addScaledVector(new THREE.Vector3(0, 0.4, 3.8), radius);
+camera.near = radius / 100;
+camera.far = radius * 100;
+camera.lookAt(center);
+camera.updateProjectionMatrix();
+```
+
+If the SDK is already running, call `gi.rebuildScene()` after adding the model. Rebuilds extract geometry and textures on the CPU and upload new GPU data. Batch your edits. Keep camera motion in the render loop.
+
+## Choose what to update
+
+| Change | API |
+| --- | --- |
+| Orbit or zoom | Update camera or controls before `gi.render()`. The lighting cache stays resident. |
+| Camera cut or a large projection jump | Call `gi.resetHistory()` to discard the old frame history. |
+| Resize | Call `renderer.setSize(w, h)`, set `camera.aspect = w / h` and call `camera.updateProjectionMatrix()`. The SDK follows the drawing buffer. |
+| Move a rigid object | Tag the root with `root.userData.dynamicGI = true` before initialization or pass `dynamicObjects: [root]`. The SDK detects matrix changes and refits the acceleration structure. |
+| Add, remove or deform geometry, replace maps, change a baked material property | Call `gi.rebuildScene()` once the edit is complete. Moving vertices inside a skinned mesh differs from moving a rigid root. |
+| Swap the whole scene | Call `gi.setScene(nextScene, [movingRoot])`. Omit the array for a static scene. The camera stays the same. |
+| Move a light continuously | Update the light and call `gi.notifyLightGliding()` during motion. |
+| Toggle a light, change its color, or end a drag | Call `gi.notifyLightChanged()` so indirect lighting catches up. |
+| Replace the environment | Use `await gi.setHdri('/light/studio.hdr')`. Pass `null` to clear the SDK environment. |
+
+## Options and controls
+
+| Option | Behavior |
+| --- | --- |
+| `quality` | `auto` by default. Use `gi.setQuality('eco' \| 'balanced' \| 'high' \| 'ultra' \| 'auto')` to change it. The tier controls trace work. Your app owns canvas size. |
+| `upscaleMode` | `tsr-quality` by default. Other modes are `tsr-balanced`, `tsr-perf`, `dlaa`, `legacy-taa` and `off`. `upscaleSharpness` defaults to 0.12. |
+| `sampling` | `auto`, `full` or `adaptive`. Full refresh and native resolution are independent choices. |
+| `proxyBudget` | Requested surface sample count. By default the initial tier chooses a budget. Larger values cost memory and update work. |
+| `hdri`, `hdriExposure` | Use `studio`, `sunset`, `conservatory`, Radiance HDR bytes, a URL or parsed data. The environment multiplier starts at 1. |
+| `toneMapping`, `autoExposure` | `preview` and automatic exposure by default. Other display curves are `agx`, `agx-neutral` and `aces`. `previewExposureEV` adjusts the preview in stops. |
+| `dof` | For example, `{ lensRadius: 0.0023, autofocus: true, focusDistance: 1 }`. Radius and distance use scene units. For a fixed pixel aperture use `gi.setDof(3, 1)`. |
+| `trackEnvironmentReflections` | Enabled by default. Keeps glossy reflections responsive during camera movement. |
+| `onTierChange` | Receives the tier name, configuration and reason. Use the new pixel budget to resize the host canvas if needed. |
+
+To rotate a panorama before upload, use `parseRadianceHDR(bytes, 'Window', Math.PI / 2)` from `quasiray` and pass the result to `setHdri`. A Three.js background texture alone does not populate the ray sampler. Cross-origin maps must allow the app to read their pixels.
+
+`gi.focusAtNdc(x, y)` accepts normalized device coordinates from −1 to 1 with positive Y up. It returns camera-space depth or `null` on a miss. With autofocus enabled, set `gi.settings.afManualLockZ = 0` to release the lock. Use `gi.setBloom(strength, threshold)`, `gi.setLensOptics(vignette, chromaticAberration)` and `gi.setParticles({ mode: 'off' })` for optional effects.
+
+## Inspect and release resources
+
+`gi.getStats()` reports the adapter, tier, triangle count, surface samples, atlas dimensions and frame resolutions. Read `resolution` after the first frame. While temporal shaders warm up, the render width can equal the display width. GPU time requires timestamp support. `est3060Ms` is a modeled estimate and should never be reported as a measured benchmark.
+
+On teardown, stop the loop and release resources in ownership order.
+
+```ts
+renderer.setAnimationLoop(null);
+gi.dispose();
+mesh.geometry.dispose();
+material.dispose();
+renderer.dispose();
+```
+
+Dispose any controls and textures your application created too. The original `GaussianGIRenderer`, `GaussianGIOptions` and `GaussianGIStats` exports remain aliases for existing consumers.
