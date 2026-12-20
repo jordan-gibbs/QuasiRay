@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f7f7f5">
+  <title>Studio · QuasiRay</title>
+  <link rel="preload" href="../../src/fonts/google-sans-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="./studio/studio.css">
+</head>
+<body>
+  <canvas id="scene" tabindex="0" aria-label="QuasiRay fruit studio. Drag to orbit and pinch or scroll to zoom."></canvas>
+  <header>
+    <h1>QuasiRay</h1>
+    <nav aria-label="Demo"><a href="./court.html">Court</a><a href="./studio.html" aria-current="page">Studio</a></nav>
+  </header>
+  <section id="loading" role="status">
+    <span id="step">Opening the studio…</span>
+    <progress max="8" value="0" aria-label="Studio loading progress"></progress>
+    <button id="retry" hidden>Try again</button>
+  </section>
+  <main id="controls" hidden>
+    <p id="hint" aria-live="polite"></p>
+    <div id="dock">
+      <div class="modes" role="group" aria-label="Lighting">
+        <button id="light" aria-pressed="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>Light</button>
+        <button id="balls" aria-pressed="false"><svg viewBox="0 0 24 24"><circle cx="6.5" cy="15.5" r="4.5"/><circle cx="13" cy="6" r="3.5"/><circle cx="19" cy="16" r="3"/></svg>Balls</button>
+      </div>
+      <div id="colors" role="group" aria-label="Light color"></div>
+      <div class="set" id="lampTools">
+        <label>Direction<input id="direction" type="range" min="-180" max="180" step="1" value="-118"></label>
+        <label>Brightness<input id="power" type="range" min="0" max="150" step="1" value="88"></label>
+        <button id="turn" class="round" aria-label="Rotate light" aria-pressed="false" title="Rotate light"><svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg></button>
+      </div>
+      <div class="set" id="ballTools" hidden>
+        <button id="trio" class="primary">Drop trio</button>
+        <button id="pause" class="round" aria-label="Pause balls" title="Pause balls" disabled></button>
+        <button id="clear" class="round" aria-label="Clear balls" title="Clear balls" disabled><svg viewBox="0 0 24 24"><path d="M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7"/></svg></button>
+      </div>
+      <button id="reset" class="round" aria-label="Reset studio" title="Reset studio"><svg viewBox="0 0 24 24"><path d="M4 4v6h6M4.5 9a8 8 0 1 1-.2 5"/></svg></button>
+    </div>
+  </main>
+  <script type="module" src="./studio/main.ts"></script>
+</body>
+</html>
