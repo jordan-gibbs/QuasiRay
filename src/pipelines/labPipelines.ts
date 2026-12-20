@@ -46,6 +46,7 @@ import {
   property,
   renderGroup,
   renderOutput,
+  screenCoordinate,
   select,
   smoothstep,
   sqrt,
@@ -182,12 +183,15 @@ export class LabPipelines {
   // G-Buffer MRT for Gaussian Proxy & Standard Raster pipelines (4 x rgba16float = 32 bytes/sample)
   private gbufferRT: THREE.RenderTarget;
   // V52 Decoupled Render-Res (R) Hybrid MRT for DLAA / TSR Quality / Balanced / Perf
+  private blendTarget?: THREE.RenderTarget;
   private hybridGbufferRT: THREE.RenderTarget;
   private hybridRenderW = 2;
   private hybridRenderH = 2;
   private gbufferMRT: any;
   private hybridGbufferMRT: any;
   private hybridContextNode: any = null;
+  private readonly geometryLights:THREE.Object3D[]=[];
+  private readonly geometryMasks:number[]=[];
   private uTexGradScale = uniform(1.0).setGroup(renderGroup);
   private uCutoutGradScale = uniform(1.0).setGroup(renderGroup);
 
@@ -266,7 +270,8 @@ export class LabPipelines {
   private width = 2;
   private height = 2;
 
-  constructor(renderer: THREE.WebGPURenderer, { enableNeuralTextures = false } = {}) {
+  constructor(renderer: THREE.WebGPURenderer, { enableNeuralTextures = false, rasterSlot }:
+    {enableNeuralTextures?:boolean, rasterSlot?:(obj:THREE.Object3D)=>number} = {}) {
     this.renderer = renderer;
 
     this.fallbackBlackTex = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1, THREE.RGBAFormat);
@@ -529,6 +534,12 @@ export class LabPipelines {
       .onObjectUpdate(({ object }: any) => object?.userData?.__bvhObjectId ?? 0);
     const glassPixel = safeTransOrSss.greaterThan(0.05);
     const scatterPixel = safeTransOrSss.lessThan(-0.05);
+    // Opaque pixels have a reserved interval in matExtra.r. Slots 0..15
+    // divided by 1024 are exact in fp16 and below the glass cutoff. Keep
+    // the original values on transmissive and subsurface materials.
+    const materialTag = rasterSlot ? select(glassPixel.or(scatterPixel), safeTransOrSss,
+      uniform(0).onReference((f:any)=>f?.object ?? null)
+        .onObjectUpdate(({object}:any)=>rasterSlot(object)/1024)) : safeTransOrSss;
 
     const safeInvAttenOrThick = Fn((builder: any) => {
       const mat = builder?.material ?? builder?.context?.material;
@@ -863,8 +874,10 @@ export class LabPipelines {
     const packedAO = select(preserveScan, float(-1).sub(ambientOcclusion), ambientOcclusion);
     this.hybridGbufferMRT = mrt({
       output: emissionOrFinish,
-      worldPos: vec4(safeTransOrSss, safeIorOrAniso, select(scatterPixel, scatterObject, packedAO), safeInvAttenOrThick),
-      worldNorm: vec4(synthNormal, synthRoughness),
+      worldPos: vec4(materialTag, safeIorOrAniso, select(scatterPixel, scatterObject, packedAO), safeInvAttenOrThick),
+      worldNorm: vec4(synthNormal, select(
+        glassPixel.and(glassMaterial.greaterThanEqual(0)).and(baseRough.lessThanEqual(.045)),
+        baseRough,synthRoughness)),
       albedoMet: select(glassPixel, vec4(diffuseColor.rgb, glassMaterial), vec4(synthAlbedo, safeMetalness)),
     });
 
@@ -1006,7 +1019,14 @@ export class LabPipelines {
         )
       );
 
-      return vec4(outCol, 1.0);
+
+      // Break up coherent quantization contours on 8-bit displays. Stable
+      // interleaved gradient noise, shared by all channels, half a code either
+      // side of zero. Never send this signal back to the radiance history.
+      const ij = floor(screenCoordinate.xy);
+      const cell = fract(dot(ij,vec2(.06711056,.00583715)));
+      const offset = fract(cell.mul(52.9829189)).sub(.5).mul(1 / 255);
+      return vec4(select(this.uViewMode.equal(0), outCol.add(offset), outCol), 1.0);
     });
 
     this.displayMat = new THREE.NodeMaterial();
@@ -1029,6 +1049,45 @@ export class LabPipelines {
       this.hybridGbufferRT.depthTexture.image.height = rh;
       this.hybridGbufferRT.depthTexture.dispose();
       this.hybridGbufferRT.depthTexture.needsUpdate = true;
+    }
+  }
+
+  /** Warm Three's material variants on the real MRT without advancing lighting,
+   * jitter, or reconstruction history. Skip scenes with render side effects. */
+  public primeMaterials(scene: THREE.Scene, camera: THREE.PerspectiveCamera): void {
+    let hooks = false;
+    scene.traverseVisible(obj => {
+      if (obj.onBeforeRender !== THREE.Object3D.prototype.onBeforeRender ||
+          obj.onAfterRender !== THREE.Object3D.prototype.onAfterRender) hooks = true;
+      const material = (obj as THREE.Mesh).material;
+      if (material && (Array.isArray(material) ? material : [material]).some(m =>
+        m && m.onBeforeRender !== THREE.Material.prototype.onBeforeRender)) hooks = true;
+    });
+    if (hooks) return;
+    const renderer = this.renderer;
+    const tone = renderer.toneMapping, cs = renderer.outputColorSpace;
+    const shadows = renderer.shadowMap.enabled, background = scene.background;
+    const mrt = renderer.getMRT(), target = renderer.getRenderTarget();
+    const face = renderer.getActiveCubeFace(), level = renderer.getActiveMipmapLevel();
+    const context = (renderer as any).contextNode;
+    try {
+      renderer.toneMapping = THREE.NoToneMapping;
+      renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
+      renderer.shadowMap.enabled = false;
+      scene.background = new THREE.Color(0);
+      this.ensureHybridGbufferSize(this.width, this.height);
+      if (this.hybridContextNode) (renderer as any).contextNode = this.hybridContextNode;
+      renderer.setMRT(this.hybridGbufferMRT);
+      renderer.setRenderTarget(this.hybridGbufferRT);
+      renderer.render(scene, new THREE.PerspectiveCamera().copy(camera, false));
+    } finally {
+      (renderer as any).contextNode = context;
+      renderer.setMRT(mrt);
+      renderer.setRenderTarget(target, face, level);
+      scene.background = background;
+      renderer.shadowMap.enabled = shadows;
+      renderer.toneMapping = tone;
+      renderer.outputColorSpace = cs;
     }
   }
 
@@ -1297,9 +1356,10 @@ export class LabPipelines {
 
     // V52 Decoupled Display (D) / Render (R) / Trace (T) Frame Plan + Exact Sub-Pixel Jitter:
     const upscaleMode = settings.upscaleMode ?? 'legacy-taa';
-    const framePlan = hybridEngine.beginHybridFrame(this.width, this.height, upscaleMode);
+    const framePlan = hybridEngine.beginHybridFrame(this.width, this.height, upscaleMode,settings.lensRadius??0);
     this.ensureHybridGbufferSize(framePlan.renderW, framePlan.renderH);
-    this.uTexGradScale.value = framePlan.renderW / Math.max(2, this.width);
+    this.uTexGradScale.value = framePlan.renderW / Math.max(2, this.width) *
+      hybridEngine.textureFootprint(framePlan.useViewOffset,settings.lensRadius??0);
     // A jittered lens samples the print several times per display pixel.
     // Recover almost one mip of cutout detail. Limit the bias in motion
     // when fewer subpixel samples contribute to the reconstructed color.
@@ -1338,7 +1398,68 @@ export class LabPipelines {
       this.renderer.setMRT(this.hybridGbufferMRT);
       this.renderer.setRenderTarget(this.hybridGbufferRT);
       this.renderer.clear();
-      this.renderer.render(sceneHandle.scene, camera);
+    const renderGeometry=()=>{
+      const lights=this.geometryLights,masks=this.geometryMasks;
+      let count=0;
+      try{
+        sceneHandle.scene.traverseVisible(obj=>{
+          if(!(obj as THREE.Light).isLight)return;
+          lights[count]=obj;
+          masks[count++]=obj.layers.mask;
+          obj.layers.mask=0;
+        });
+        this.renderer.render(sceneHandle.scene,camera);
+      }finally{
+        for(let i=0;i<count;i++)lights[i].layers.mask=masks[i];
+        lights.length=0;
+      }
+    };
+    hybridEngine.overlayColor=undefined;
+    if(!hybridEngine.hasForwardAlpha){
+      renderGeometry();
+    }else{
+      const scene=sceneHandle.scene,r=this.renderer,base=this.hybridGbufferRT;
+      const transparent=new Set<THREE.Material>(),opaque=new Set<THREE.Material>();
+      scene.traverseVisible(o=>{
+        const list=(o as THREE.Mesh).material;
+        if(!list)return;
+        const visit=(m:THREE.Material)=>{if(m?.visible)(forwardAlpha(m)?transparent:opaque).add(m);};
+        if(Array.isArray(list))list.forEach(visit);else visit(list);
+      });
+      const saved=r.getClearColor(new THREE.Color()),opacity=r.getClearAlpha();
+      const auto=r.autoClear,background=scene.background;
+      try{
+        for(const m of transparent)m.visible=false;
+        renderGeometry();
+        if(transparent.size){
+          for(const m of transparent)m.visible=true;
+          for(const m of opaque)m.visible=false;
+          if(!this.blendTarget){
+            this.blendTarget=new THREE.RenderTarget(base.width,base.height,{
+              type:THREE.HalfFloatType,format:THREE.RGBAFormat,depthBuffer:true,
+              depthTexture:base.depthTexture,minFilter:THREE.NearestFilter,magFilter:THREE.NearestFilter
+            });
+          }
+          const layer=this.blendTarget;
+          layer.setSize(base.width,base.height);
+          r.setMRT(null);
+          r.setRenderTarget(layer);
+          scene.background=null;
+          r.autoClear=false;
+          r.setClearColor(0,0);
+          r.clear(true,false,false);
+          r.render(scene,camera);
+          hybridEngine.overlayColor=(r as any).backend.get(layer.texture)?.texture;
+          if(!hybridEngine.overlayColor)throw Error('Missing forward color');
+        }
+      }finally{
+        for(const m of transparent)m.visible=true;
+        for(const m of opaque)m.visible=true;
+        scene.background=background;
+        r.autoClear=auto;
+        r.setClearColor(saved,opacity);
+      }
+    }
     } finally {
       (this.renderer as any).contextNode = prevCtxNode;
       this.renderer.setMRT(null);
@@ -1553,10 +1674,17 @@ export class LabPipelines {
   public dispose(): void {
     this.invalidateBaselines();
     this.gbufferRT.dispose();
+    this.blendTarget?.dispose();
     this.hybridGbufferRT.dispose();
     this.liveLinearRT.dispose();
     this.gaussianResolveMat.dispose();
     this.displayMat.dispose();
     this.fallbackBlackTex.dispose();
   }
+}
+
+function forwardAlpha(m:any){
+  return !!(m && m.transparent && !m.depthWrite && m.blending===THREE.NormalBlending &&
+    !m.alphaHash && !(m.alphaTest>0) && !(m.transmission>0) && !m.transmissionNode &&
+    (m.isMeshStandardMaterial || m.isMeshBasicMaterial));
 }

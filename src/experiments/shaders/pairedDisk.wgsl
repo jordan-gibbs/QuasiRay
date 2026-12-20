@@ -1,0 +1,24 @@
+// A shadow connection can start in the opaque pass and finish in the
+// dielectric pass. Both stages must sample the same point on the source.
+fn shadowFrame(frame:u32)->u32 {return frame+qrScreenSeed*197u;}
+
+// Both stages must also start at the same point. A millimeter of parallax
+// at the receiver can move the continuation onto a neighboring light path.
+fn shadowOrigin(p:vec3f,n:vec3f,gn:vec3f,view:vec3f)->vec3f {
+  let d=max(length(view),1e-5);
+  let divergence=1.0-max(dot(n,gn),0.0);
+  let offset=clamp(d*0.0005,0.00015,0.002)+divergence*clamp(d*0.0012,0.0003,0.004);
+  return p+gn*offset+view/d*clamp(d*0.00045,0.0001,0.0018);
+}
+
+// Uniform disk area and azimuth. Caller adds half a turn to the second ray.
+// The low 16-bit spatial map has odd determinant, so it permutes the whole
+// phase grid bijectively. Optimize the projected pair axis, modulo pi.
+fn pairedDisk(px: vec2u, frame: u32, li: u32, seed: u32) -> vec2f {
+  let spin = pcgHash((li * 151u) ^ seed);
+  let q = vec2u(spin, spin >> 16u)
+        + px.x * vec2u(36353u, 6144u)
+        + px.y * vec2u(52992u, 47809u)
+        + frame * vec2u(3329u, 43585u);
+  return (vec2f(q & vec2u(65535u)) + 0.5) * (1.0 / 65536.0);
+}

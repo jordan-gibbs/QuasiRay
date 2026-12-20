@@ -7,8 +7,8 @@ fn evalDirectIrradAtHit(hitPos: vec3<f32>, hitNorm: vec3<f32>, offsetNormal: vec
 
 // Return irradiance / pi for secondary diffuse hits. The caller applies the
 // actual textured albedo and diffuse fraction. Use the same taps and weights as
-// indoorBounce for indirect lighting, with stricter support for hard shadows.
-fn adaptiveIndoorLighting(hit: HitInfo, numLights: u32) -> vec3<f32> {
+// cachedBounce for indirect lighting, with stricter support for hard shadows.
+fn adaptiveHitLighting(hit: HitInfo, numLights: u32) -> vec3<f32> {
   let cellSize = params.cameraPos.w;
   let cell = vec3<i32>(floor(hit.pos / cellSize));
   let bucket = hashCell4(cell, normalBucket6(hit.normal), params.counts.y);

@@ -1048,6 +1048,7 @@ async function boot(): Promise<void> {
     if (showMsg) {
       const labels: Record<UpscaleMode, string> = {
         dlaa: 'DLAA 1.0× (Native Temporal SR)',
+        'tsr-fine': 'TSR Fine 0.875×',
         'tsr-quality': 'TSR Quality 0.75× (56% Raster · Negative LOD Bias)',
         'tsr-balanced': 'TSR Balanced 0.67× (44% Raster · Negative LOD Bias)',
         'tsr-perf': 'TSR Perf 0.58× (34% Raster · Negative LOD Bias)',

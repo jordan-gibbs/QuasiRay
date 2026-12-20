@@ -1,3 +1,4 @@
+export { setLightSphere } from './setLightSphere';
 export { QuasiRayRenderer, QuasiRayRenderer as GaussianGIRenderer } from './QuasiRayRenderer';
 export type {
   QuasiRayOptions, QuasiRayStats,

@@ -25,6 +25,9 @@ export class WebGPUTimestampProfiler {
   private nextSlotIdx = 0;
   private smoothedMs = new Map<string, number>();
   private orderedNames: string[] = [];
+  // Optional benchmarking hook. Capture it at submit so a delayed readback
+  // still belongs to the frame that issued the timestamp queries.
+  public onPass?: (name: string, ms: number) => void;
 
   /** Approximate scaling factor from local GPU to RTX 3060 Laptop reference budget */
   public scaleTo3060 = 1.0;
@@ -123,6 +126,7 @@ export class WebGPUTimestampProfiler {
     this.activeSlot = null;
     if (!slot || slot.passNames.length === 0) return;
 
+    const onPass = this.onPass;
     const capturedCount = slot.passNames.length;
     const capturedEntries = slot.allEntries.map((e) => ({ ...e }));
     slot.inFlight = true;
@@ -140,6 +144,7 @@ export class WebGPUTimestampProfiler {
             if (dtNs < 0 || dtNs >= 5e9) continue;
             ms = dtNs * 1e-6;
           }
+          onPass?.(entry.name, ms);
           const prev = this.smoothedMs.get(entry.name);
           this.smoothedMs.set(entry.name, prev === undefined ? ms : prev * (1 - alpha) + ms * alpha);
         }

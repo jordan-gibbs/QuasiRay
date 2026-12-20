@@ -53,6 +53,7 @@ export interface HdriGpuResources {
   cdfWidth: number;
   cdfHeight: number;
   totalLuminance: number;
+  peakToMean: number;
   sunDir: [number, number, number];
   destroy: () => void;
 }
@@ -1555,6 +1556,7 @@ export function uploadHdriToGpu(device: GPUDevice, data: HdriEnvData): HdriGpuRe
   const dPhiCdf = TWO_PI / cdfW;
   const dThetaCdf = PI / cdfH;
   let totalLumCdf = 0.0;
+  let peakLum = 0.0;
   let totalW = 0.0;
 
   for (let y = 0; y < cdfH; y++) {
@@ -1571,6 +1573,7 @@ export function uploadHdriToGpu(device: GPUDevice, data: HdriEnvData): HdriGpuRe
       const g = halfToFloat(data.rgba16f[p4 + 1]);
       const b = halfToFloat(data.rgba16f[p4 + 2]);
       const lum = Math.max(0.0, 0.2126 * r + 0.7152 * g + 0.0722 * b);
+      peakLum = Math.max(peakLum, lum);
       pdfOmega[idx] = lum;
       totalLumCdf += lum * solidAngle;
       const w = lum * sinT;
@@ -1669,6 +1672,8 @@ export function uploadHdriToGpu(device: GPUDevice, data: HdriEnvData): HdriGpuRe
     cdfWidth: cdfW,
     cdfHeight: cdfH,
     totalLuminance: totalLumCdf > 1e-6 ? totalLumCdf : data.totalLuminance,
+    // The CDF of large maps is subsampled and could have missed a small bright emitter.
+    peakToMean: cdfW === width && cdfH === height ? peakLum * 4 * PI * invTotalLum : Infinity,
     sunDir: [data.sunDir[0], data.sunDir[1], data.sunDir[2]],
     destroy,
   };

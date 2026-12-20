@@ -1,4 +1,5 @@
 import * as THREE from 'three/webgpu';
+import { addSolid, planReceivers } from './receiverSampling';
 
 /**
  * Stride of each Gaussian node in Float32 units:
@@ -372,6 +373,7 @@ interface CollectedTri {
   map: THREE.Texture | null;
   emissiveMap: THREE.Texture | null;
   emissiveIntensity: number;
+  twoSided: boolean;
 }
 
 /**
@@ -379,15 +381,18 @@ interface CollectedTri {
  * Normal-Partitioned, Moment-Matched Anisotropic 2D Surfel-Gaussian Light Proxy.
  */
 export function buildGaussianProxyFromScene(
-  scene: THREE.Scene,
+  scene: THREE.Object3D,
   targetL0Budget = 4096,
-  normalPartitioned = true
+  normalPartitioned = true,
+  worldLighting = false,
+  excludedRoots?: ReadonlySet<THREE.Object3D>
 ): GaussianProxyHierarchy {
   const t0 = performance.now();
   scene.updateMatrixWorld(true);
 
   const texCache = new TextureSamplerCache();
   const tris: CollectedTri[] = [];
+  const solids = { positions: [] as number[], bounds: [] as THREE.Box3[] };
   const boundsMin = new THREE.Vector3(Infinity, Infinity, Infinity);
   const boundsMax = new THREE.Vector3(-Infinity, -Infinity, -Infinity);
 
@@ -409,6 +414,12 @@ export function buildGaussianProxyFromScene(
     if (obj.userData?.isProxyOverlay || obj.userData?.excludeFromRadianceCache) return;
     const mesh = obj as THREE.Mesh;
     if (!mesh.isMesh || !mesh.geometry) return;
+    if (excludedRoots?.size) {
+      for (let ancestor: THREE.Object3D | null = mesh; ancestor; ancestor = ancestor.parent) {
+        if (excludedRoots.has(ancestor)) return;
+        if (ancestor === scene) break;
+      }
+    }
 
     const instMesh = (mesh as THREE.InstancedMesh).isInstancedMesh ? (mesh as THREE.InstancedMesh) : null;
     const skinnedMesh = (mesh as THREE.SkinnedMesh).isSkinnedMesh && (mesh as THREE.SkinnedMesh).skeleton
@@ -445,12 +456,19 @@ export function buildGaussianProxyFromScene(
         }
       }
 
+      const instanceStart = tris.length;
+      const mirrored = worldLighting && mw.determinant() < 0;
+      let solid = worldLighting;
       for (const grp of groups) {
         const rawMat = (Array.isArray(mesh.material)
           ? matList[grp.materialIndex ?? 0]
           : mesh.material) as any;
         if (!rawMat || rawMat.visible === false) continue;
+        if(forwardAlpha(rawMat))continue;
         if (rawMat.opacity !== undefined && rawMat.opacity < 0.25) continue;
+        if (rawMat.side !== THREE.FrontSide || rawMat.transparent || rawMat.alphaTest > 0 || rawMat.alphaHash ||
+            rawMat.clippingPlanes?.length ||
+            rawMat.alphaMap || rawMat.transmission > 0 || rawMat.opacity < 1) solid = false;
 
         if (rawMat.color) linCol.copy(rawMat.color);
         else linCol.setRGB(0.8, 0.8, 0.8);
@@ -466,8 +484,10 @@ export function buildGaussianProxyFromScene(
         const emissiveMap: THREE.Texture | null = rawMat.emissiveMap ?? null;
         const useVertexColors = Boolean(rawMat.vertexColors && colorAttr);
 
-        const end = Math.min(grp.start + grp.count, totalCount);
-        for (let k = grp.start; k + 2 < end; k += 3) {
+        const range = geom.drawRange;
+        const begin = worldLighting ? Math.max(grp.start, range.start) : grp.start;
+        const end = Math.min(grp.start + grp.count, totalCount, worldLighting ? range.start + range.count : Infinity);
+        for (let k = begin; k + 2 < end; k += 3) {
           const i0 = idxAttr ? idxAttr.getX(k) : k;
           const i1 = idxAttr ? idxAttr.getX(k + 1) : k + 1;
           const i2 = idxAttr ? idxAttr.getX(k + 2) : k + 2;
@@ -500,6 +520,7 @@ export function buildGaussianProxyFromScene(
 
           const area = 0.5 * dblArea * instStep;
           triN.divideScalar(dblArea);
+          if (worldLighting && mirrored !== (rawMat.side === THREE.BackSide)) triN.negate();
 
           boundsMin.min(vA).min(vB).min(vC);
           boundsMax.max(vA).max(vB).max(vC);
@@ -538,9 +559,11 @@ export function buildGaussianProxyFromScene(
             map,
             emissiveMap,
             emissiveIntensity: emiInt,
+            twoSided: worldLighting && rawMat.side === THREE.DoubleSide,
           });
         }
       }
+      if (solid) addSolid(solids, tris, instanceStart, mirrored);
     }
   });
 
@@ -565,6 +588,8 @@ export function buildGaussianProxyFromScene(
   // Area-stratified deterministic sampling across all triangles:
   // Large walls automatically subdivide into clean regular sub-Gaussians;
   // Dense glTF meshes (Sponza / Helmet) sample uniformly by area so every m^2 gets balanced proxy density!
+  const plan = worldLighting ? planReceivers(tris, solids, targetL0Budget) : null;
+  if (plan?.groups.length) totalArea = plan.area;
   const targetAreaPerSplat = totalArea / Math.max(64, targetL0Budget);
   // Area-stratified emissive reservation (caps forced emissive surfels at <=12% of budget so dense emissiveMap
   // meshes like DamagedHelmet or Sunlit Loft never blow past targetL0Budget while small area lights stay represented!)
@@ -587,22 +612,27 @@ export function buildGaussianProxyFromScene(
   let areaCarry = targetAreaPerSplat * 0.5;
   let emiAreaCarry = emissiveAreaPerSplat * 0.5;
 
-  for (let t = 0; t < tris.length; t++) {
-    const tri = tris[t];
+  const groups = plan?.groups.length ? plan.groups : null;
+  for (let t = 0; t < (groups?.length ?? tris.length); t++) {
+    const tri = groups?.[t].face ?? tris[t];
     const isEmissive = tri.er + tri.eg + tri.eb > 0.05;
     let count = 0;
-    areaCarry += tri.area;
-    while (areaCarry >= targetAreaPerSplat) {
-      areaCarry -= targetAreaPerSplat;
-      count++;
-    }
-    if (isEmissive) {
-      emiAreaCarry += tri.area;
-      if (count === 0 && emiAreaCarry >= emissiveAreaPerSplat) {
-        emiAreaCarry -= emissiveAreaPerSplat;
-        count = 1;
-      } else if (count > 0 && emiAreaCarry >= emissiveAreaPerSplat) {
-        emiAreaCarry %= emissiveAreaPerSplat;
+    if (groups) {
+      count = groups[t].points.length / 2;
+    } else {
+      areaCarry += tri.area;
+      while (areaCarry >= targetAreaPerSplat) {
+        areaCarry -= targetAreaPerSplat;
+        count++;
+      }
+      if (isEmissive) {
+        emiAreaCarry += tri.area;
+        if (count === 0 && emiAreaCarry >= emissiveAreaPerSplat) {
+          emiAreaCarry -= emissiveAreaPerSplat;
+          count = 1;
+        } else if (count > 0 && emiAreaCarry >= emissiveAreaPerSplat) {
+          emiAreaCarry %= emissiveAreaPerSplat;
+        }
       }
     }
     if (count === 0) continue;
@@ -637,24 +667,23 @@ export function buildGaussianProxyFromScene(
     const spanV = Math.max(0, p1v, p2v) - Math.min(0, p1v, p2v);
     const aspect = count <= 2 ? Math.max(0.35, Math.min(3.2, Math.sqrt(Math.max(spanU, 1e-4) / Math.max(spanV, 1e-4)))) : 1.0;
 
-    const splatArea = isEmissive && count === 1 && tri.area < targetAreaPerSplat
+    const splatArea = groups && plan ? plan.sampleArea / (isEmissive ? 1 + plan.boost : 1)
+      : isEmissive && count === 1 && tri.area < targetAreaPerSplat
       ? tri.area
       : Math.max(tri.area / count, targetAreaPerSplat * 0.6);
     const baseRadius = Math.sqrt(splatArea / Math.PI) * 1.25;
     const sigmaU = baseRadius * aspect;
     const sigmaV = baseRadius / aspect;
 
-    // Regular barycentric grid if many samples on one large triangle, else R2 quasi-random
-    const gridN = count >= 4 ? Math.ceil(Math.sqrt(count)) : 0;
+    // R2 also covers the last strip of a large face when its allocation
+    // is not a perfect square. An incomplete square grid leaves holes.
 
     for (let s = 0; s < count; s++) {
       let r1: number;
       let r2: number;
-      if (gridN > 0) {
-        const gx = (s % gridN + 0.5) / gridN;
-        const gy = (Math.floor(s / gridN) + 0.5) / gridN;
-        r1 = Math.min(0.999, gx);
-        r2 = Math.min(0.999, gy);
+      if (groups) {
+        r1 = groups[t].points[2 * s];
+        r2 = groups[t].points[2 * s + 1];
       } else if (count === 1) {
         r1 = 0.3333;
         r2 = 0.3333;
@@ -751,4 +780,10 @@ export function buildGaussianProxyFromScene(
     boundsMax,
     normalPartitioned,
   };
+}
+
+function forwardAlpha(m:any){
+  return !!(m && m.transparent && !m.depthWrite && m.blending===THREE.NormalBlending &&
+    !m.alphaHash && !(m.alphaTest>0) && !(m.transmission>0) && !m.transmissionNode &&
+    (m.isMeshStandardMaterial || m.isMeshBasicMaterial));
 }

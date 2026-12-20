@@ -1,11 +1,7 @@
-// Pass 1 (V9 Flicker-Free Directional L1-SH Surfel Radiance Cache):
-// Updates the O(1) Normal-Partitioned Gaussian Surfel Radiance Cache with:
-//   - 2 soft BVH shadow rays per analytical light (with translucent SSS foliage pass-through!)
-//   - 2 explicit Emissive Area-Light NEE rays (power-weighted binary search on CDF -> zero orb/softbox flicker!)
-//   - 8 cosine-weighted BVH multi-bounce rays querying previous frame's cache!
-//   - Energy-weighted dominant incoming light direction (L1 SH) stored in bitangSv (zero extra storage buffers!)
-//   - Ultra-stable adaptive convergence (alpha = 0.045 when static -> rock-solid zero-boil cache; snaps on light move!)
-
+// Update the directional incident light and direct sources on mesh Gaussians.
+// A rectangle uses two rays, a point or sun uses one. Two further rays
+// sample emissive triangles. Linked worlds propagate bounces separately.
+// Other scenes trace four cosine-weighted rays against the previous field.
 struct SurfelUpdateParams {
   counts:    vec4<u32>, // 0..15:   x = numL0, y = numLights, z = tableMask, w = frameIndex
   counts2:   vec4<u32>, // 16..31:  x = numEmissive, y = lightChanged, z = resetFlag, w = numParticleLights (0..16)
@@ -15,6 +11,10 @@ struct SurfelUpdateParams {
   tlasCfg:   vec4<u32>,                // 320..335  (x = numInstances, y = refitting, z = cache visibility, w = stable updates)
   instances: array<TlasInstance, 16>,  // 336..2895 (2560 bytes)
   rects:     array<RectFrame, 8>,
+  transport: vec4<u32>, // x = directions | sky guide << 7 | mobile count << 8, y = 1 on first build, else moved slots << 1
+  dirtyMin:  vec4<f32>, // swept world bounds of all changed rigid instances
+  dirtyMax:  vec4<f32>,
+  visit: VisitSet,
 };
 
 struct ParticleLightBlock {
@@ -27,7 +27,7 @@ struct ParticleLightBlock {
 @group(0) @binding(3) var<storage, read> triShade: array<TriShade>;
 @group(0) @binding(4) var<storage, read> gaussiansIn: array<Gaussian>;
 @group(0) @binding(5) var<storage, read_write> gaussiansOut: array<Gaussian>;
-@group(0) @binding(6) var<storage, read> hashMeta: array<vec2<u32>>;
+// Binding 6 is supplied by fieldBinding. Only the field variants write the suffix.
 @group(0) @binding(7) var<storage, read> hashIndices: array<u32>;
 @group(0) @binding(8) var<storage, read> emissiveTris: array<EmissiveTri>;
 @group(0) @binding(9) var envTex: texture_2d<f32>;
@@ -36,6 +36,27 @@ struct ParticleLightBlock {
 
 fn luma(c: vec3<f32>) -> f32 {
   return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+fn surfelTransmits(tag:f32,triId:u32,orig:vec3f,dir:vec3f)->bool{
+  // Transmitted light contributes to the surfel as before. Never
+  // promote a glass or stochastic foliage pass to a clear segment.
+  if (tag > 0.5) { return true; }
+  // Support translucent SSS leaves (tag < -0.05): allow partial stochastic light transmission through thin foliage
+  if (tag < -0.05) {
+    let sssTrans = select(clamp(-tag * 0.5, 0.0, 0.35), 0.35, tag < -0.5);
+    let leafH = pcgHash(
+      (triId * 668265263u) ^
+      (params.counts.w * 374761393u) ^
+      bitcast<u32>(orig.x) ^
+      (bitcast<u32>(orig.y) * 1664525u) ^
+      (bitcast<u32>(orig.z) * 1013904223u) ^
+      (bitcast<u32>(dir.x) * 2246822519u) ^
+      (bitcast<u32>(dir.z) * 3266489917u)
+    );
+    if (f32(leafH & 0x00ffffffu) * (1.0 / 16777216.0) < sssTrans) { return true; }
+  }
+  return false;
 }
 
 // 1 = blocked, 2 = clear, 4 = light reaches the surfel but the observation
@@ -49,23 +70,31 @@ fn surfelShadow(orig: vec3<f32>, dir: vec3<f32>, tMin: f32, tMax: f32) -> u32 {
   var stack: array<u32, 32>;
 
   // V28 2-Level Dynamic BLAS/TLAS traversal (dynamic-first): Pass 1 sees 100% of hero/furniture instances!
+  var visits=0u;
+  if(qr_instMask){visits=instanceMask(orig,invDirW,dir,0.,tMin,tMax,0u,numInst,false);}
   for (var ii = 0u; ii < numInst; ii = ii + 1u) {
-    let instIdx = numInst - 1u - ii;
-    if (params.instances[instIdx].aabbMaxActive.w < 0.5) { continue; }
+    var instIdx = numInst - 1u - ii;
+    if(qr_instMask){
+      if(visits==0u){break;}
+      instIdx=firstLeadingBit(visits);
+      visits^=1u<<instIdx;
+    }else if (params.instances[instIdx].aabbMaxActive.w < 0.5) { continue; }
 
     var rOrig = orig;
     var rDir = dir;
     var rInvDir = invDirW;
     if (instIdx > 0u) {
-      let dInst = intersectAABB(
-        orig,
-        invDirW,
-        tMin,
-        tMax,
-        params.instances[instIdx].aabbMinRoot.xyz,
-        params.instances[instIdx].aabbMaxActive.xyz
-      );
-      if (dInst >= tMax || dInst >= 1e29) { continue; }
+      if(!qr_instMask){
+        let dInst = intersectAABB(
+          orig,
+          invDirW,
+          tMin,
+          tMax,
+          params.instances[instIdx].aabbMinRoot.xyz,
+          params.instances[instIdx].aabbMaxActive.xyz
+        );
+        if (dInst >= tMax || dInst >= 1e29) { continue; }
+      }
       let im = params.instances[instIdx].invMatrix;
       rOrig = (im * vec4<f32>(orig, 1.0)).xyz;
       rDir = (im * vec4<f32>(dir, 0.0)).xyz;
@@ -80,39 +109,44 @@ fn surfelShadow(orig: vec3<f32>, dir: vec3<f32>, tMin: f32, tMax: f32) -> u32 {
       let triCount = nodeMeta >> 24u;
       if (triCount > 0u) {
         let firstTri = nodeMeta & 0x00ffffffu;
-        for (var i = 0u; i < triCount; i = i + 1u) {
-          let triId = firstTri + i;
-          let tg = triGeom[triId];
-          let pvec = cross(rDir, tg.e2.xyz);
-          let det = dot(tg.e1.xyz, pvec);
-          if (abs(det) < 1e-7) { continue; }
-          let invDet = 1.0 / det;
-          let tvec = rOrig - tg.v0.xyz;
-          let u = dot(tvec, pvec) * invDet;
-          if (u < 0.0 || u > 1.0) { continue; }
-          let qvec = cross(tvec, tg.e1.xyz);
-          let v = dot(rDir, qvec) * invDet;
-          if (v < 0.0 || u + v > 1.0) { continue; }
-          let t = dot(tg.e2.xyz, qvec) * invDet;
-          if (!(t > tMin && t < tMax)) { continue; }
-          // Transmitted light contributes to the surfel as before. Never
-          // promote a glass or stochastic foliage pass to a clear segment.
-          if (tg.e2.w > 0.5) { visibility = 4u; continue; }
-          // Support translucent SSS leaves (tg.e2.w < -0.05): allow partial stochastic light transmission through thin foliage
-          if (tg.e2.w < -0.05) {
-            let sssTrans = select(clamp(-tg.e2.w * 0.5, 0.0, 0.35), 0.35, tg.e2.w < -0.5);
-            let leafH = pcgHash(
-              (triId * 668265263u) ^
-              (params.counts.w * 374761393u) ^
-              bitcast<u32>(orig.x) ^
-              (bitcast<u32>(orig.y) * 1664525u) ^
-              (bitcast<u32>(orig.z) * 1013904223u) ^
-              (bitcast<u32>(dir.x) * 2246822519u) ^
-              (bitcast<u32>(dir.z) * 3266489917u)
-            );
-            if (f32(leafH & 0x00ffffffu) * (1.0 / 16777216.0) < sssTrans) { visibility = 4u; continue; }
+        // Independent triangle tests, original order and world-space leaf
+        // hash. A transmitted hit cannot hide an opaque hit behind it.
+        if(qr_sharedRays){
+          for(var i=0u;i<triCount;i+=2u){
+            let ai=firstTri+i;
+            let bi=firstTri+min(i+1u,triCount-1u);
+            let a=triGeom[ai];
+            let b=triGeom[bi];
+            let ha=intersectTriangle(rOrig,rDir,a,tMin,tMax,1e-7).hit;
+            let hb=intersectTriangle(rOrig,rDir,b,tMin,tMax,1e-7).hit;
+            if(ha){
+              if(!surfelTransmits(a.e2.w,ai,orig,dir)){return 1u;}
+              visibility=4u;
+            }
+            if(hb && ai!=bi){
+              if(!surfelTransmits(b.e2.w,bi,orig,dir)){return 1u;}
+              visibility=4u;
+            }
           }
-          return 1u;
+        }else{
+          for (var i = 0u; i < triCount; i = i + 1u) {
+            let triId = firstTri + i;
+            let tg = triGeom[triId];
+            let pvec = cross(rDir, tg.e2.xyz);
+            let det = dot(tg.e1.xyz, pvec);
+            if (abs(det) < 1e-7) { continue; }
+            let invDet = 1.0 / det;
+            let tvec = rOrig - tg.v0.xyz;
+            let u = dot(tvec, pvec) * invDet;
+            if (u < 0.0 || u > 1.0) { continue; }
+            let qvec = cross(tvec, tg.e1.xyz);
+            let v = dot(rDir, qvec) * invDet;
+            if (v < 0.0 || u + v > 1.0) { continue; }
+            let t = dot(tg.e2.xyz, qvec) * invDet;
+            if (!(t > tMin && t < tMax)) { continue; }
+            if(!surfelTransmits(tg.e2.w,triId,orig,dir)){return 1u;}
+            visibility=4u;
+          }
         }
         if (sp == 0) { break; }
         sp = sp - 1;
@@ -156,13 +190,14 @@ fn surfelShadow(orig: vec3<f32>, dir: vec3<f32>, tMin: f32, tMax: f32) -> u32 {
   return visibility;
 }
 
-fn traceClosestHit(orig: vec3<f32>, dir: vec3<f32>, tMin: f32, tMaxIn: f32) -> HitInfo {
+// A half-open instance range separates immutable architecture from moving props.
+fn traceSegment(orig: vec3<f32>, dir: vec3<f32>, tMin: f32, tMaxIn: f32, first: u32, end: u32) -> HitInfo {
   var emptyInfo: HitInfo;
   emptyInfo.hit = false;
   emptyInfo.t = tMaxIn;
   if (!(dot(dir, dir) > 1e-12) || !(dot(orig, orig) >= 0.0) || !(tMaxIn > tMin)) { return emptyInfo; }
   let invDirW = safeInvDir(dir);
-  let numInst = min(max(params.tlasCfg.x, 1u), 16u);
+  let numInst = min(end, 16u);
   var stack: array<u32, 32>;
   var bestT = tMaxIn;
   var bestTri = 0u;
@@ -171,23 +206,31 @@ fn traceClosestHit(orig: vec3<f32>, dir: vec3<f32>, tMin: f32, tMaxIn: f32) -> H
   var bestV = 0.0;
   var didHit = false;
 
-  for (var ii = 0u; ii < numInst; ii = ii + 1u) {
-    let instIdx = numInst - 1u - ii;
-    if (params.instances[instIdx].aabbMaxActive.w < 0.5) { continue; }
+  var visits=0u;
+  if(qr_instMask){visits=instanceMask(orig,invDirW,dir,0.,tMin,tMaxIn,first,numInst,false);}
+  for (var ii = 0u; ii + first < numInst; ii = ii + 1u) {
+    var instIdx = numInst - 1u - ii;
+    if(qr_instMask){
+      if(visits==0u){break;}
+      instIdx=firstLeadingBit(visits);
+      visits^=1u<<instIdx;
+    }else if (params.instances[instIdx].aabbMaxActive.w < 0.5) { continue; }
 
     var rOrig = orig;
     var rDir = dir;
     var rInvDir = invDirW;
     if (instIdx > 0u) {
-      let dInst = intersectAABB(
-        orig,
-        invDirW,
-        tMin,
-        bestT,
-        params.instances[instIdx].aabbMinRoot.xyz,
-        params.instances[instIdx].aabbMaxActive.xyz
-      );
-      if (dInst >= bestT) { continue; }
+      if(!qr_instMask || bestT<tMaxIn){
+        let dInst = intersectAABB(
+          orig,
+          invDirW,
+          tMin,
+          bestT,
+          params.instances[instIdx].aabbMinRoot.xyz,
+          params.instances[instIdx].aabbMaxActive.xyz
+        );
+        if (dInst >= bestT) { continue; }
+      }
       let im = params.instances[instIdx].invMatrix;
       rOrig = (im * vec4<f32>(orig, 1.0)).xyz;
       rDir = (im * vec4<f32>(dir, 0.0)).xyz;
@@ -270,6 +313,7 @@ fn traceClosestHit(orig: vec3<f32>, dir: vec3<f32>, tMin: f32, tMaxIn: f32) -> H
   info.hit = didHit;
   info.t = bestT;
   info.triIdx = bestTri;
+  info.instanceId = bestInst;
   if (didHit) {
     let tg = triGeom[bestTri];
     let ts = triShade[bestTri];
@@ -355,12 +399,93 @@ fn sampleEmissiveTriIdx(u: f32, numEmi: u32) -> u32 {
   return lo;
 }
 
+// Trace independent direct-light tests together. Keep the original source
+// order and sample sequence for the reduction, including the two emissive
+// draws after all analytic lights. Eight rectangles plus two triangle rays
+// are the largest possible packet. Each lane handles at most three tests.
+var<workgroup> sourceHits:array<u32,144>;
+var<workgroup> sourceCache:array<u32,8>;
+
+fn packetHit(which:u32,initial:u32,old:u32,flags:u32,pos:vec3f,normal:vec3f,origin:vec3f)->u32 {
+  var seed=initial;
+  var k=which;
+  var ray=vec3f(0.);
+  var far=140.;
+  let count=min(params.counts.y,8u);
+  var li=0u;
+  for(;li<count;li++){
+    let L=params.lights[li];
+    let rect=L.posType.w< -.5;
+    let countHere=select(1u,2u,rect);
+    if(k<countHere){
+      if(!rect && (flags&2u)!=0u && (flags&(4u<<li))!=0u && ((old>>(3u*li))&7u)!=0u){return 0u;}
+      if(L.posType.w>=.5){
+        ray=normalize(L.posType.xyz);
+      }else{
+        var point=L.posType.xyz;
+        if(rect){
+          if(k>0u){seed=pcgHash(pcgHash(seed));}
+          let u=vec2f(randFloat(&seed),randFloat(&seed));
+          point=rectPosition(L,params.rects[li],u);
+        }
+        let delta=point-pos;
+        let d=sqrt(max(dot(delta,delta),1e-4));
+        ray=delta/d;
+        far=d-.02;
+      }
+      if(!(dot(normal,ray)>.001)){return 0u;}
+      break;
+    }
+    k-=countHere;
+    seed=pcgHash(pcgHash(seed));
+    if(rect){seed=pcgHash(pcgHash(seed));}
+  }
+  if(li>=count){
+    if(params.counts2.x==0u || k>1u){return 0u;}
+    if(k==1u){seed=pcgHash(pcgHash(pcgHash(seed)));}
+    let tri=emissiveTris[sampleEmissiveTriIdx(randFloat(&seed),params.counts2.x)];
+    let root=sqrt(randFloat(&seed));
+    let v=root*randFloat(&seed);
+    let delta=(tri.v0Area.xyz+tri.e1Cdf.xyz*(1.-root)+tri.e2Pdf.xyz*v)-pos;
+    let d2=dot(delta,delta);
+    if(d2<.002){return 0u;}
+    let d=sqrt(d2);
+    ray=delta/d;
+    far=d-.02;
+    if(!(dot(normal,ray)>.002 && dot(tri.normalP.xyz,-ray)>.002)){return 0u;}
+  }
+  return surfelShadow(origin,ray,.004,far);
+}
+
+fn directHit(key:u32,origin:vec3f,dir:vec3f,far:f32)->u32 {
+  // A skipped or borderline test must still be evaluated if requested.
+  if(qr_parallelSource && sourceHits[key]!=0u){return sourceHits[key];}
+  return surfelShadow(origin,dir,.004,far);
+}
+
 @compute @workgroup_size(64, 1, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let idx = gid.x;
-  if (idx >= params.counts.x) { return; }
+  let index=gid.x / select(1u,8u,qr_parallelSource);
+  let idx=min(index,params.counts.x-1u);
+  let lane=gid.x&7u;
+  let groupId=(gid.x&63u)>>3u;
+  let base=18u*groupId;
 
-  let g = gaussiansIn[idx];
+  var g = gaussiansIn[idx];
+  let mobileCount = params.transport.x >> 8u;
+  let firstMoving = params.counts.x - mobileCount;
+  let moving = qr_mobileField && idx >= firstMoving;
+  if (moving) {
+    let row = arrayLength(&hashIndices)-4u-8u*(params.counts.x-idx);
+    let point = bitcast<vec3f>(vec3u(hashIndices[row],hashIndices[row+1u],hashIndices[row+2u]));
+    let n = bitcast<vec3f>(vec3u(hashIndices[row+4u],hashIndices[row+5u],hashIndices[row+6u]));
+    let t = params.instances[hashIndices[row+3u]];
+    let basis = mat3x3f(t.worldMatrix[0].xyz,t.worldMatrix[1].xyz,t.worldMatrix[2].xyz);
+    let transformed = (transpose(t.invMatrix)*vec4f(n,0.0)).xyz;
+    let area = bitcast<f32>(hashIndices[row+7u])*abs(determinant(basis))*length(transformed);
+    g.posArea = vec4f((t.worldMatrix*vec4f(point,1.0)).xyz,area);
+    g.normalRgh = vec4f(normalize(transformed),g.normalRgh.w);
+  }
   let pos = g.posArea.xyz;
   let normal = normalize(g.normalRgh.xyz);
   let albedo = g.albedoMet.xyz;
@@ -373,21 +498,90 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let numLights = min(params.counts.y, 8u);
   let numEmi = params.counts2.x;
 
-  // 1. Exact BVH-occluded Direct Analytical Area Lighting (2 samples/light)
+  // 1. Direct lighting with per-source visibility.
   var directIrrad = vec3<f32>(0.0);
   var dirAccum = vec3<f32>(0.0);
   var energyAccum = 0.0;
   var litMask = 0u;
   var reliableMask = 0u;
+  let flags = bitcast<u32>(params.visit.hi.w);
+  let fieldActive = qr_fieldReuse && (flags & 2u) != 0u;
+  // Keep the 17 vec2 rows of angular lookup per surface ahead of this
+  // cache. The motion grid remains at the very end of the same buffer.
+  let fieldBase = params.counts.z + 1u + select(0u,53u*params.counts.x,qr_dirTable);
+  var oldVisibility = 0u;
+  var newVisibility = 0u;
+  var rectSlot = 0u;
+  if (fieldActive && index<params.counts.x && (!qr_parallelSource || lane==0u)) { oldVisibility = hashMeta[fieldBase+idx].x; }
+  if(qr_parallelSource){
+    if(lane==0u){sourceCache[groupId]=oldVisibility;}
+    workgroupBarrier();
+    // The last, possibly partial workgroup must reach both barriers.
+    let upper=select(0u,numLights*2u+select(0u,2u,numEmi>0u),index<params.counts.x);
+    for(var k=lane;k<upper;k+=8u){
+      sourceHits[base+k]=packetHit(k,seed,sourceCache[groupId],flags,pos,normal,origin);
+    }
+    workgroupBarrier();
+    if(lane!=0u){return;}
+  }
+  if(index>=params.counts.x){return;}
+  if (!moving && (params.transport.w & 1u) != 0u && params.counts2.x == 0u && params.counts.w >= 2u) {
+    let center = (params.dirtyMax.xyz+params.dirtyMin.xyz)*0.5;
+    let radius = length(params.dirtyMax.xyz-params.dirtyMin.xyz)*0.5;
+    var affected = false;
+    for (var i=0u;i<min(params.counts.y,8u);i++) {
+      if (mayCrossShadow(center-pos,radius,pos,params.lights[i],params.rects[i])) {
+        affected = true;
+        break;
+      }
+    }
+    if (!affected) {
+      // Preserve converged area-light samples when the prop moved elsewhere.
+      // Bounce propagation still updates indirect light over the whole graph.
+      var o = g;
+      o.radCount = vec4f(max(vec3f(0.0),prevRad - g.indirectSu.xyz*mix(albedo,vec3f(1.),.04*smoothstep(.38,.75,g.normalRgh.w))*(1.0-met)),g.radCount.w);
+      o.indirectSu = vec4f(0.0);
+      if((flags&0x2000000u)!=0u){o.radCount=g.radCount;o.indirectSu=g.indirectSu;}
+      gaussiansOut[idx] = o;
+      return;
+    }
+  }
+
+  var cursor=base;
   for (var li = 0u; li < numLights; li = li + 1u) {
     let L = params.lights[li];
     var lightAccum = vec3<f32>(0.0);
     let rectangle = L.posType.w < -0.5;
+    let keep = fieldActive && (flags & (4u << li)) != 0u;
+    let cachedHit = select(0u,(oldVisibility >> (3u*li)) & 7u,keep && !rectangle);
+    let bank = qr_fieldIntegral && fieldActive && rectangle && rectSlot < ((flags >> 10u) & 15u);
+    let row = fieldBase + params.counts.x + 4u * (rectSlot * params.counts.x + idx);
+    let beforeMoment = vec4f(dirAccum,energyAccum);
+    var priorWindow = WindowIntegral();
+    if (bank) {
+      rectSlot++;
+      if (keep) { priorWindow = loadWindow(row); }
+      // During a different source's edit the linked path discards the old
+      // combined source. Reuse only this independent, mature area integral.
+      // Static passes still use the original estimator and refine the bank.
+      if (params.counts2.y != 0u && priorWindow.count >= 24.0) {
+        directIrrad += priorWindow.energy;
+        dirAccum += priorWindow.moment.xyz;
+        energyAccum += priorWindow.moment.w;
+        // Two samples each consume two PCG draws. Later sources and
+        // emissive NEE must see the same sequence with either branch.
+        seed = pcgHash(pcgHash(pcgHash(pcgHash(seed))));
+        // Visibility evidence is disabled for light edits below.
+        continue;
+      }
+    }
     let samples = select(1u, 2u, rectangle);
     let invSamples = 1.0 / f32(samples);
     // A rectangle contributes evidence only if both sampled points agree.
     var consensus = 3u;
     for (var s = 0u; s < samples; s = s + 1u) {
+      // Advance even for cached, back-facing or degenerate samples.
+      cursor++;
       let u = vec2<f32>(randFloat(&seed), randFloat(&seed));
       if (L.posType.w < 0.5) {
         var lPos = L.posType.xyz;
@@ -398,7 +592,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let dir = toL / d;
         let ndl = dot(normal, dir);
         if (!(ndl > 0.001)) { consensus = 0u; continue; }
-        let observed = surfelShadow(origin, dir, 0.004, d - 0.02);
+        var observed = cachedHit;
+        if (observed == 0u) { observed = directHit(cursor-1u,origin,dir,d-.02); }
+        if (fieldActive && !rectangle) { newVisibility |= observed << (3u*li); }
         consensus &= select(0u, observed, ndl > 0.08 && d > 0.12);
         if (observed != 1u) {
           var cosEmitter = 1.0;
@@ -413,7 +609,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let dir = normalize(L.posType.xyz);
         let ndl = dot(normal, dir);
         if (!(ndl > 0.001)) { consensus = 0u; continue; }
-        let observed = surfelShadow(origin, dir, 0.004, 140.0);
+        var observed = cachedHit;
+        if (observed == 0u) { observed = directHit(cursor-1u,origin,dir,140.); }
+        if (fieldActive && !rectangle) { newVisibility |= observed << (3u*li); }
         consensus &= select(0u, observed, ndl > 0.08);
         if (observed != 1u) {
           let lightContrib = L.colorInt.xyz * ndl;
@@ -428,12 +626,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     litMask |= select(0u, bit, consensus == 2u);
     reliableMask |= select(0u, bit, consensus != 0u);
     directIrrad = directIrrad + lightAccum * invSamples;
+    if (bank) {
+      extendWindow(row,priorWindow,lightAccum*invSamples,vec4f(dirAccum,energyAccum)-beforeMoment);
+    }
   }
+  if (fieldActive) { putField(fieldBase+idx,vec2u(newVisibility,0u)); }
 
   // 2. Explicit Emissive-Triangle NEE (2 stratified samples -> smooth orb & ceiling light on surfels!)
   if (numEmi > 0u) {
     var emiAccum = vec3<f32>(0.0);
     for (var s = 0u; s < 2u; s = s + 1u) {
+      cursor++;
       let triIdx = sampleEmissiveTriIdx(randFloat(&seed), numEmi);
       let et = emissiveTris[triIdx];
       let sr1 = sqrt(randFloat(&seed));
@@ -448,7 +651,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       let ndl = dot(normal, dir);
       let lCos = dot(et.normalP.xyz, -dir);
       if (ndl > 0.002 && lCos > 0.002) {
-        if (surfelShadow(origin, dir, 0.004, d - 0.02) != 1u) {
+        if (directHit(cursor-1u,origin,dir,d-.02) != 1u) {
           let geomTerm = (ndl * lCos) / max(d2, 0.04);
           let pdfArea = max(et.e2Pdf.w, 1e-5);
           // Clamp extreme close-range Jacobian singularities gently
@@ -492,13 +695,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   // 3. Exact 2-Level TLAS BVH4 Multi-Bounce (4 stratified cosine rays/frame -> 2x faster with 12-instance TLAS + silky temporal convergence!)
   var bounceSum = vec3<f32>(0.0);
   let multiBounceGain = params.tuning.y;
-  for (var b = 0u; b < 4u; b = b + 1u) {
+  // The linked path gathers after the direct sources are complete.
+  let linked = params.transport.x != 0u;
+  for (var b = 0u; b < select(4u, 0u, linked); b = b + 1u) {
     let u = vec2<f32>(
       (f32(b) + randFloat(&seed)) * 0.25,
       randFloat(&seed)
     );
     let bDir = sampleCosineHemisphere(u, normal);
-    let hit = traceClosestHit(origin, bDir, 0.004, 120.0);
+    let hit = traceSegment(origin, bDir, 0.004, 120.0, 0u, params.tlasCfg.x);
     var bounceSample = vec3<f32>(0.0);
     if (hit.hit) {
       // Skip emissive hits in indirect bounce since emissives are already explicitly NEE-sampled above!
@@ -528,7 +733,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
   let bounceIrrad = bounceSum * 0.25;
 
-  let diffAlbedo = albedo * (1.0 - met);
+  let diffAlbedo = mix(albedo,vec3f(1.),.04*smoothstep(.38,.75,g.normalRgh.w)) * (1.0 - met);
   let targetOut = directIrrad * (diffAlbedo * INV_PI) + bounceIrrad * (diffAlbedo * multiBounceGain) + emissive;
   let clampedTarget = min(targetOut, vec3<f32>(60.0));
 
@@ -568,6 +773,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     history = litMask | (reliableMask << 8u) | (stable << 16u);
   }
   outG.radCount = vec4<f32>(mix(prevRad, clampedTarget, alpha), f32(history));
+  if (linked) {
+    // Keep only the direct source between edits. Feedback from the old light
+    // would otherwise be added again every time the graph is evaluated.
+    let previousSource = max(vec3f(0.0), prevRad - diffAlbedo * g.indirectSu.xyz);
+    let sourceAlpha = select(alpha, 1.0, lightMode != 0u || params.tlasCfg.y != 0u || reset);
+    outG.indirectSu = vec4f(0.0);
+    outG.radCount = vec4f(mix(previousSource, clampedTarget, sourceAlpha), f32(history));
+    if((flags&0x2000000u)!=0u){
+      let seed=max(vec3f(0.),min(g.indirectSu.xyz,(vec3f(60.)-outG.radCount.xyz)/max(diffAlbedo,vec3f(1e-6))));
+      outG.indirectSu=vec4f(seed,0.);
+      outG.radCount=vec4f(outG.radCount.xyz+diffAlbedo*seed,f32(history));
+    }
+  }
   if (reset) {
     outG.bitangSv = vec4<f32>(curDomDir, curDirWeight);
   } else {

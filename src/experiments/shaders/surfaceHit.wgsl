@@ -1,4 +1,4 @@
-// Only included in the opaque and glass tracing modules. 256 x 160 B = 40 KiB,
+// Only included in the opaque and glass tracing modules. 256 x 208 B = 52 KiB,
 // using a uniform buffer because the opaque pass already uses eight storage buffers.
 struct SurfaceMaterial {
   absorptionThin: vec4<f32>, // rgb Beer tint, w thin-walled
@@ -11,6 +11,9 @@ struct SurfaceMaterial {
   roughV: vec4<f32>,
   metalU: vec4<f32>,
   metalV: vec4<f32>,
+  emission: vec4f,
+  glowU: vec4f,
+  glowV: vec4f,
 };
 @group(0) @binding(22) var surfaceAtlasTex: texture_2d<f32>;
 @group(0) @binding(23) var<uniform> hitMaterials: array<SurfaceMaterial, 256>;

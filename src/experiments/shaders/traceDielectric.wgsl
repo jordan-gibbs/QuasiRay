@@ -122,6 +122,7 @@ fn glassBudget() -> u32 {
 }
 
 struct GlassPath {
+  segment:vec3f,
   remaining: u32,
   surface: HitInfo,
   dir: vec3<f32>,
@@ -140,22 +141,24 @@ struct InternalReflection {
 // No recursion. A primary ray follows transmission deterministically and
 // reservoirs one internal reflection. Secondary rays sample one Fresnel
 // branch per interface. Only paths still inside glass spend the extra steps.
-fn walkGlass(first: HitInfo, incident: vec3<f32>, start: GlassMedia,
+fn walkGlassLayers(origin:vec3f, first: HitInfo, incident: vec3<f32>, start: GlassMedia,
              cone: f32, px: vec2<u32>, frame: u32, salt: u32, limit: u32,
-             primary: bool, optical: bool, branch: ptr<function, InternalReflection>) -> GlassPath {
+             primary: bool, optical: bool, sheetSite: i32,
+             branch: ptr<function, InternalReflection>) -> GlassPath {
   var ray = incident;
   var media = start;
   var weight = vec3<f32>(1.0);
   var h = first;
+  var segment=origin;
   var i = 0u;
   // A buried boundary changes membership only. Bound the extra queries
   // separately so it does not consume a real refraction bounce.
   for (var step = 0u; step < limit + 4u && i < limit; step++) {
-    if (!h.hit) { return GlassPath(limit - i - 1u, h, ray, weight); }
+    if (!h.hit) { return GlassPath(segment, limit - i - 1u, h, ray, weight); }
     weight *= exp(-media.inner.xyz * h.t);
     if (max(weight.r, max(weight.g, weight.b)) < 0.0005) { break; }
     if (h.transmission <= 0.05) {
-      return GlassPath(limit - i - 1u, resolveHitSurface(h, ray, cone), ray, weight);
+      return GlassPath(segment, limit - i - 1u, resolveHitSurface(h, ray, cone), ray, weight);
     }
     let next = crossInterface(media, h);
     var newOrigin = h.pos + ray * 0.0001;
@@ -164,8 +167,11 @@ fn walkGlass(first: HitInfo, incident: vec3<f32>, start: GlassMedia,
     } else {
       h = resolveHitSurface(h, ray, cone);
       let eta = media.inner.w / select(next.inner.w, max(h.ior, 1.0), h.thinWall);
-      let facet = scatterGlass(ray, h.normal, h.geomNormal, eta, h.roughness, h.thinWall,
-                               pixelR2Sample(px, frame, salt + i * 2u));
+      let paired=sheetSite>=0 && h.thinWall && h.ior>1.0001;
+      let u=vec2f(.5,fract(f32(sheetSite)/3.+.25+f32(i)*.381966));
+      let cls=select(h.roughness,0.,paired && sheetSite==3);
+      let facet = scatterGlass(ray, h.normal, h.geomNormal, eta, cls,h.thinWall && !paired,
+                               select(pixelR2Sample(px, frame, salt + i * 2u),u,paired));
       let roll = randIndep(px, frame, salt + i * 2u + 1u);
       let tir = facet.F >= 1.0;
       var side = 1.0;
@@ -176,7 +182,9 @@ fn walkGlass(first: HitInfo, incident: vec3<f32>, start: GlassMedia,
         // A polished lens keeps the first rear-surface reflection. For the
         // rest of its interfaces, follow transmission with Fresnel weighting
         // instead of randomly switching which softbox reflection is visible.
-        if (primary && (!optical || i == 0u)) {
+        // A totally reflecting side cannot spawn a transmitted branch.
+        // Save the first partial rear reflection even after such sides.
+        if (primary && (!optical || (*branch).total==0.)) {
           let w = weight * (facet.F * facet.reflectG);
           let importance = dot(w, vec3<f32>(0.2126, 0.7152, 0.0722));
           (*branch).total += importance;
@@ -199,20 +207,31 @@ fn walkGlass(first: HitInfo, incident: vec3<f32>, start: GlassMedia,
       if (i == limit) { break; }
       newOrigin = h.pos + h.geomNormal * (side * 0.0002);
     }
+    segment=newOrigin;
     h = traceClosestHit(newOrigin, ray, 0.00005, 120.0);
   }
   // Absorbed and genuinely trapped paths contribute no residual radiance.
   // Front-surface and internal reflections are accounted for separately.
   h.hit = false;
-  return GlassPath(0u, h, ray, vec3<f32>(0.0));
+  return GlassPath(segment, 0u, h, ray, vec3<f32>(0.0));
 }
+
+// Only the trace pair selected for a BVH without any dielectric triangles
+// overrides this. Glass, sun transmittance and additional emitters stay general.
+override opaqueBounceOnly: bool = false;
 
 fn followSpecular(first: HitInfo, incident: vec3<f32>, cone: f32,
                   px: vec2<u32>, frame: u32, salt: u32, remaining: u32) -> GlassPath {
-  if (!first.hit || first.transmission <= 0.05) {
-    return GlassPath(remaining - 1u, resolveHitSurface(first, incident, cone), incident, vec3<f32>(1.0));
+  if (opaqueBounceOnly || !first.hit || first.transmission <= 0.05) {
+    return GlassPath(vec3f(0.), remaining - 1u, resolveHitSurface(first, incident, cone), incident, vec3<f32>(1.0));
   }
   var unused: InternalReflection;
   let budget = min(remaining, select(7u, 17u, cone < 0.27 && (params.counts2.z & 16u) != 0u));
   return walkGlass(first, incident, airMedia(), cone, px, frame, salt, budget, false, false, &unused);
+}
+
+fn walkGlass(first: HitInfo, incident: vec3<f32>, start: GlassMedia,
+             cone: f32, px: vec2<u32>, frame: u32, salt: u32, limit: u32,
+             primary: bool, optical: bool, branch: ptr<function, InternalReflection>) -> GlassPath {
+  return walkGlassLayers(vec3f(0.),first,incident,start,cone,px,frame,salt,limit,primary,optical,-1,branch);
 }
