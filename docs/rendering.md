@@ -2,6 +2,8 @@
 
 A camera orbit changes which surface you see and which way a reflection points. Most of the diffuse light falling on a stationary table stays put. QuasiRay treats those two kinds of change separately. That decision explains both the speed of an orbit and many of the artifacts you can encounter.
 
+For the optional dynamic path, see [moving lights and persistent transport](relighting.md). The default SDK settings and kitchen continue to use standard lighting.
+
 ## Follow a frame through the code
 
 | Stage | What happens | Start reading |

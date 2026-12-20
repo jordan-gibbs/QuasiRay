@@ -1,0 +1,175 @@
+// Exercise the built ESM entry on actual WebGPU. Only one render target
+// and one GPU readback buffer are live at a time. No per-frame files.
+import { cases, fixture } from './lighting-fixtures.mjs';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import assert from 'node:assert/strict';
+import { createCanvas, ImageData } from '@napi-rs/canvas';
+import { pathToFileURL } from 'node:url';
+import { gpuTarget } from './gpu-target.mjs';
+const reference = process.env.QUASIRAY_REFERENCE;
+const { QuasiRayRenderer } = await import(reference ? pathToFileURL(reference).href : '../dist-sdk/index.js');
+const quick = process.argv.includes('--quick');
+const groups = process.argv.slice(2).filter(k => !k.startsWith('--'));
+const mode = process.argv.includes('--standard') ? 'standard' : 'dynamic';
+const rows = [];
+
+async function run() {
+  if (reference) assert.equal(mode, 'standard', 'Older SDK comparison requires --standard');
+  const width = 384, height = 256;
+  const gpu = await gpuTarget(width, height, { timestamps: false, minimumLimits: true });
+  const { errors, pixels: read } = gpu;
+  const renderer = gpu.newRenderer();
+
+  function warmth(data) {
+    const r = gpu.bgra ? 2 : 0;
+    let total = 0;
+    for (let j = 0; j < data.length; j+=4) total+=data[j+r]-data[j+2-r];
+    return Math.round(4000*total/data.length)/1000;
+  }
+  const test = groups.length ? groups : quick ? ['plaster', 'clear-glass', 'transparent-sheet', 'skin', 'dynamic-only'] : cases;
+  let gi, prev, camera;
+  let count = 0;
+  async function draw() {
+    await gpu.renderFrame(gi);
+    count++;
+  }
+  const tiers = quick ? ['ultra', 'balanced'] : ['ultra', 'high', 'balanced', 'eco'];
+  const cols = Math.min(test.length, 4);
+  if (process.argv.includes('--sheet')) mkdirSync('artifacts', { recursive: true });
+  const sheet = process.argv.includes('--sheet') && createCanvas(cols*192, Math.ceil(test.length/cols)*128);
+  try {
+    for (const [i, name] of test.entries()) {
+      const f = fixture(name);
+      console.log('Testing', mode, name);
+      if (!gi) {
+        camera = f.camera;
+        gi = new QuasiRayRenderer(renderer, f.scene, camera, {
+          lighting: mode, quality: 'ultra', proxyBudget: 4096, autoExposure: false, hdri: 'studio',
+        });
+        await gi.init();
+      } else {
+        camera.copy(f.camera);
+        gi.setScene(f.scene);
+        if (!reference) await gi.prepareScene();
+        prev.dispose();
+      }
+      prev = f;
+      gi.settings.hdriExposure = name === 'dark' ? .018 : .28;
+      const view = t => {
+        f.pose(t);
+        if (f.camera !== camera) camera.copy(f.camera);
+      };
+      for (const tier of tiers) {
+        gi.setQuality(tier);
+        const expectedPasses = mode === 'dynamic' || tier === 'ultra' || tier === 'high' ? 3 : 2;
+        assert.equal(gi.settings.atrousPasses, expectedPasses);
+        if (tier === 'ultra') assert.equal(gi.settings.causticPhotons, mode === 'dynamic' ? 16384 : 8192);
+        view(0);
+        gi.notifyLightChanged();
+        gi.resetHistory();
+        for (let k = 0; k < 7; k++) await draw();
+        const start = await read();
+        for (let k = 1; k <= 8; k++) {
+          view(k / 8);
+          gi.notifyLightGliding();
+          await draw();
+        }
+        const moving = await read();
+        gi.notifyLightChanged();
+        for (let k = 0; k < 7; k++) await draw();
+        const held = await read();
+        const stats = gi.getStats();
+        const grid = stats.resolution;
+        if (!reference) assert.equal(stats.lighting, mode);
+        assert.equal(stats.activeTier, tier);
+        assert(stats.triangles > 0 && stats.gaussiansL0 > 0 && stats.instanceCount >= 2);
+        assert.equal(grid.displayW, width);
+        assert.equal(grid.displayH, height);
+        if (mode === 'dynamic') {
+          assert.equal(grid.traceW, Math.ceil(width/3));
+          assert.equal(grid.traceH, Math.ceil(height/3));
+          assert.equal(grid.mode, 'dlaa');
+          assert.equal(stats.worldLighting.startsWith('world'), name !== 'dynamic-only', stats.worldLighting);
+        }
+        const entry = { name, tier, lighting: stats.worldLighting, trace: [grid.traceW,grid.traceH],
+          start: summary(start), moving: summary(moving), held: summary(held),
+          response: delta(start, moving), afterStop: delta(moving, held) };
+        assert(entry.response > .45, 'Frozen output ' + JSON.stringify(entry));
+        if (mode === 'dynamic' && !quick) {
+          // Lock camera and geometry. Rendering a held view supplies a noise
+          // control. Only change light flux and color in the following pass.
+          for (let k = 0; k < 12; k++) await draw();
+          const control = await read();
+          const lamps = [f.source, ...f.emitters];
+          const initial = lamps.map(l => [l.intensity, l.color.clone()]);
+          for (const lamp of lamps) {
+            lamp.intensity *= 3;
+            lamp.color.setHex(0xff4522);
+          }
+          gi.notifyLightChanged();
+          await draw();
+          const first = await read();
+          for (let k = 0; k < 11; k++) await draw();
+          const relit = await read();
+          entry.holdDelta = delta(held, control);
+          entry.firstResponse = delta(first, control);
+          entry.relight = delta(relit, control);
+          entry.lateDelta = delta(first, relit);
+          entry.warmShift = +(warmth(relit) - warmth(control)).toFixed(3);
+          assert(entry.firstResponse > 3 * entry.holdDelta && entry.relight > 3 * entry.holdDelta && entry.warmShift > 0,
+            'No isolated relighting response ' + JSON.stringify(entry));
+          lamps.forEach((l,j) => { l.intensity = initial[j][0]; l.color.copy(initial[j][1]); });
+          gi.notifyLightChanged();
+        }
+        rows.push(entry);
+        if (sheet && tier === 'ultra') {
+          if (gpu.bgra) {
+            for (let j = 0; j < moving.length; j+=4) [moving[j], moving[j+2]] = [moving[j+2], moving[j]];
+          }
+          const source = createCanvas(width,height);
+          source.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(moving),width,height),0,0);
+          sheet.getContext('2d').drawImage(source,192*(i%cols),128*Math.floor(i/cols),192,128);
+        }
+      }
+    }
+    assert.equal(rows.length, test.length * tiers.length);
+    const label = reference ? 'reference' : mode;
+    if (sheet) writeFileSync('artifacts/lighting-'+label+'.webp',sheet.toBuffer('image/webp', 92));
+    const report = {adapter: gpu.adapter, version: gi.getStats().version, mode, frames:count, rows};
+    if (process.argv.includes('--report')) {
+      mkdirSync('artifacts', {recursive:true});
+      writeFileSync('artifacts/lighting-'+label+'.json',JSON.stringify(report,null,2)+'\n');
+    }
+    const mean = rows.reduce((n,row) => n+row.afterStop,0) / rows.length;
+    console.log('Passed',rows.length,'cases in',count,'frames. Mean post-stop RGB change',mean.toFixed(3));
+    if (process.argv.includes('--json')) console.log(JSON.stringify(report));
+  } finally {
+    gi?.dispose();
+    prev?.dispose();
+    renderer.dispose();
+    gpu.dispose();
+  }
+  assert.deepEqual(errors, []);
+}
+function summary(data) {
+  let total = 0, lo = 255, hi = 0;
+  const colors = new Set();
+  for (let i = 0; i < data.length; i+=4) {
+    const c = (data[i]+data[i+1]+data[i+2])/3;
+    total += c;
+    lo = Math.min(c,lo);
+    hi = Math.max(c,hi);
+    if (colors.size < 256) colors.add((data[i]<<16)|(data[i+1]<<8)|data[i+2]);
+  }
+  const mean = total * 4 / data.length;
+  assert(mean > 1 && mean < 254 && hi-lo>12 && colors.size>64, 'Flat image '+[lo,mean,hi,colors.size]);
+  return +mean.toFixed(3);
+}
+function delta(a,b) {
+  let sum = 0;
+  for (let i = 0; i<a.length; i+=4) {
+    sum += Math.abs(a[i]-b[i])+Math.abs(a[i+1]-b[i+1])+Math.abs(a[i+2]-b[i+2]);
+  }
+  return +(sum*4/(a.length*3)).toFixed(3);
+}
+run().then(()=>process.exit(0),err=>{console.error(err);process.exit(1)});

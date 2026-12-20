@@ -20,7 +20,7 @@ npm run pack:sdk
 Copy the resulting archive into a Vite app. From the app directory, substitute the actual archive name if the version has changed.
 
 ```sh
-npm install ./quasiray-0.1.0-alpha.1.tgz three@0.187.0
+npm install ./quasiray-0.2.0-alpha.1.tgz three@0.187.0
 npm install -D @types/three@0.186.0
 ```
 
@@ -59,6 +59,29 @@ Check `navigator.gpu` and handle a rejected `init()` in a production app. Initia
 
 For the full example with orbit controls, resizing and disposal, see [examples/basic/main.ts](https://github.com/jordan-gibbs/QuasiRay/blob/main/examples/basic/main.ts). Its relative import points at the SDK source in the checkout. Change that import to `'quasiray'` in your application.
 
+## Move a light
+
+For scenes with moving lights, add `lighting: 'dynamic'` to the constructor above and omit `upscaleMode` to use the native reconstruction path. Choose this before calling `init()`. The default `'standard'` mode keeps the original lighting path available.
+
+The following code replaces the animation loop above. A finite light shines on the same mesh as it orbits. Its visible sphere has a radius in scene units. The light itself needs no mesh, dynamic tag or geometry rebuild.
+
+```ts
+import { setLightSphere } from 'quasiray';
+
+const light = new THREE.PointLight(0xffbf76, 2);
+setLightSphere(light, 0.09);
+scene.add(light);
+gi.notifyLightChanged();
+renderer.setAnimationLoop(time => {
+  const angle = time * 0.001;
+  light.position.set(Math.sin(angle), 0.55, Math.cos(angle));
+  gi.notifyLightGliding();
+  gi.render();
+});
+```
+
+Call `gi.notifyLightChanged()` once after stopping, removing or recoloring a light. `setLightSphere(light, 0)` restores an ordinary point light. The renderer reads up to eight active lights in scene traversal order. Dynamic mode can reuse a set of connections between static surfaces. It traces live rays when there are no fixed surfaces or the cache exceeds its allocation limit. See `gi.getStats().worldLighting` after rendering.
+
 ## Bring your own model
 
 Load the geometry and maps before `init()`. The initial scene must contain visible triangles. Start with a self-contained GLB and standard or physical materials.
@@ -89,7 +112,7 @@ If the SDK is already running, call `gi.rebuildScene()` after adding the model. 
 | Resize | Call `renderer.setSize(w, h)`, set `camera.aspect = w / h` and call `camera.updateProjectionMatrix()`. The SDK follows the drawing buffer. |
 | Move a rigid object | Tag the root with `root.userData.dynamicGI = true` before initialization or pass `dynamicObjects: [root]`. The SDK detects matrix changes and refits the acceleration structure. |
 | Add, remove or deform geometry, replace maps, change a baked material property | Call `gi.rebuildScene()` once the edit is complete. Moving vertices inside a skinned mesh differs from moving a rigid root. |
-| Swap the whole scene | Call `gi.setScene(nextScene, [movingRoot])`. Omit the array for a static scene. The camera stays the same. |
+| Swap the whole scene | Call `gi.setScene(nextScene, [movingRoot])`. Omit the array for a static scene. The camera stays the same. Use `await gi.prepareScene()` after switching to prepare scene-specific pipelines before a visible frame. |
 | Move a light continuously | Update the light and call `gi.notifyLightGliding()` during motion. |
 | Toggle a light, change its color, or end a drag | Call `gi.notifyLightChanged()` so indirect lighting catches up. |
 | Replace the environment | Use `await gi.setHdri('/light/studio.hdr')`. Pass `null` to clear the SDK environment. |
@@ -99,7 +122,7 @@ If the SDK is already running, call `gi.rebuildScene()` after adding the model. 
 | Option | Behavior |
 | --- | --- |
 | `quality` | `auto` by default. Use `gi.setQuality('eco' \| 'balanced' \| 'high' \| 'ultra' \| 'auto')` to change it. The tier controls trace work. Your app owns canvas size. |
-| `upscaleMode` | `tsr-quality` by default. Other modes are `tsr-balanced`, `tsr-perf`, `dlaa`, `legacy-taa` and `off`. `upscaleSharpness` defaults to 0.12. |
+| `upscaleMode` | Standard defaults to `tsr-quality` with sharpness 0.12. Dynamic defaults to `dlaa` with sharpness 0.42 and a trace grid one third of each render dimension. Other modes are `tsr-fine`, `tsr-balanced`, `tsr-perf`, `legacy-taa` and `off`. |
 | `sampling` | `auto`, `full` or `adaptive`. Full refresh and native resolution are independent choices. |
 | `proxyBudget` | Requested surface sample count. By default the initial tier chooses a budget. Larger values cost memory and update work. |
 | `hdri`, `hdriExposure` | Use `studio`, `sunset`, `conservatory`, Radiance HDR bytes, a URL or parsed data. The environment multiplier starts at 1. |

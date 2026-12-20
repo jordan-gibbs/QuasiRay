@@ -6,7 +6,15 @@ QuasiRay is a real-time WebGPU renderer for Three.js. It traces rays against ord
 
 [![QuasiRay — Ray tracing approximation in your browser. An apple, lime and pomegranate on a sunlit cutting board.](docs/hero.png)](https://quasiray.pages.dev/)
 
-[Live kitchen demo](https://quasiray.pages.dev/) · [SDK guide](docs/sdk.md) · [How it works](docs/rendering.md) · [Scene notes](docs/scenes.md) · [Hosting](docs/hosting.md)
+[Live kitchen demo](https://quasiray.pages.dev/) · [SDK guide](docs/sdk.md) · [Dynamic lighting](docs/relighting.md) · [How it works](docs/rendering.md) · [Scene notes](docs/scenes.md) · [Hosting](docs/hosting.md)
+
+## Try moving the lights
+
+The 0.2 alpha adds an optional `lighting: 'dynamic'` mode. Run the examples locally to drop colored lights, pause them in midair and orbit the scene. The meshes stay in place while shadows, reflections and bounced light change.
+
+| [![Dusk Court with three lights around a glass sphere](docs/gallery/07-dusk-court.webp)](docs/gallery/07-dusk-court.webp) | [![Colored lights shining across the scanned fruit and wooden board](docs/gallery/08-fruit-studio.webp)](docs/gallery/08-fruit-studio.webp) |
+| --- | --- |
+| [Dusk Court](examples/relighting/court/live.ts) · Moving light sources and glass | [Fruit Studio](examples/relighting/studio/main.ts) · Relighting textured models |
 
 ## How QuasiRay uses Gaussian splatting
 
@@ -33,6 +41,8 @@ Open the URL Vite prints. The default port is 5173.
 
 | Start here | What to try |
 | --- | --- |
+| [Dusk Court](http://localhost:5173/examples/relighting/court.html) | Choose a color and click to drop a light. Press T for three lights, Space to pause, and R to reset. |
+| [Fruit Studio](http://localhost:5173/examples/relighting/studio.html) | Move a studio light across three fruit scans, then switch to bouncing lights. |
 | [Material study](http://localhost:5173/examples/basic/) | Start with a [small SDK example](examples/basic/main.ts) built from three spheres, a floor and one area light. |
 | [Kitchen](http://localhost:5173/showcase.html) | Drag to orbit, scroll or pinch to zoom, double-click or press Home to reset. |
 | [Lab](http://localhost:5173/?mode=lab&scene=leica-hero) | Choose a scene, adjust lighting or compare the hybrid renderer to a reference. Drop in a self-contained GLB or a Radiance HDR file. |
@@ -80,10 +90,11 @@ For a prebuilt copy, open the latest successful [main build](https://github.com/
 | `npm test` | Type-check the sources and example, validate model buffers, textures and credits. |
 | `npm run build:demo` | Portable kitchen site in `dist-demo/` with its own assets and notices. |
 | `npm run zip:demo` | Verified upload archive at `artifacts/quasiray-demo.zip`. |
-| `npm run build:lab` | Full lab, kitchen and SDK example in `dist/`. |
+| `npm run build:lab` | Full lab, kitchen, both lighting demos and the SDK example in `dist/`. |
 | `npm run build:sdk` | Standalone ES module package in `dist-sdk/`. |
 | `npm run pack:sdk` | Installable SDK archive in the project root. |
 | `npm run check` | Run tests, build all three targets and compile the example against the built declarations. |
+| `npm run test:release` | Run the full build and [native WebGPU checks](docs/relighting.md). Run `npm ci --prefix tools` first. |
 
 For hosting at a subpath, see [the deployment guide](docs/hosting.md). For a native GPU smoke test or a change to the shaders, see [Contributing](CONTRIBUTING.md).
 
