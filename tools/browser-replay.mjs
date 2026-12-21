@@ -64,6 +64,7 @@ async function scanReplay(width,height){
 }
 
 async function run(){
+  const setup=performance.now()
   const width=1920,height=1080
   const renderer=new WebGPURenderer({canvas:document.querySelector('canvas'),antialias:false})
   renderer.setSize(width,height,false)
@@ -74,7 +75,9 @@ async function run(){
   const start=performance.now()
   display([label+' · 1920 × 1080','Preparing WebGPU pipelines…'])
   await gi.init()
+  const initialized=performance.now()
   const device=renderer.backend.device
+  const adapter=[device.adapterInfo?.vendor,device.adapterInfo?.architecture].filter(Boolean).join(' ')||'WebGPU'
   const queue=new FrameQueue()
   const total=360,warmup=30,times=[]
   const timer=gi.engine?.profiler,spans=new Array(total),passes=new Map(),submits=[]
@@ -84,15 +87,32 @@ async function run(){
   observer?.observe({type:'longtask'})
   let dropped=0,broken=false,frame=0,ready=0,drained=0
   const idle=[]
-  const reject=e=>{broken=true;observer?.disconnect();fail(e)}
+  const reject=e=>{broken=true;clearInterval(watch);observer?.disconnect();fail(e)}
   const stats=()=>{
     const s=gi.getStats()
     const {displayW,displayH,renderW,renderH,traceW,traceH}=s.resolution
     return [label+' · '+s.activeTier+' · '+displayW+' × '+displayH,
       'Render '+renderW+' × '+renderH+' · Trace '+traceW+' × '+traceH+' · '+s.worldLighting,
-      s.triangles.toLocaleString()+' triangles · '+s.instanceCount+' instances']
+      s.triangles.toLocaleString()+' triangles · '+s.instanceCount+' instances · '+adapter]
   }
+  // Slow software adapters and occluded windows can both appear stuck at
+  // frame zero. Observe progress without advancing a pose or issuing work.
+  let callbacks=0,priorCallbacks=0,priorFrame=0
+  const watch=setInterval(()=>{
+    if(frame-priorFrame<8 && !idle.length){
+      const reason=document.hidden?'Replay paused while the tab is hidden':
+        callbacks===priorCallbacks?'Waiting for an animation callback':
+        frame===priorFrame && queue.full?'Waiting for the GPU queue':'Rendering'
+      const progress=frame<warmup?'Warm-up '+frame+' / '+warmup:
+        frame===warmup+total?'Finishing GPU work':replay.description+' · '+(frame-warmup)+' / '+total
+      display([...stats(),progress,reason+' · '+(callbacks-priorCallbacks)+' callbacks in the last interval'])
+    }
+    priorFrame=frame
+    priorCallbacks=callbacks
+  },1000)
+  display([...stats(),'Warming up…'])
   function finish(){
+    clearInterval(watch)
     if(observer){tasks.push(...observer.takeRecords());observer.disconnect()}
     const first=times[0]
     const intervals=times.slice(1).map((t,i)=>t-times[i]).sort((a,b)=>a-b)
@@ -115,11 +135,13 @@ async function run(){
       'Longest '+quant(1)+' ms · '+intervals.filter(t=>t>40).length+' over 40 ms · '+dropped+' queue skips',
       'CPU submit · p95 '+submits[Math.ceil(submits.length*.95)-1].toFixed(2)+' · max '+submits.at(-1).toFixed(2)+' ms',
       ...gpuLine,
-      'Time to first frame '+ready.toFixed(1)+' s · '+device.adapterInfo?.vendor,
+      'Time to first frame from SDK init '+ready.toFixed(2)+' s · including scene setup '+(ready+(start-setup)/1000).toFixed(2)+' s',
+      'Scene setup '+ms(start-setup)+' ms · SDK init '+ms(initialized-start)+' ms · first draw and wait '+ms(ready*1000-initialized+start)+' ms',
       'Longest intervals · ms · frame / elapsed / CPU / callback gap / skips / slot delay / GPU gap / long task',
       ...slowest.map(x=>[x.frame,ms(x.ms),ms(x.submit),ms(x.callbackGap),x.skips,ms(x.slotDelay),ms(x.gpuGap),ms(x.task)].join(' / '))])
   }
   const stop=visibleFrames(time=>{
+    callbacks++
     if(broken)return false
     // Measure the browser's own animation cadence in this same visible tab.
     // Start after the last queue fence and exclude idle callbacks from FPS.
@@ -165,6 +187,6 @@ async function run(){
   },()=>{
     if(frame>warmup)reject(new Error('Tab hidden during measurement. Reload to restart.'))
   })
-  window.addEventListener('pagehide',()=>{observer?.disconnect();stop();gi.dispose();renderer.dispose();replay.dispose()},{once:true})
+  window.addEventListener('pagehide',()=>{clearInterval(watch);observer?.disconnect();stop();gi.dispose();renderer.dispose();replay.dispose()},{once:true})
 }
 run().catch(fail)
