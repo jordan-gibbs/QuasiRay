@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import {QuasiRayRenderer} from '../dist-sdk/index.js'
-import {Group} from 'three/webgpu'
+import {DataUtils,Group,Mesh,MeshStandardMaterial,PlaneGeometry,Scene} from 'three/webgpu'
 import {gpuTarget} from './gpu-target.mjs'
 import {fixture} from './lighting-fixtures.mjs'
 
@@ -140,6 +140,107 @@ async function checkReuse(gpu,gi,sample,{source,camera,model},initial){
   }
 }
 
+// Two facing diffuse patches exchange light. The exact solution for a
+// unit input on the first patch is [1,rho] / (1-rho²). Start from that
+// solution plus a small antisymmetric error, then exercise the production
+// four-gather warm start. No light or material changes during the test.
+async function checkFeedback(device){
+  const transport=source('worldTransport')
+  const code=`
+    ${between(transport,'fn estimateLight','fn reduceWorld')}
+    @group(0) @binding(0) var<storage,read_write> result:array<vec2f>;
+    @compute @workgroup_size(1)
+    fn main(@builtin(global_invocation_id) id:vec3u){
+      let rho=.5+f32(id.x)*.01;
+      let lighting=vec2f(1.,0.);
+      let exact=vec2f(1.,rho)/(1.-rho*rho);
+      var value=exact+vec2f(.1,-.1);
+      var peak=0.;
+      for(var frame=0;frame<32;frame++){
+        let first=lighting+rho*value.yx;
+        let second=lighting+rho*first.yx;
+        let prior=lighting+rho*second.yx;
+        let current=lighting+rho*prior.yx;
+        value=finishLight(vec3f(current,0.),vec3f(prior,0.),vec3f(second,0.),vec3f(rho),rho,1.,true).xy;
+        peak=max(peak,length(value-exact));
+      }
+      result[id.x]=vec2f(peak,length(value-exact));
+    }`
+  const count=50,size=count*8
+  const module=device.createShaderModule({code,label:'Repeated indirect lighting'})
+  const pipeline=await device.createComputePipelineAsync({layout:'auto',compute:{module,entryPoint:'main'}})
+  const data=device.createBuffer({size,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC})
+  const read=device.createBuffer({size,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST})
+  try{
+    const group=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer:data}}]})
+    const encoder=device.createCommandEncoder()
+    const pass=encoder.beginComputePass()
+    pass.setPipeline(pipeline)
+    pass.setBindGroup(0,group)
+    pass.dispatchWorkgroups(count)
+    pass.end()
+    encoder.copyBufferToBuffer(data,0,read,0,size)
+    device.queue.submit([encoder.finish()])
+    await read.mapAsync(GPUMapMode.READ)
+    const errors=new Float32Array(read.getMappedRange())
+    for(let i=0;i<count;i++){
+      assert(errors[2*i]<.142 && errors[2*i+1]<.001,'Unstable warm start for reflectance '+(50+i)+'%')
+    }
+    console.log('Passed 50 facing-surface feedback probes across 32 updates')
+  }finally{read.destroy();data.destroy()}
+}
+
+// A printed layer 50 microns above a substrate, five metres from the eye.
+// Reversing draw order exposes depth ties. Check both the winning material
+// and the reconstructed position used for secondary rays.
+async function checkLayers(gpu,gi,camera){
+  const scene=new Scene(),plane=new PlaneGeometry(3,3)
+  const label=new Mesh(plane,new MeshStandardMaterial({color:0x0066cc}))
+  const backing=new Mesh(plane,new MeshStandardMaterial({color:0xcc6600}))
+  label.position.z=-5
+  backing.position.z=-5.00005
+  scene.add(label,backing)
+  camera.near=.004
+  camera.far=100
+  camera.fov=45
+  camera.position.set(0,0,0)
+  camera.lookAt(0,0,-1)
+  camera.updateProjectionMatrix()
+  const device=gpu.device,origin=[width/2-8,height/2-8]
+  const read=device.createBuffer({size:8192,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST})
+  try{
+    gi.setScene(scene)
+    await gi.prepareScene()
+    for(const x of [-.01,0,.01]){
+      camera.position.x=x
+      label.renderOrder=x===0 ? -1 : 1
+      await gpu.renderFrame(gi)
+      const e=gi.engine
+      assert(e.nativeFootprints,'Layer probe did not exercise native resolution')
+      const encoder=device.createCommandEncoder()
+      encoder.copyTextureToBuffer({texture:e.worldPos32Pair[1-e.gbufPing],origin},
+        {buffer:read,bytesPerRow:256},[16,16])
+      encoder.copyTextureToBuffer({texture:e.cachedGbufRefs[3],origin},
+        {buffer:read,offset:4096,bytesPerRow:256},[16,16])
+      device.queue.submit([encoder.finish()])
+      await read.mapAsync(GPUMapMode.READ)
+      const bytes=read.getMappedRange(),xyz=new Float32Array(bytes),rgb=new Uint16Array(bytes,4096)
+      for(let i=0;i<256;i++){
+        const base=(i>>4)*128+(i%16)*4
+        assert(DataUtils.fromHalfFloat(rgb[base+2])>.5 && rgb[base]===0,'Backing won the depth test')
+        assert(Math.abs(xyz[4*i+2]+5)<.000005,'Inaccurate layer position '+xyz[4*i+2])
+      }
+      read.unmap()
+    }
+    console.log('Passed 768 thin-layer depth and position probes across camera and draw-order changes')
+  }finally{
+    read.destroy()
+    plane.dispose()
+    label.material.dispose()
+    backing.material.dispose()
+  }
+}
+
 async function run(){
   const gpu=await gpuTarget(width,height,{timestamps:false,minimumLimits:true})
   const renderer=gpu.newRenderer(),sample=probe(gpu.device)
@@ -160,6 +261,7 @@ async function run(){
     quality:'ultra',lighting:'dynamic',autoExposure:false,hdri:'studio',proxyBudget:4096
   })
   try{
+    await checkFeedback(gpu.device)
     await gi.init()
     source.intensity=2
     const group=new Group()
@@ -211,6 +313,7 @@ async function run(){
       }
     }
     console.log('Passed 12 stacked receiver probes including motion, shared transforms, scattering and photon reuse')
+    await checkLayers(gpu,gi,camera)
     assert.equal(gpu.errors.length,0)
   }finally{
     sample.dispose()

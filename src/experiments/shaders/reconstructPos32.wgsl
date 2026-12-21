@@ -20,7 +20,7 @@ struct ReconstructParams {
   curViewProj:    mat4x4<f32>,                // 80..143:  unjittered current VP
   prevViewProj:   mat4x4<f32>,                // 144..207: unjittered previous VP
   invCurViewProj: mat4x4<f32>,                // 208..271: inverse of unjittered current VP (for sky velocity)
-  cameraPos:      vec4<f32>,                  // 272..287: xyz = current camPos
+  cameraPos:      vec4<f32>,                  // xyz = eye, w = far for linear depth or 0 for hardware depth
   prevCameraPos:  vec4<f32>,                  // 288..303: xyz = previous camPos
   dynInsts:       array<DynMotionInst, 15>,   // 304..2703 (2400 bytes -> total 2704 bytes!)
 };
@@ -46,6 +46,10 @@ fn unprojectDepth(px: vec2<i32>, w: i32, h: i32) -> vec4<f32> {
   }
   let uv = (vec2<f32>(f32(c.x), f32(c.y)) + vec2<f32>(0.5)) / vec2<f32>(f32(w), f32(h));
   let ndc = vec2<f32>(uv.x * 2.0 - 1.0, (1.0 - uv.y) * 2.0 - 1.0);
+  if (params.cameraPos.w > 0.0) {
+    let ray = params.invViewProj * vec4<f32>(ndc, 0.0, 1.0);
+    return vec4<f32>(params.cameraPos.xyz + ray.xyz * (depth * params.cameraPos.w), 1.0);
+  }
   let world4 = params.invViewProj * vec4<f32>(ndc, depth, 1.0);
   return vec4<f32>(world4.xyz / world4.w, 1.0);
 }

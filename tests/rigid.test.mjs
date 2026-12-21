@@ -49,6 +49,38 @@ test('rigid-only lighting has no static prefix and no cross-object aliases',()=>
   }
 })
 
+test('mobile diffuse transport samples the packed map once, in linear light, at the receiver',()=>{
+  const bvh=triangles([0])
+  const shade=bvh.triShadeData
+  // A two-by-two tile with gutters. Every probe lies within the four
+  // texel centers, including when wrapping negative coordinates.
+  bvh.atlasData=new Uint8Array(4*4*4)
+  bvh.atlasWidth=bvh.atlasHeight=4
+  bvh.atlasRects=new Float32Array([.25,.25,.5,.5])
+  bvh.atlasTexCount=1
+  for(let i=0;i<4;i++){
+    bvh.atlasData.set([i%2?255:0,i<2?0:255,128,255],4*(5+i%2+4*(i>>1)))
+  }
+  shade.set([.4,.8,.6,.2],4)
+  shade.set([-.75,1.25,-.25,1.25,-.75,1.75,0,2],12)
+  const receivers=()=>buildMobileReceivers(bvh,new Float32Array(),new Uint32Array(),24)
+  const field=receivers()
+  assert.equal(field.count,24)
+  for(let i=0;i<field.count;i++){
+    const d=28*i
+    const x=field.data[d]/6,y=(field.data[d+1]-1)/4
+    const rgb=[.4*x,.8*(1-y),.6*.2158605]
+    rgb.forEach((v,c)=>assert(Math.abs(v-field.data[d+16+c])<1e-6))
+    assert.equal(field.data[d+19],shade[7])
+    assert.deepEqual([...field.data.slice(d+8,d+11)],[0,0,0])
+  }
+  shade[19]=-2
+  const plain=receivers()
+  assert(Math.abs(.8*(plain.data[1]-1)/4-plain.data[17])<1e-6)
+  shade[18]=-1
+  assert.deepEqual(receivers().data.slice(16,20),shade.slice(4,8))
+})
+
 test('static prefix survives a mixed solve and glass-only bodies have no diffuse samples',()=>{
   const bvh=triangles([1,0])
   const rows=new Float32Array(3*28).fill(.5)

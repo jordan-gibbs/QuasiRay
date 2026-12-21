@@ -178,7 +178,7 @@ export class QuasiRayRenderer {
         return engine.prepareScenePipelines(this.settings.upscaleMode ?? 'tsr-quality');
       });
       const materials = Promise.all([environment, assets]).then(() => {
-        if (!this.disposed) pipelines.primeMaterials(this.scene, this.camera);
+        if (!this.disposed) pipelines.primeMaterials(this.scene, this.camera, engine.useLinearDepth(this.camera,this.settings));
       });
       // If shared work finishes first, overlap the default opaque pair
       // with the rest of the download. Never inspect the partial scene.

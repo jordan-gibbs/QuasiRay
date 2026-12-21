@@ -1482,13 +1482,30 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     ]);
   }
 
+  private useNativeSamples(mode:UpscaleMode,lensRadius:number):boolean {
+    // Masked coverage already evaluates UV and discard at each of four
+    // sample positions. A cutout elsewhere in the scene should not jitter
+    // every primary ray or invalidate paths through unrelated glass.
+    // Fractional opacity still uses the paired temporal samples below.
+    return !!(!this.coverage?.hasBlendedMasks && this.weave && mode==='dlaa' && lensRadius===0 &&
+      (!this.hasTransmissive || this.layerCoverage) && !this.hasSssMaterials && this.coverage?.hasDepthLayers);
+  }
+
+  // Temporal upscaling, particles and the forward overlay require hardware
+  // depth. Use view-linear depth only when the native resolve owns every read.
+  public useLinearDepth(camera:THREE.PerspectiveCamera,settings:HybridPtSettings):boolean {
+    return this.useNativeSamples(settings.upscaleMode??'legacy-taa',settings.lensRadius??0) &&
+      !this.hasForwardAlpha && (settings.particleMode??'off')==='off' &&
+      camera.isPerspectiveCamera && !camera.reversedDepth && Number.isFinite(camera.far) && camera.far>0;
+  }
+
   /** Compile during asset loading so the first frames use the final trace grid. */
   public prepareUpscaler(dW: number, dH: number, mode: UpscaleMode, lensRadius=0): void {
     this.selectGameResolve(mode,lensRadius);
     if(this.gameResolveActive)return;
     if (!this.temporalUpscaler || mode === 'off' || mode === 'legacy-taa') return;
     const desired = getUpscaleRenderSize(dW, dH, mode);
-    const centered=!!(!this.coverage?.hasMasks && this.weave && mode==='dlaa' && lensRadius===0 && (!this.hasTransmissive || this.layerCoverage) && !this.hasSssMaterials && !!this.coverage?.hasDepthLayers);
+    const centered=this.useNativeSamples(mode,lensRadius);
     if (
       centered!==this.nativeFootprints || this.upscalerDispW !== dW ||
       this.upscalerDispH !== dH ||
@@ -1574,7 +1591,8 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     // Allocation resets the temporal clock. Finish it before selecting
     // a phase, or the first frame after resize uses two different offsets.
     if(this.weave)this.ensureTargets(this.upscalerRenW,this.upscalerRenH,dW,dH);
-    this.temporalUpscaler.paired=!!(this.weave && this.coverage?.hasMasks && mode==='dlaa' && lensRadius===0 && !this.hasSssMaterials && this.temporalUpscaler.jitterPhaseCount%8===0);
+    this.temporalUpscaler.paired=!!(this.weave && this.coverage?.hasBlendedMasks && mode==='dlaa' &&
+      lensRadius===0 && !this.hasSssMaterials && this.temporalUpscaler.jitterPhaseCount%8===0);
     const jit = this.temporalUpscaler.beginFrame();
     return {
       renderW: this.upscalerRenW,
@@ -2143,7 +2161,8 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     writeRawGi = false,
     displayWidth?: number,
     displayHeight?: number,
-    trackEnvironmentReflections = false
+    trackEnvironmentReflections = false,
+    linearDepth = false
   ): void {
     if (
       !this.pipelinesReady ||
@@ -2338,7 +2357,12 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
 
     const curViewProj = new THREE.Matrix4().multiplyMatrices(unjitteredProj, camera.matrixWorldInverse);
     const invCurViewProj = curViewProj.clone().invert();
-    const invJitteredViewProj = new THREE.Matrix4().multiplyMatrices(jitteredProj, camera.matrixWorldInverse).invert();
+    // With linear Z, inverse projection at clip w=1 yields the view ray
+    // at unit axial depth. Rotate it separately to avoid cancellation
+    // between a distant camera and a very short near plane.
+    const invJitteredViewProj = linearDepth
+      ? camera.matrixWorldInverse.clone().invert().setPosition(0,0,0).multiply(jitteredProj.clone().invert())
+      : new THREE.Matrix4().multiplyMatrices(jitteredProj, camera.matrixWorldInverse).invert();
     const camPos = camera.getWorldPosition(tmpPos);
     const camFwd = camera.getWorldDirection(this.scratchTmpFwd).normalize();
     if (!this.hasPrevViewProj) {
@@ -2419,7 +2443,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
       new Float32Array(ab, 80, 16).set(curM);
       new Float32Array(ab, 144, 16).set(prevM);
       new Float32Array(ab, 208, 16).set(invCurM);
-      new Float32Array(ab, 272, 4).set([camPos.x, camPos.y, camPos.z, 0]);
+      new Float32Array(ab, 272, 4).set([camPos.x, camPos.y, camPos.z, linearDepth ? camera.far : 0]);
       new Float32Array(ab, 288, 4).set([this.prevCamPos.x, this.prevCamPos.y, this.prevCamPos.z, 0]);
       this.device.queue.writeBuffer(this.reconstructUniformBuf, 0, ab);
     }

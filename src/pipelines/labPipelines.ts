@@ -4,6 +4,7 @@ import {
   abs,
   ambientOcclusion,
   cameraPosition,
+  cameraFar,
   clamp,
   context,
   cross,
@@ -41,6 +42,7 @@ import {
   output,
   outputStruct,
   pass,
+  positionView,
   positionWorld,
   pow,
   property,
@@ -189,6 +191,7 @@ export class LabPipelines {
   private hybridRenderH = 2;
   private gbufferMRT: any;
   private hybridGbufferMRT: any;
+  private linearGbufferMRT: any;
   private hybridContextNode: any = null;
   private readonly geometryLights:THREE.Object3D[]=[];
   private readonly geometryMasks:number[]=[];
@@ -888,6 +891,11 @@ export class LabPipelines {
       albedoMet: select(glassPixel, vec4(diffuseColor.rgb, glassMaterial), vec4(synthAlbedo, safeMetalness)),
     });
 
+    // Conventional perspective depth rounds nearby surface layers to the
+    // same float far from the eye. Encode view distance in the existing
+    // float depth attachment. Clipping and material positions are unchanged.
+    this.linearGbufferMRT=this.hybridGbufferMRT.merge(mrt({depth:positionView.z.negate().div(cameraFar)}));
+
     // Two-attachment live linear output RT: [0] = liveLinearHDR, [1] = vec4(rawIndirectHDR, ao)
     this.liveLinearRT = new THREE.RenderTarget(2, 2, {
       count: 2,
@@ -1090,7 +1098,7 @@ export class LabPipelines {
 
   /** Warm Three's material variants on the real MRT without advancing lighting,
    * jitter, or reconstruction history. Skip scenes with render side effects. */
-  public primeMaterials(scene: THREE.Scene, camera: THREE.PerspectiveCamera): void {
+  public primeMaterials(scene: THREE.Scene, camera: THREE.PerspectiveCamera, linearDepth=false): void {
     let hooks = false;
     scene.traverseVisible(obj => {
       if (obj.onBeforeRender !== THREE.Object3D.prototype.onBeforeRender ||
@@ -1113,7 +1121,7 @@ export class LabPipelines {
       scene.background = new THREE.Color(0);
       this.ensureHybridGbufferSize(this.width, this.height);
       if (this.hybridContextNode) (renderer as any).contextNode = this.hybridContextNode;
-      renderer.setMRT(this.hybridGbufferMRT);
+      renderer.setMRT(linearDepth ? this.linearGbufferMRT : this.hybridGbufferMRT);
       renderer.setRenderTarget(this.hybridGbufferRT);
       this.renderGeometry(scene, new THREE.PerspectiveCamera().copy(camera, false));
     } finally {
@@ -1430,6 +1438,7 @@ export class LabPipelines {
       camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
     }
     this.jitteredProjMatrix.copy(camera.projectionMatrix);
+    const linearDepth=hybridEngine.useLinearDepth(camera,settings);
 
     // 1. Lightweight Jittered Geometry + Emissive + Depth32Float G-Buffer MRT pass at Render Res R
     const prevCtxNode = (this.renderer as any).contextNode;
@@ -1437,7 +1446,7 @@ export class LabPipelines {
       if (this.hybridContextNode) {
         (this.renderer as any).contextNode = this.hybridContextNode;
       }
-      this.renderer.setMRT(this.hybridGbufferMRT);
+      this.renderer.setMRT(linearDepth ? this.linearGbufferMRT : this.hybridGbufferMRT);
       this.renderer.setRenderTarget(this.hybridGbufferRT);
       this.renderer.clear();
     hybridEngine.overlayColor=undefined;
@@ -1528,7 +1537,8 @@ export class LabPipelines {
         needRawGiDebug,
         this.width,
         this.height,
-        sceneHandle.trackEnvironmentReflections
+        sceneHandle.trackEnvironmentReflections,
+        linearDepth
       );
       if (hybridEngine.finalLinearThreeTex && hybridEngine.finalRawGiThreeTex) {
         this.liveLinearTexNode.value = hybridEngine.finalLinearThreeTex;

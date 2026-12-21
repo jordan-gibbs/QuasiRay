@@ -122,6 +122,9 @@ async function replay(gpu, url, legacy, check) {
           assert.equal(grid.traceW, Math.ceil(width/3));
           assert.equal(grid.traceH, Math.ceil(height/3));
           assert.equal(grid.mode, 'dlaa');
+          if (!compare && tier === 'ultra' && (name === 'alpha-cutout' || name === 'transparent-sheet')) {
+            assert.equal(gi.engine.nativeFootprints, name === 'alpha-cutout', 'Unexpected sampling mode for ' + name);
+          }
           assert(stats.worldLighting.startsWith('world'), stats.worldLighting);
         }
         const entry = { name, tier, lighting: stats.worldLighting, trace: [grid.traceW,grid.traceH],

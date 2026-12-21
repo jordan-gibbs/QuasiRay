@@ -17,7 +17,39 @@ const fract=(n:number)=>n-Math.floor(n)
 type Instance=GpuSceneBvhData['dynamicInstances'][number]
 type Range={entry:Instance, first:number, end:number, area:number, normal:Matrix3, scale:number}
 type Anchor={pos:Vector3,normal:Vector3,area:number,surface:number,idx:number}
-type Geometry=Pick<GpuSceneBvhData,'nodesBuf'|'nodeCount'|'triCount'|'triGeomData'|'triShadeData'|'dynamicInstances'>
+type Atlas=Pick<GpuSceneBvhData,'atlasRects'|'atlasData'|'atlasWidth'|'atlasHeight'|'atlasTexCount'>
+type Geometry=Pick<GpuSceneBvhData,'nodesBuf'|'nodeCount'|'triCount'|'triGeomData'|'triShadeData'|'dynamicInstances'> & Partial<Atlas>
+
+const srgb=Float32Array.from({length:256},(_,i)=>{
+  const x=i/255
+  return x<=.04045 ? x/12.92 : ((x+.055)/1.055)**2.4
+})
+
+// Match sampleHitAlbedo at this receiver's rest-space barycentrics. The
+// mesh builder has already applied UV transforms. Hardware decodes sRGB
+// before interpolation and the atlas gutters repeat the edge texels.
+function tintReceiver(bvh:Geometry,shade:Float32Array,s:number,u:number,v:number,data:Float32Array,d:number){
+  const slot=shade[s+18]
+  if(slot<0 || slot>=(bvh.atlasTexCount??0))return // factor already includes any unpacked map
+  const {atlasRects:rect,atlasData:p,atlasWidth:w,atlasHeight:h}=bvh
+  if(!rect||!p||!w||!h)return
+  const tile=4*slot
+  const a=fract(shade[s+12]*(1-u-v)+shade[s+14]*u+shade[s+16]*v)
+  const b=fract(shade[s+13]*(1-u-v)+shade[s+15]*u+shade[s+17]*v)
+  const x=(rect[tile]+rect[tile+2]*a)*w-.5
+  const y=(rect[tile+1]+rect[tile+3]*(shade[s+19]>.5?1-b:b))*h-.5
+  // Leave the factor untouched on invalid UVs or an incomplete tile.
+  if(!(x>=0 && y>=0 && x<w-1 && y<h-1))return
+  const x0=Math.floor(x),y0=Math.floor(y)
+  const tx=x-x0,ty=y-y0
+  const first=4*(y0*w+x0)
+  for(let c=0;c<3;c++){
+    const i=first+c,j=i+4*w
+    const top=srgb[p[i]]*(1-tx)+srgb[p[i+4]]*tx
+    const bottom=srgb[p[j]]*(1-tx)+srgb[p[j+4]]*tx
+    data[d+c]*=top*(1-ty)+bottom*ty
+  }
+}
 
 // A probe can only use a sample within two receiver spacings. Insert each
 // sample in the cells touched by that radius, in original order to preserve
@@ -158,9 +190,10 @@ export function buildMobileReceivers(
       data[d+3]=spacing
       worldNormal.toArray(data,d+4)
       data[d+7]=shade[s+3]
-      // Zero incident light and confidence before the first solve. Start
-      // from the uncompensated base factor. Texture detail belongs to hits.
+      // Outgoing light carries this patch's reflectance to the next hit.
+      // Stored incident irradiance stays untinted for the visible surface.
       data.set(shade.subarray(s+4,s+8),d+16)
+      tintReceiver(bvh,shade,s,u*(1-b),u*b,data,d+16)
       anchors.push({pos:point.clone(),normal:worldNormal.clone(),area:spacing,
         surface:Math.abs(shade[s+23]),idx})
     }

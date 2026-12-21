@@ -19,15 +19,20 @@ const compare=process.argv.includes('--compare-motion')
 
 const rigid=process.argv.includes('--rigid')
 const groups=process.argv.includes('--groups')
+const glide=process.argv.includes('--glide')
 const settle=process.argv.includes('--settle')
 const motion=compare||groups||settle||process.argv.includes('--motion')
 const pace=process.argv.includes('--pace')
 const pollBackoff=process.argv.includes('--poll-backoff')
 const timed=Number(process.env.REPLAY_FRAMES??90)
-const output='artifacts/scans'+(rigid?'-rigid':'')+(groups?'-groups':motion?'-motion':'')+(settle?'-settle':'')+(baseline?'-reference':'')
+const output='artifacts/scans'+(rigid?'-rigid':'')+(groups?'-groups':motion?'-motion':'')+(glide?'-glide':settle?'-settle':'')+(baseline?'-reference':'')
 const width=motion?1920:640,height=motion?1080:432,tileW=groups?640:300,tileH=groups?360:motion?169:202
 const root=resolve('public/assets')
 const disk=process.argv.includes('--sheet')
+if(glide){
+  assert(groups&&!compare&&!settle&&!disk&&!pace&&!pollBackoff&&!process.argv.includes('--motion'),
+    'Use --groups --glide separately from other motion tests and contact sheets')
+}
 if(compare){
   assert(prior && prior!==current,'Set QUASIRAY_REFERENCE to a separate previous SDK for --compare-motion')
   assert(!disk&&!settle&&!pace&&!pollBackoff,'Compare pixels separately from timing, drift and contact sheets')
@@ -82,6 +87,34 @@ function delta(a,b) {
     for(let channel=i;channel<i+3;channel++){sum+=Math.abs(a[channel]-b[channel]);n++}
   }
   return +(sum/n).toFixed(3)
+}
+
+// Slowly advance every transform and light together. An excursion in
+// the middle of a three-frame window can flag a sample that appears and
+// vanishes, even if the object itself is changing brightness smoothly.
+// Keep this serialized readback separate from all throughput measurements.
+async function glides(capture){
+  const curves=[]
+  for(const end of [.33,.68,1]){
+    let start,before,previous,peak,total=0,large=0
+    const count=25,step=.00011
+    for(let i=-16;i<count;i++){
+      const current=await capture(end+(i-count+1)*step,i>=0)
+      if(i<0)continue
+      if(i===0)start=current
+      if(i>=2){
+        const change=localOvershoot(before,previous,current,width,height)
+        total+=change.mean
+        large+=change.over12
+        if(!peak||change.maxBlock>peak.maxBlock)peak={frame:i-1,...change}
+      }
+      before=previous
+      previous=current
+    }
+    const travel=localDrift(start,previous,width,height)
+    curves.push({end,count,step,travel,mean:+(total/(count-2)).toFixed(4),over12:large,peak})
+  }
+  return curves
 }
 
 async function play(gpu,entry,check){
@@ -168,6 +201,19 @@ async function play(gpu,entry,check){
           f.pivot.rotation.y=1.3*t
           camera.position.x=1.35*Math.cos(angle)
           camera.lookAt(0,f.y,0)
+        }
+        if(glide){
+          const curves=await glides(async(t,read)=>{
+            move(camera,t)
+            gi.notifyLightGliding()
+            await draw()
+            if(read)return gpu.pixels()
+          })
+          assert(curves.every(c=>c.travel.mean>0),'No response on '+path)
+          const row={path:path.split(sep).join('/'),stress,curves}
+          console.log(JSON.stringify(row))
+          rows.push(row)
+          continue
         }
         if(check){
           // Read every draw separately, including startup, disocclusion and
@@ -273,7 +319,7 @@ async function play(gpu,entry,check){
   console.log('Passed',rows.length,groups?'groups of glTF assets in':'glTF assets in',count,'frames')
 }
 async function run(){
-  const gpu=await gpuTarget(width,height,{timestamps:motion&&!compare})
+  const gpu=await gpuTarget(width,height,{timestamps:motion&&!compare&&!glide})
   globalThis.self.URL=URL
   try{
     if(!compare)return await play(gpu,prior??current)
