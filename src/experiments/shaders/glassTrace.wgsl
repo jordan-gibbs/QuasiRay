@@ -1014,15 +1014,15 @@ fn secondaryBounce(point:vec3f,n:vec3f,full:bool)->vec4f{
   return vec4f(sum.rgb*((1.-amount)/max(sum.w,1.e-6)),smoothstep(.025,.32,sum.w));
 }
 
-// Integrate the visibility of a local light at a secondary surface. The
-// centre and two staggered hexagons have mean squared radius 1/2, as
-// does a uniform disk. Fixed sites avoid a new noise sequence in glass.
-fn lensLocalVisibility(p:vec3f,light:GlassLightSample,radius:f32,sphere:bool,peak:f32)->f32{
+// All unresolved secondary connections use the same binary occlusion
+// test. Finite local lights can refine it with two staggered hexagons.
+// Together with the centre they have mean squared radius 1/2, matching
+// a uniform disk. Fixed sites avoid a new noise sequence in glass.
+fn lensVisibility(p:vec3f,light:GlassLightSample,radius:f32,sphere:bool,peak:f32)->f32{
   // peak bounds how much this connection can contribute before tone
   // mapping. Fade from the centre ray to avoid popping on small edits.
   let strength=smoothstep(1./128.,3./128.,peak);
   let dist=light.maxT+.001;
-  if(strength==0.){return -1.;}
   // Rotate the horizontal plane onto the emitter axis without switching
   // tangent axes as a moving light approaches vertical.
   let d=light.dir;
@@ -1037,18 +1037,29 @@ fn lensLocalVisibility(p:vec3f,light:GlassLightSample,radius:f32,sphere:bool,pea
     vec2f(-.5773503,0.),vec2f(-.2886751,-.5),vec2f(.2886751,-.5)
   );
   let scale=select(radius/dist,min(1.,radius/dist),sphere);
+  // Every unresolved connection needs one centre ray, even when its
+  // contribution is too dim to justify the outer two rings. Preserve
+  // the endpoint arithmetic of both estimators at the sphere boundary.
   var centre=0.;
   var visible=0.;
   for(var i=0u;i<13u;i++){
-    let xy=sites[i];
-    let q=xy*scale;
-    // A sphere subtends a disk in sine space. End its segment at the
-    // near surface, so a blocker inside the light cannot cast a shadow.
-    let axial=select(1.,sqrt(max(0.,1.-dot(q,q))),sphere);
-    let ray=d*axial+q.x*u+q.y*v;
-    let limit=dist*axial-select(0.,radius*sqrt(1.-dot(xy,xy)),sphere)-.001;
-    visible+=binaryVisibility(p,ray,.0001,limit);
-    if(i==0u){centre=visible;}
+    var direction=d;
+    var end=light.maxT-select(0.,radius,sphere);
+    if(i>0u){
+      let xy=sites[i];
+      let q=xy*scale;
+      // A sphere subtends a disk in sine space. Stop at the near surface.
+      let axial=select(1.,sqrt(max(0.,1.-dot(q,q))),sphere);
+      direction=d*axial+q.x*u+q.y*v;
+      end=dist*axial-select(0.,radius*sqrt(1.-dot(xy,xy)),sphere)-.001;
+    }else if(strength>0.){
+      end=dist-select(0.,radius,sphere)-.001;
+    }
+    visible+=binaryVisibility(p,direction,.0001,end);
+    if(i==0u){
+      if(strength==0.){return visible;}
+      centre=visible;
+    }
     // Refine only a partially occluded disk.
     if(i==6u && (visible==0. || visible==7.)){return centre;}
   }
@@ -1095,15 +1106,10 @@ fn lensRadiance(path:GlassPath,sun:vec3f,branch:u32,throughput:vec3f,nativeGrid:
       }
       let local=lamp.posType.w==0. && radius>0.;
       let sphere=local && params.rects[i].v.w>0.;
-      if(local){
+      if(visibility<0.){
         let available=throughput*path.weight*energy;
         let peak=max(max(available.x,available.y),available.z);
-        visibility=lensLocalVisibility(p,light,radius,sphere,peak);
-      }
-      if(visibility<0.){
-        // Dim finite lights, zero-radius lights and unresolved solar
-        // samples share one binary ray. Preserve the near side for a sphere.
-        visibility=binaryVisibility(p,light.dir,.0001,light.maxT-select(0.,radius,sphere));
+        visibility=lensVisibility(p,light,radius,sphere,select(0.,peak,local));
       }
       if(sunRay && i==0u){opticalSun[branch]=bitcast<u32>(visibility);}
     }
