@@ -12,8 +12,11 @@ interface QuerySlot {
   resolveBuf: GPUBuffer;
   readBuf: GPUBuffer;
   inFlight: boolean;
-  passNames: string[];
-  allEntries: { name: string; queryIdx: number }[];
+  writes: GPUComputePassTimestampWrites[];
+  passCount: number;
+  names: string[];
+  indices: number[];
+  entryCount: number;
 }
 
 export class WebGPUTimestampProfiler {
@@ -44,8 +47,12 @@ export class WebGPUTimestampProfiler {
       const queryCount = maxPasses * 2;
       const byteSize = queryCount * 8;
       for (let i = 0; i < numSlots; i++) {
+        const querySet = device.createQuerySet({ type: 'timestamp', count: queryCount });
         this.slots.push({
-          querySet: device.createQuerySet({ type: 'timestamp', count: queryCount }),
+          querySet,
+          writes: Array.from({length: maxPasses}, (_, j) => ({
+            querySet, beginningOfPassWriteIndex: j * 2, endOfPassWriteIndex: j * 2 + 1,
+          })),
           resolveBuf: device.createBuffer({
             size: byteSize,
             usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC,
@@ -55,8 +62,10 @@ export class WebGPUTimestampProfiler {
             usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
           }),
           inFlight: false,
-          passNames: [],
-          allEntries: [],
+          passCount: 0,
+          names: [],
+          indices: [],
+          entryCount: 0,
         });
       }
     }
@@ -85,8 +94,8 @@ export class WebGPUTimestampProfiler {
       const idx = (this.nextSlotIdx + i) % this.slots.length;
       const slot = this.slots[idx];
       if (!slot.inFlight && slot.readBuf.mapState === 'unmapped') {
-        slot.passNames.length = 0;
-        slot.allEntries.length = 0;
+        slot.passCount = 0;
+        slot.entryCount = 0;
         this.activeSlot = slot;
         this.nextSlotIdx = (idx + 1) % this.slots.length;
         return;
@@ -96,29 +105,26 @@ export class WebGPUTimestampProfiler {
 
   public timestampWritesFor(passName: string): GPUComputePassTimestampWrites | undefined {
     const slot = this.activeSlot;
-    if (!slot || slot.passNames.length >= this.maxPasses) return undefined;
-    const passIdx = slot.passNames.length;
-    slot.passNames.push(passName);
-    slot.allEntries.push({ name: passName, queryIdx: passIdx });
-    return {
-      querySet: slot.querySet,
-      beginningOfPassWriteIndex: passIdx * 2,
-      endOfPassWriteIndex: passIdx * 2 + 1,
-    };
+    if (!slot || slot.passCount >= this.maxPasses) return undefined;
+    const passIdx = slot.passCount++;
+    slot.names[slot.entryCount] = passName;
+    slot.indices[slot.entryCount++] = passIdx;
+    return slot.writes[passIdx];
   }
 
   /** Records a skipped half-rate pass as 0.00 ms in-order so EMA reflects true amortized GPU ms with zero UI flicker. */
   public recordSkippedPass(passName: string): void {
     const slot = this.activeSlot;
     if (!slot) return;
-    slot.allEntries.push({ name: passName, queryIdx: -1 });
+    slot.names[slot.entryCount] = passName;
+    slot.indices[slot.entryCount++] = -1;
   }
 
   public endFrame(encoder: GPUCommandEncoder): void {
     const slot = this.activeSlot;
-    if (!slot || slot.passNames.length === 0) return;
+    if (!slot || slot.passCount === 0) return;
 
-    const count = slot.passNames.length * 2;
+    const count = slot.passCount * 2;
     encoder.resolveQuerySet(slot.querySet, 0, count, slot.resolveBuf, 0);
     encoder.copyBufferToBuffer(slot.resolveBuf, 0, slot.readBuf, 0, count * 8);
   }
@@ -126,12 +132,13 @@ export class WebGPUTimestampProfiler {
   public submitAndScheduleRead(): void {
     const slot = this.activeSlot;
     this.activeSlot = null;
-    if (!slot || slot.passNames.length === 0) return;
+    if (!slot || slot.passCount === 0) return;
 
     const onPass = this.onPass;
     const onFrame = this.onFrame;
-    const capturedCount = slot.passNames.length;
-    const capturedEntries = slot.allEntries.map((e) => ({ ...e }));
+    // beginFrame cannot reuse this slot until the readback finishes.
+    // Keep skipped and measured pass names in the slot across the await.
+    const capturedCount = slot.passCount;
     slot.inFlight = true;
     slot.readBuf
       .mapAsync(GPUMapMode.READ)
@@ -139,18 +146,19 @@ export class WebGPUTimestampProfiler {
         const view = new BigInt64Array(slot.readBuf.getMappedRange(0, capturedCount * 16));
         onFrame?.(view[0], view[capturedCount * 2 - 1]);
         const alpha = 0.15;
-        this.orderedNames = capturedEntries.map((e) => e.name);
-        for (let i = 0; i < capturedEntries.length; i++) {
-          const entry = capturedEntries[i];
+        for (let i = 0; i < slot.entryCount; i++) this.orderedNames[i] = slot.names[i];
+        this.orderedNames.length = slot.entryCount;
+        for (let i = 0; i < slot.entryCount; i++) {
+          const name = slot.names[i], queryIdx = slot.indices[i];
           let ms = 0.0;
-          if (entry.queryIdx >= 0) {
-            const dtNs = Number(view[entry.queryIdx * 2 + 1] - view[entry.queryIdx * 2]);
+          if (queryIdx >= 0) {
+            const dtNs = Number(view[queryIdx * 2 + 1] - view[queryIdx * 2]);
             if (dtNs < 0 || dtNs >= 5e9) continue;
             ms = dtNs * 1e-6;
           }
-          onPass?.(entry.name, ms);
-          const prev = this.smoothedMs.get(entry.name);
-          this.smoothedMs.set(entry.name, prev === undefined ? ms : prev * (1 - alpha) + ms * alpha);
+          onPass?.(name, ms);
+          const prev = this.smoothedMs.get(name);
+          this.smoothedMs.set(name, prev === undefined ? ms : prev * (1 - alpha) + ms * alpha);
         }
         slot.readBuf.unmap();
         slot.inFlight = false;

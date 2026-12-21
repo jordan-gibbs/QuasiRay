@@ -175,3 +175,33 @@ for (const [width,height] of [[1920,1080],[390,844],[1024,768],[2560,1080]]) {
     }
   })
 }
+
+test('clear emitters skip redundant checks until a push or a new physics step',()=>{
+  const world=makeCourt(),space=new Space(world),balls=new LightBalls(space)
+  try{
+    const camera=new PerspectiveCamera(),target=new Vector3()
+    fitView(camera,16/9)
+    openingView(camera,target)
+    seedCourt(balls,camera,target)
+    const [a,b,c]=balls.balls
+    for(const [i,ball] of balls.balls.entries()){
+      ball.position.set(i,2,0)
+      ball.velocity.setScalar(0)
+    }
+    const queries=[]
+    space.sphereContact=(p,r,n)=>{
+      queries.push(p)
+      // The first wall contact forces b into a after the pair check.
+      if(p===b.position && p.x>.39 && p.x<.41){n.set(-1,0,0);return .1}
+      return 0
+    }
+    balls.advance(1/180)
+    assert.deepEqual(queries,[a.position,b.position,c.position])
+    queries.length=0
+    b.position.x=.4
+    balls.advance(1/180)
+    assert(a.position.x<0)
+    assert(queries.filter(p=>p===a.position).length>=2)
+    assert.equal(queries.filter(p=>p===c.position).length,1)
+  }finally{balls.dispose();space.dispose();world.dispose()}
+})

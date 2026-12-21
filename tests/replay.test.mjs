@@ -2,6 +2,50 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { localDrift, localOvershoot, measureReplay } from '../tools/measure-replay.mjs'
 import { captureFrame, gpuTimings } from '../tools/gpu-timings.mjs'
+import { WebGPUTimestampProfiler } from '../src/metrics/gpuTimer.ts'
+
+test('timestamp slots preserve skipped passes until readback and discard stale names on reuse',async t=>{
+  // Only supply the flag constants if the host has no native WebGPU.
+  for(const [key,value] of Object.entries({
+    GPUBufferUsage:{QUERY_RESOLVE:1,COPY_SRC:2,COPY_DST:4,MAP_READ:8},GPUMapMode:{READ:1},
+  }))if(!(key in globalThis)){
+    globalThis[key]=value
+    t.after(()=>{delete globalThis[key]})
+  }
+  const pending=[],events=[]
+  const timer=new WebGPUTimestampProfiler({
+    features:new Set(['timestamp-query']),
+    createQuerySet:()=>({destroy(){}}),
+    createBuffer:()=>({
+      mapState:'unmapped',destroy(){},unmap(){},
+      mapAsync:()=>new Promise(resolve=>pending.push(resolve)),
+      getMappedRange:()=>BigInt64Array.of(0n,1000000n,2000000n,5000000n).buffer,
+    }),
+  },2)
+  t.after(()=>timer.dispose())
+  function issue(id,full=true){
+    timer.onPass=(name,ms)=>events.push([id,name,ms])
+    timer.beginFrame()
+    const writes=timer.timestampWritesFor('trace'+id)
+    if(full){
+      timer.recordSkippedPass('skip')
+      assert.equal(timer.timestampWritesFor('post').beginningOfPassWriteIndex,2)
+      assert.equal(timer.timestampWritesFor('overflow'),undefined)
+    }
+    timer.submitAndScheduleRead()
+    return writes
+  }
+  const first=issue(0)
+  issue(1)
+  issue(2)
+  assert.equal(issue(3,false),undefined)
+  pending[0]();await Promise.resolve()
+  assert.deepEqual(events,[[0,'trace0',1],[0,'skip',0],[0,'post',3]])
+  assert.equal(issue(4,false),first)
+  pending[2]();pending[1]();pending[3]();await Promise.resolve()
+  assert.deepEqual(events.slice(3).map(([id])=>id),[2,2,2,1,1,1,4])
+  assert.deepEqual(timer.getTimings(),[{name:'trace4',ms:1}])
+})
 
 test('delayed GPU callbacks keep submission order and sum repeated passes per frame',()=>{
   const spans=new Array(3),passes=new Map(),timer={}

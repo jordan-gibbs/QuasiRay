@@ -24,7 +24,7 @@ function emitter(i:number) {
   const lamp=new PointLight(color,power)
   lamp.name='Light ball '+(i+1)
   setLightSphere(lamp,ballRadius)
-  return {lamp,position:new Vector3(),previous:new Vector3(),velocity:new Vector3()}
+  return {lamp,checkContact:true,position:new Vector3(),previous:new Vector3(),velocity:new Vector3()}
 }
 type Ball=ReturnType<typeof emitter>
 
@@ -167,7 +167,10 @@ export class LightBalls {
   private collide(ball:Ball){
     const {position:p,velocity:v}=ball,n=this.normal
     const depth=this.space.sphereContact(p,ballRadius,n)
-    if(depth<=0)return
+    if(depth<=0){
+      ball.checkContact=false
+      return
+    }
     p.addScaledVector(n,depth+1e-6)
     const incoming=-v.dot(n)
     if(incoming<=0)return
@@ -188,6 +191,7 @@ export class LightBalls {
     const push=ballRadius-.5*d
     a.position.addScaledVector(n,push)
     b.position.addScaledVector(n,-push)
+    a.checkContact=b.checkContact=true
     const closing=n.dot(b.velocity)-n.dot(a.velocity)
     if(closing<=0)return
     const impulse=.5*(1+restitution)*closing
@@ -208,10 +212,13 @@ export class LightBalls {
         ball.velocity.y-=gravity*dt
         ball.velocity.clampLength(0,16)
         ball.position.addScaledVector(ball.velocity,dt)
+        // A clear position stays clear for this substep until a pair pushes
+        // it. Always retest after integration, even for a resting emitter.
+        ball.checkContact=true
       }
       for(let k=0;k<3;k++){
         for(let i=0;i<this.count;i++)for(let j=0;j<i;j++)this.pair(this.active[i],this.active[j])
-        for(const ball of this.active)this.collide(ball)
+        for(const ball of this.active)if(ball.checkContact)this.collide(ball)
       }
     }
     // Interpolate the visible emitter and its lighting together. This avoids
