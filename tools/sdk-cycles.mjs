@@ -15,16 +15,22 @@ import {pathToFileURL} from 'node:url'
 import {scenes} from './load-showcase.mjs'
 import {gpuTarget} from './gpu-target.mjs'
 import {receiverPattern,contactBand} from './light-response.mjs'
+import {localDrift} from './measure-replay.mjs'
 const s=await scenes(),w=960,h=540
 const poses=[6,18,27,35,51,70]
 const name=process.argv[2]||'open',generate=process.argv.includes('--generate')
+const startup=process.argv.includes('--startup')
+const poseArg=process.argv.find(arg=>arg.startsWith('--pose='))
+const pose=poseArg?Number(poseArg.slice(7)):poses[0]
+assert(!poseArg||startup,'Choose --pose only with --startup')
+assert(!startup||(!generate&&poses.includes(pose)),'Use --startup with an existing reference pose from '+poses.join(', '))
 const rigid=process.argv.includes('--rigid')
 const sdk=process.env.QUASIRAY_REFERENCE
 const compare=process.env.REPLAY_LABEL||(sdk?'reference':'candidate')
 assert(/^[a-zA-Z0-9_-]+$/.test(compare)&&['open','wide','gallery','room','contact','crossing'].includes(name))
 const room=name==='room',crossing=name==='crossing',contact=name==='contact'||crossing
 const automatic=process.argv.includes('--auto-motion')
-assert(!automatic||name==='contact','Automatic object motion requires the contact scene')
+assert(!automatic||(name==='contact'&&!startup),'Automatic object motion requires the moving contact scene')
 const world=contact?contactStage():room?transportRoom():s.makeCourt()
 const space=room||contact?null:new s.Space(world)
 const balls=crossing?crossingLights(world,s.ballRadius):contact?null:
@@ -118,7 +124,10 @@ function set(p,frame=-1){
  world.pose?.(frame)
  p.forEach((pos,i)=>{sources[i].lamp.position.copy(pos);sources[i].lamp.updateMatrixWorld(true)})
 }
-set(start)
+// Upload the reference pose itself. Resetting the display history after
+// a moving sequence would leave other GPU state already populated.
+if(startup)set(path[pose],pose)
+else set(start)
 const gi=new QuasiRayRenderer(renderer,world.scene,cam,{lighting:'dynamic',quality:'ultra',autoExposure:false,hdri,hdriExposure:exposure,dynamicObjects:[...world.objects.values(),...(rigid?[world.shell]:[])]})
 const draw=async n=>{for(let i=0;i<n;i++)await gpu.renderFrame(gi)}
 const rows=[]
@@ -175,13 +184,13 @@ async function glassMask(){
  }finally{read.destroy()}
 }
 
-async function score(index,mode) {
+async function score(index,mode,frame) {
  const rgb=await gpu.pixels()
  if(gpu.bgra)for(let i=0;i<rgb.length;i+=4){const v=rgb[i];rgb[i]=rgb[i+2];rgb[i+2]=v}
  const ref=await sharp(out+'/cycles-'+index+'.png').removeAlpha().raw().toBuffer()
- if(process.argv.includes('--preview') && (index===35||index===70)){
+ if(process.argv.includes('--preview') && (startup?frame===1||frame===64:index===35||index===70)){
    await sharp(rgb,{raw:{width:w,height:h,channels:4}}).removeAlpha().png()
-     .toFile(out+'/'+prefix+compare+'-'+mode+index+'.png')
+     .toFile(out+'/'+prefix+compare+'-'+mode+index+(startup?'-'+frame:'')+'.png')
  }
  assert.equal(ref.length,w*h*3)
  // A Cycles point light is invisible on camera rays. Exclude the emitter
@@ -202,7 +211,7 @@ async function score(index,mode) {
  let nBand=0,sumBand=0,squareBand=0,biasBand=0,sharedBand=0,errorBand=0
  const residual=contact?new Float32Array(w*h).fill(NaN):null
  let nGround=0,sumGround=0,errorGround=0,sharedGround=0,nRim=0,sumRim=0
- if(previous?.mode!==mode)previous=undefined
+ if(startup||previous?.mode!==mode)previous=undefined
  const clear=(x,y,mask)=>!mask.some(([cx,cy,r])=>(x-cx)**2+(y-cy)**2<r)
  let n=0,m=0,q=0,bias=[0,0,0],nWall=0,mWall=0,nSlope=0,edge=0
  let change=0,signal=0,count=0,dot=0,power=0
@@ -242,7 +251,7 @@ async function score(index,mode) {
  }
  assert(n>0&&nWall>0)
  const motion=count?{change:change/count,signal:signal/count,response:dot/Math.max(1,power)}:null
- rows.push({index,mode,mae:m/n,rmse:Math.sqrt(q/n),upper:mWall/nWall,bias:bias.map(v=>v*3/n),slope:Math.sqrt(edge/nSlope),motion})
+ rows.push({index,mode,frame,mae:m/n,rmse:Math.sqrt(q/n),upper:mWall/nWall,bias:bias.map(v=>v*3/n),slope:Math.sqrt(edge/nSlope),motion})
   if(nGlass){
     rows.at(-1).glass={pixels:nGlass/3,mae:sumGlass/nGlass,rms:Math.sqrt(squareGlass/nGlass)}
     if(sharedGlass)motion.glassChange=errorGlass/sharedGlass
@@ -258,10 +267,32 @@ async function score(index,mode) {
    rows.at(-1).floor={pixels:nGround/3,mae:sumGround/nGround,pattern}
    if(previous)motion.floorChange=errorGround/sharedGround
  }
- previous={mode,rgb,ref,ballsMask,floor,band,glass}
+ if(!startup)previous={mode,rgb,ref,ballsMask,floor,band,glass}
+ return rgb
 }
-try{
- await gi.init()
+async function opening(){
+ // Retain only these seven checkpoints until the last draw completes.
+ // Keep the full-frame convergence metric separate from the masked
+ // error against Cycles. Drift alone cannot detect a stable bias.
+ const checkpoints=[1,2,4,6,12,24,64]
+ const pixels=[]
+ let count=0
+ gi.notifyLightChanged()
+ for(const frame of checkpoints){
+  await draw(frame-count)
+  count=frame
+  pixels.push(await score(pose,'startup',frame))
+ }
+ assert.deepEqual(gpu.errors,[])
+ for(const [i,row] of rows.entries()){
+  row.drift=localDrift(pixels[i],pixels.at(-1),w,h)
+  console.log(JSON.stringify({name,pose,frame:row.frame,mae:row.mae,glass:row.glass?.mae,
+    slope:row.slope,meanDrift:row.drift.mean,maxBlock:row.drift.maxBlock,over12:row.drift.over12}))
+ }
+ fs.writeFileSync(out+'/'+prefix+compare+'-startup-'+pose+'.json',
+   JSON.stringify({name,rigid,studio,areaKey:!!panel,adapter:gpu.adapter,sdk:checksum(entry),reference,rows},null,2))
+}
+async function motionReplay(){
  gi.notifyLightChanged();gi.resetHistory();await draw(39)
  for(let i=0;i<path.length;i++){
   set(path[i],i)
@@ -288,5 +319,10 @@ try{
       band:get(r=>r.band.mae),bandRms:get(r=>r.band.rms),bandBias:get(r=>r.band.bias),bandChange:avg('bandChange')}:{}),
     change:avg('change'),signal:avg('signal'),response:avg('response')}))
  }
+}
+try{
+ await gi.init()
+ if(startup)await opening()
+ else await motionReplay()
 }finally{gi.dispose();renderer.dispose();balls?.dispose();space?.dispose();world.dispose();gpu.dispose()}
 process.exit(0)

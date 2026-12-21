@@ -70,6 +70,8 @@ The grouped replay interleaves sorted asset paths. With the current 25 models, f
 
 The default is 30 warmup frames, 90 timed frames and 12 held frames per scene. Set `REPLAY_FRAMES` to change the timed length. The scripts write `artifacts/scans-motion.json` or `artifacts/scans-groups.json`. Set `QUASIRAY_REFERENCE` to an older SDK entry to generate a separate report ending in `-reference.json`. The optional sheet shows the last moving frame. Opening, moving and held image hashes are sampled outside the timer. Compare the same replay length and adapter.
 
+For a frame-by-frame regression check, set `QUASIRAY_REFERENCE` to a separate previous SDK entry and run `node tools/sdk-scans.mjs --groups --compare-motion`. Omit `--groups` to test each asset individually. Both SDKs replay on the same device. The runner compares a SHA-256 digest of the uncompressed pixels after every draw, including the first 30 and the final 12. It stores only the reference digests in memory. Run timing and contact sheets separately because per-frame readback serializes GPU work.
+
 - `fps` includes CPU submission, fence waits, host stalls and final queue drain. `late` counts wall intervals over 1/60 s. The optional `--pace` control includes its sleep time.
 - Add `--poll-backoff` to a showcase or scan motion command on Node 24 to check for stalls from Dawn's event polling. While timing, the runner pauses the CPU for 100 microseconds per event-loop turn. This diagnostic consumes CPU and is mutually exclusive with `--pace`. It records the target delay and number of backoff ticks, keeps all queue waits in the measurement and leaves the SDK and browser unchanged. Compare the hashes, GPU times and wall intervals of the same run with and without this option.
 - `measuredSpanMs` measures time from the first to the last GPU timestamp of each frame. Its `late` count includes samples over 1/60 s. Check `n` against `frames` before comparing percentiles.
@@ -203,7 +205,10 @@ The optional [Cycles replay](../tools/sdk-cycles.mjs) uses Blender 4.5 in backgr
 node tools/sdk-cycles.mjs open --generate
 node tools/sdk-cycles.mjs open --preview
 node tools/sdk-cycles.mjs open --rigid
+node tools/sdk-cycles.mjs open --startup --pose=35
 ```
+
+Use `--startup` to upload a fixed reference pose before the first draw. Select pose 6 (default), 18, 27, 35, 51 or 70 with `--pose=`. The comparison scores draws 1, 2, 4, 6, 12, 24 and 64 against the same Cycles image with no warmup. The separate `drift` field compares the entire output with draw 64, including visible lamps. It reports mean absolute RGB change, the largest mean change in a 16 × 16 block and the count of pixels whose mean channel change exceeds 12 on the 0–255 scale. A stable image can still differ from the reference. The runner writes a JSON report and only saves the first and last images when you pass `--preview`.
 
 Choose `open`, `wide`, `gallery` or `room` for moving lights. Choose `contact` for three objects sliding, turning and lifting under a fixed sun. Choose `crossing` for the same motion under three moving colored lights at dusk. Both send the world matrices for each pose to Blender. After generation, add `--auto-motion` to the `contact` replay to test automatic detection of mesh motion without lighting notifications. The summary reports `ground` for mean absolute error on the visible floor and `groundChange` for error in lighting changes on ground pixels visible in both poses. The ground measurement excludes a two-pixel margin at object edges. `rim` reports the mean absolute RGB error on the floor in that margin where a neighboring sample belongs to a different rigid instance.
 

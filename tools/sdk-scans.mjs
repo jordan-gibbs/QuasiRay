@@ -13,12 +13,14 @@ import { gpuTarget } from './gpu-target.mjs'
 import { scanFixture,groupMotion } from './scan-rig.mjs'
 
 const baseline=process.env.QUASIRAY_REFERENCE
-const {QuasiRayRenderer}=await import(baseline?pathToFileURL(baseline).href:'../dist-sdk/index.js')
+const current=new URL('../dist-sdk/index.js',import.meta.url).href
+const prior=baseline?pathToFileURL(baseline).href:null
+const compare=process.argv.includes('--compare-motion')
 
 const rigid=process.argv.includes('--rigid')
 const groups=process.argv.includes('--groups')
 const settle=process.argv.includes('--settle')
-const motion=groups||settle||process.argv.includes('--motion')
+const motion=compare||groups||settle||process.argv.includes('--motion')
 const pace=process.argv.includes('--pace')
 const pollBackoff=process.argv.includes('--poll-backoff')
 const timed=Number(process.env.REPLAY_FRAMES??90)
@@ -26,6 +28,11 @@ const output='artifacts/scans'+(rigid?'-rigid':'')+(groups?'-groups':motion?'-mo
 const width=motion?1920:640,height=motion?1080:432,tileW=groups?640:300,tileH=groups?360:motion?169:202
 const root=resolve('public/assets')
 const disk=process.argv.includes('--sheet')
+if(compare){
+  assert(prior && prior!==current,'Set QUASIRAY_REFERENCE to a separate previous SDK for --compare-motion')
+  assert(!disk&&!settle&&!pace&&!pollBackoff,'Compare pixels separately from timing, drift and contact sheets')
+}
+if(motion)assert(Number.isSafeInteger(timed)&&timed>=30&&timed<=1800)
 sharp.cache(false)
 globalThis.ProgressEvent ??= class extends Event {
   constructor(type,options) {super(type);Object.assign(this,options)}
@@ -77,27 +84,38 @@ function delta(a,b) {
   return +(sum/n).toFixed(3)
 }
 
-async function run(){
+async function play(gpu,entry,check){
+  const {QuasiRayRenderer}=await import(entry)
   const files=(await readdir(root,{recursive:true})).filter(f=>f.endsWith('.gltf')).sort()
   assert(files.length>=25)
   const batches=groups?Math.ceil(files.length/5):files.length
   const cols=groups?2:5
   const loads=batches+(groups?1:0)
   const density=[]
-  const gpu=await gpuTarget(width,height,{timestamps:motion})
-  globalThis.self.URL=URL
   const renderer=gpu.newRenderer()
   const rows=[],tiles=[],crops=[]
   const cw=320,ch=192
   let gi,camera,previous,count=0
-  async function frames(n){
-    for(let i=0;i<n;i++){await gpu.renderFrame(gi);count++}
-    const raw=await gpu.pixels()
+  async function draw(){
+    await gpu.renderFrame(gi)
+    count++
+    if(check){
+      const raw=await gpu.pixels()
+      check(count,createHash('sha256').update(raw).digest('hex'))
+      return raw
+    }
+  }
+  function validate(raw){
     if(gpu.bgra)for(let i=0;i<raw.length;i+=4)[raw[i],raw[i+2]]=[raw[i+2],raw[i]]
     const colors=new Set()
     for(let i=0;i<raw.length && colors.size<=1024;i+=4)colors.add((raw[i]<<16)|(raw[i+1]<<8)|raw[i+2])
     assert(colors.size>1024,'Flat image')
     return raw
+  }
+  async function frames(n){
+    let last
+    for(let i=0;i<n;i++)last=await draw()
+    return validate(last??await gpu.pixels())
   }
   try {
     for(let index=0;index<loads;index++){
@@ -140,7 +158,7 @@ async function run(){
         assert.deepEqual([renderW,renderH,traceW,traceH],[1920,1080,640,360])
         assert(info.instanceCount>=1+paths.length+Number(groups)+Number(stress) && info.triangles>24)
         if(rigid)assert(info.worldLighting.startsWith('world'),'Lost transport on '+path)
-        const measured=await measureReplay(gpu,gi,{frames:timed,profile:true,pace,pollBackoff},i=>{
+        const advance=i=>{
           const t=(i+1)/timed
           if(move)return move(camera,t)
           const angle=t*Math.PI
@@ -150,7 +168,21 @@ async function run(){
           f.pivot.rotation.y=1.3*t
           camera.position.x=1.35*Math.cos(angle)
           camera.lookAt(0,f.y,0)
-        })
+        }
+        if(check){
+          // Read every draw separately, including startup, disocclusion and
+          // release. Never include this serialization in the throughput run.
+          let moving
+          for(let i=0;i<timed;i++){
+            advance(i)
+            gi.notifyLightGliding()
+            moving=await draw()
+          }
+          assert(delta(first,validate(moving))>0,'No response on '+path)
+          for(let i=0;i<12;i++)await draw()
+          continue
+        }
+        const measured=await measureReplay(gpu,gi,{frames:timed,profile:true,pace,pollBackoff},advance)
         count+=timed
         const moving=await frames(0)
         const one=settle?await frames(1):null
@@ -221,7 +253,10 @@ async function run(){
     gi?.dispose()
     previous?.dispose()
     renderer.dispose()
-    gpu.dispose()
+  }
+  if(check){
+    assert.equal(count,loads*(30+timed+12))
+    return count
   }
   if(disk||motion)await mkdir('artifacts',{recursive:true})
   if(disk){
@@ -236,5 +271,23 @@ async function run(){
     await writeFile(output+'.json',JSON.stringify({adapter:gpu.adapter,frames:count,rows},null,2)+'\n')
   }
   console.log('Passed',rows.length,groups?'groups of glTF assets in':'glTF assets in',count,'frames')
+}
+async function run(){
+  const gpu=await gpuTarget(width,height,{timestamps:motion&&!compare})
+  globalThis.self.URL=URL
+  try{
+    if(!compare)return await play(gpu,prior??current)
+    const expected=[]
+    const total=await play(gpu,prior,(i,digest)=>{expected[i-1]=digest})
+    const matched=await play(gpu,current,(i,digest)=>{
+      const rig=Math.floor((i-1)/(timed+42))+1
+      const local=(i-1)%(timed+42)
+      const stage=local<30?'opening':local<30+timed?'moving':'held'
+      const frame=local+1-(local<30?0:local<30+timed?30:30+timed)
+      assert.equal(digest,expected[i-1],`Mismatch in rig ${rig} at ${stage} frame ${frame} (draw ${i})`)
+    })
+    assert.equal(matched,total)
+    console.log('Matched',total,'frames at 1920 × 1080 Ultra against',baseline)
+  }finally{gpu.dispose()}
 }
 run().then(()=>process.exit(0),e=>{console.error(e);process.exit(1)})
