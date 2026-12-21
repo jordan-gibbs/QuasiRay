@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { localDrift, measureReplay } from '../tools/measure-replay.mjs'
+import { localDrift, localOvershoot, measureReplay } from '../tools/measure-replay.mjs'
 import { captureFrame, gpuTimings } from '../tools/gpu-timings.mjs'
 
 test('delayed GPU callbacks keep submission order and sum repeated passes per frame',()=>{
@@ -52,6 +52,18 @@ test('the stop comparison ignores alpha and counts strict per-pixel RGB changes'
   b.set([36,0,0,255, 0,39,0,255])
   assert.deepEqual(localDrift(a,b,10,10),{mean:.25,p99:12,maxBlock:.25,over12:1,x:0,y:0})
   assert.throws(()=>localDrift(a,b,10,9))
+})
+
+test('settling permits in-range changes but identifies both bright and dark pulses',()=>{
+  const a=Uint8Array.of(80,140,110,0, 0,255,245,0)
+  const b=Uint8Array.of(95,130,100,0, 255,0,235,0)
+  const frame=Uint8Array.of(116,109,105,255, 44,127,245,255)
+  // One pixel overshoots by 21 red and undershoots by 21 green.
+  const expected={mean:7,p99:14,maxBlock:7,over12:1,x:0,y:0}
+  assert.deepEqual(localOvershoot(a,frame,b,2,1),expected)
+  assert.deepEqual(localOvershoot(b,frame,a,2,1),expected)
+  assert.equal(localOvershoot(a,b,b,2,1).maxBlock,0)
+  assert.throws(()=>localOvershoot(a,frame.subarray(4),b,2,1))
 })
 
 test('a flicker at the screen edge is measured using only pixels inside the frame',()=>{

@@ -28,8 +28,8 @@ function timingReport(wall,spans,stalls,passes,starts,collections){
 
 // Locate the strongest local lighting change in the uncompressed pixels.
 // Scan the whole output so a small trouble spot cannot hide in an average.
-export function localDrift(a,b,width,height) {
-  assert(width>0&&height>0&&width*height*4===a.length&&a.length===b.length)
+function summarizeChanges(width,height,channel) {
+  assert(Number.isSafeInteger(width)&&width>0&&Number.isSafeInteger(height)&&height>0)
   const block=16
   const hist=new Uint32Array(256)
   let strongest=0,sum=0,large=0,ax=0,ay=0
@@ -38,7 +38,7 @@ export function localDrift(a,b,width,height) {
     let s=0
     for(let y=by;y<bottom;y++)for(let x=bx;x<right;x++){
       const i=4*(y*width+x)
-      const d=(Math.abs(a[i]-b[i])+Math.abs(a[i+1]-b[i+1])+Math.abs(a[i+2]-b[i+2]))/3
+      const d=(channel(i)+channel(i+1)+channel(i+2))/3
       s+=d
       hist[Math.round(d)]++
       if(d>12)large++
@@ -50,6 +50,20 @@ export function localDrift(a,b,width,height) {
   let p=0,n=0
   while(n+hist[p]<width*height*.99){n+=hist[p++]}
   return {mean:+(sum/(width*height)).toFixed(4),p99:p,maxBlock:+strongest.toFixed(3),over12:large,x:ax,y:ay}
+}
+
+export function localDrift(a,b,width,height) {
+  assert(width*height*4===a.length&&a.length===b.length)
+  return summarizeChanges(width,height,i=>Math.abs(a[i]-b[i]))
+}
+
+// How far does the intermediate frame move outside the range spanned
+// by the last moving and final held frames? Measure each channel so a
+// hue flash is visible even when the average brightness stays constant.
+export function localOvershoot(start,frame,end,width,height) {
+  assert(width*height*4===start.length&&start.length===frame.length&&frame.length===end.length)
+  return summarizeChanges(width,height,i=>Math.max(0,
+    frame[i]-Math.max(start[i],end[i]),Math.min(start[i],end[i])-frame[i]))
 }
 
 export async function measureReplay(gpu,gi,{frames,profile,pace},pose){

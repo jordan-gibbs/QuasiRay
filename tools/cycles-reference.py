@@ -92,10 +92,10 @@ def scene(config):
     bg=tree.nodes.get('Background')
     tex=tree.nodes.new('ShaderNodeTexEnvironment')
     if config['sky']:
-        sky={'width':128,'height':64,'buffer':config['sky']}
+        sky=config['sky']
         sw,sh=sky['width'],sky['height']
         pixels=np.frombuffer(base64.b64decode(sky['buffer']),'<f2').reshape(sh,sw,4)
-        img=bpy.data.images.new('Day sky',width=sw,height=sh,float_buffer=True)
+        img=bpy.data.images.new('Environment',width=sw,height=sh,float_buffer=True)
         img.colorspace_settings.name='Non-Color'
         img.pixels.foreach_set(np.ascontiguousarray(pixels[::-1],dtype='f').ravel())
         img.update()
@@ -110,6 +110,29 @@ def scene(config):
     bg.inputs['Strength'].default_value=config['exposure']
     sun=link('Sun',bpy.data.lights.new('Sun','SUN'))
     sun.data.cycles.is_caustics_light=True
+    if config['panel']:
+        # Use an emitting plane to specify radiance directly. Local -Z
+        # faces the subjects. A transparent closure keeps the environment
+        # visible and the analytical source casts no shadow of its own.
+        lamp=config['panel']
+        x,y=lamp['width']/2,lamp['height']/2
+        area,nodes=geometry('Softbox',[(-x,-y,0),(-x,y,0),(x,y,0),(x,-y,0)],[(0,1,2,3)])
+        area.matrix_world=axis@mat(lamp['matrix'])
+        area.visible_camera=False
+        area.visible_shadow=False
+        emission=nodes.nodes.new('ShaderNodeEmission')
+        emission.inputs['Color'].default_value=(*lamp['color'],1)
+        geom=nodes.nodes.new('ShaderNodeNewGeometry')
+        power=nodes.nodes.new('ShaderNodeMath')
+        power.operation='MULTIPLY_ADD'
+        power.inputs[1].default_value=-lamp['radiance']
+        power.inputs[2].default_value=lamp['radiance']
+        nodes.links.new(geom.outputs['Backfacing'],power.inputs[0])
+        nodes.links.new(power.outputs[0],emission.inputs['Strength'])
+        add=nodes.nodes.new('ShaderNodeAddShader')
+        nodes.links.new(emission.outputs[0],add.inputs[0])
+        nodes.links.new(nodes.nodes.new('ShaderNodeBsdfTransparent').outputs[0],add.inputs[1])
+        nodes.links.new(add.outputs[0],nodes.nodes.get('Material Output').inputs['Surface'])
     solar=config['sun']
     sun.data.color=solar['color']
     sun.data.energy=solar['power']

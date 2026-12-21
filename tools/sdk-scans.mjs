@@ -8,7 +8,7 @@ import * as T from 'three/webgpu'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import {pathToFileURL} from 'node:url'
 import {createHash} from 'node:crypto'
-import {localDrift,measureReplay} from './measure-replay.mjs'
+import {localDrift,localOvershoot,measureReplay} from './measure-replay.mjs'
 import { gpuTarget } from './gpu-target.mjs'
 import { scanFixture,groupMotion } from './scan-rig.mjs'
 
@@ -158,15 +158,17 @@ async function run(){
         let drift
         if(settle){
           const end=await frames(24)
-          drift=[moving,one,four,held].map((frame,i)=>({
-            heldFrames:[0,1,4,12][i],...localDrift(frame,end,width,height)
+          const samples=[moving,one,four,held]
+          drift=samples.map((frame,i)=>({
+            heldFrames:[0,1,4,12][i],...localDrift(frame,end,width,height),
+            overshoot:i?localOvershoot(moving,frame,end,width,height):undefined
           }))
           if(disk){
-            // Keep only the worst patch, at the same location on all three frames.
-            const {x,y}=drift[0]
+            // A pulse can peak several frames after the last movement.
+            const {x,y}=drift.reduce((a,b)=>b.maxBlock>a.maxBlock?b:a)
             const left=Math.min(width-cw,Math.max(0,x+8-cw/2))
             const top=Math.min(height-ch,Math.max(0,y+8-ch/2))
-            for(const [col,frame] of [moving,one,end].entries()){
+            for(const [col,frame] of [...samples,end].entries()){
               const input=await sharp(frame,{raw:{width,height,channels:4}})
                 .extract({left,top,width:cw,height:ch}).png().toBuffer()
               crops.push({input,top:ch*index,left:col*cw})
@@ -223,7 +225,7 @@ async function run(){
   if(disk||motion)await mkdir('artifacts',{recursive:true})
   if(disk){
     if(settle){
-      await sharp({create:{width:cw*3,height:ch*loads,channels:3,background:'black'}})
+      await sharp({create:{width:cw*5,height:ch*loads,channels:3,background:'black'}})
         .composite(crops).png().toFile(output+'.png')
     }
     await sharp({create:{width:tileW*cols,height:tileH*Math.ceil(loads/cols),channels:3,background:'black'}})

@@ -28,10 +28,19 @@ const world=contact?contactStage():room?transportRoom():s.makeCourt()
 const space=room||contact?null:new s.Space(world)
 const balls=crossing?crossingLights(world,s.ballRadius):contact?null:
   room?roomLights(world,s.ballRadius):new s.LightBalls(space)
-const exposure=name==='contact'?s.courtLooks.daylight.exposure:s.duskExposure
+const studio=process.argv.includes('--studio-hdri')
+const exposure=studio ? .2 : name==='contact'?s.courtLooks.daylight.exposure:s.duskExposure
 const {angle,elevation,power}=s.courtLooks.dusk
 if(name==='contact')s.lightCourt(world,'daylight',298,52,65)
 else s.lightCourt(world,'dusk',angle,elevation,power)
+// The same luminous rectangle as the moving scan rig, held above
+// the subjects to isolate their changing visibility and bounce.
+const panel=process.argv.includes('--area-key')?new T.RectAreaLight(0xfff3da,6,1.8,1.3):null
+if(panel){
+  panel.position.set(-1.9,2.85,1.7)
+  panel.lookAt(0,.5,0)
+  world.scene.add(panel)
+}
 const cam=new T.PerspectiveCamera(40,w/h,.035,100),target=new T.Vector3()
 s.fitView(cam,w/h);s.openingView(cam,target)
 if(contact){cam.position.set(.45,2.3,5.8);cam.lookAt(0,.64,.3)}
@@ -39,8 +48,10 @@ else if(room){roomView(cam,target);balls.reset()}else s.seedCourt(balls,cam,targ
 if(name==='wide'){cam.position.set(2.18,1.94,6.72);cam.lookAt(.6,2.19,-3.5)}
 if(name==='gallery'){cam.position.set(-1.3,1.42,5.18);cam.lookAt(1.05,1.18,.17)}
 cam.updateMatrixWorld(true);world.scene.updateMatrixWorld(true)
-const hdri=s.skyMap()
-const out='artifacts/cycles/'+name
+// Share the exact radiance samples. A concentrated environment uses
+// different indirect proposals from the broad daylight hemisphere.
+const hdri=studio?(await import('../src/experiments/hdriEnvMap.ts')).buildProceduralHdri('studio'):s.skyMap()
+const out='artifacts/cycles/'+name+(studio?'-studio':'') + (panel?'-key':'')
 fs.mkdirSync(out,{recursive:true})
 const pack=a=>Buffer.from(a.buffer,a.byteOffset,a.byteLength).toString('base64')
 const surfaces=[],meshes=[],states=[],path=[]
@@ -65,7 +76,10 @@ for(let frame=0;frame<=poses.at(-1);frame++){
 }
 world.pose?.(-1)
 const light=world.sun
-const info={width:w,height:h,reference:128,states,surfaces,sky:pack(hdri.rgba16f),exposure,
+const info={width:w,height:h,reference:128,states,surfaces,exposure,
+ sky:{width:hdri.width,height:hdri.height,buffer:pack(hdri.rgba16f)},
+ panel:panel&&{matrix:panel.matrixWorld.toArray(),width:panel.width,height:panel.height,
+   color:panel.color.toArray(),radiance:panel.intensity},
  sun:{dir:light.position.clone().normalize().toArray(),color:light.color.toArray(),power:light.intensity,radius:light.userData.shadowRadius}}
 const script='tools/cycles-reference.py'
 const digest=createHash('sha256').update(JSON.stringify(info)).update(fs.readFileSync(script)).digest('hex')
@@ -210,13 +224,13 @@ try{
   set(path[i],i);gi.notifyLightChanged();gi.resetHistory();await draw(64);await score(i,'held')
  }
  assert.deepEqual(gpu.errors,[])
- fs.writeFileSync(out+'/'+prefix+compare+'.json',JSON.stringify({name,rigid,automatic,adapter:gpu.adapter,sdk:checksum(entry),reference,rows},null,2))
+ fs.writeFileSync(out+'/'+prefix+compare+'.json',JSON.stringify({name,rigid,automatic,studio,areaKey:!!panel,adapter:gpu.adapter,sdk:checksum(entry),reference,rows},null,2))
  for(const mode of ['live','held']){
   const matches=rows.filter(r=>r.mode===mode)
   const get=fn=>+(matches.reduce((sum,r)=>sum+fn(r),0)/matches.length).toFixed(3)
   const transitions=matches.slice(1).map(r=>r.motion)
   const avg=k=>+(transitions.reduce((sum,v)=>sum+v[k],0)/transitions.length).toFixed(4)
-  console.log(JSON.stringify({name,rigid,automatic,compare,mode,mae:get(r=>r.mae),upper:get(r=>r.upper),
+  console.log(JSON.stringify({name,rigid,automatic,studio,areaKey:!!panel,compare,mode,mae:get(r=>r.mae),upper:get(r=>r.upper),
     rms:get(r=>r.rmse),slope:get(r=>r.slope),bias:[0,1,2].map(i=>get(r=>r.bias[i])),
     ...(contact?{ground:get(r=>r.floor.mae),rim:get(r=>r.rim.mae),groundChange:avg('floorChange')}:{}),
     change:avg('change'),signal:avg('signal'),response:avg('response')}))

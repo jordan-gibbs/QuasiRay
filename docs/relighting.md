@@ -71,7 +71,9 @@ The default is 30 warmup frames, 90 timed frames and 12 held frames per scene. S
 
 Add `--settle` to either motion test for a longer stop. For example, run `node tools/sdk-scans.mjs --groups --settle --sheet`. The `-settle.json` report compares the last moving frame and held frames 1, 4 and 12 against held frame 36. Each `drift` entry includes the full-frame mean, rounded 99th percentile, number of pixels above 12 levels and the largest mean change on a grid of 16 × 16 blocks. Changes are absolute RGB differences averaged over the three channels, on a 0–255 scale. The last frame is a stability reference. An incorrect image that never changes will also score zero.
 
-With `--sheet`, the extra PNG shows the worst region from the last moving frame, the first held frame and the final frame in that order. The crops keep the same coordinates within a row. They can move between runs if the worst region changes. No raw frame sequence is written.
+An intermediate frame can briefly get brighter or darker than both endpoints. The held entries include `overshoot` to catch this. It measures how far each channel falls outside the range between the last moving frame and frame 36, using the same units and block sizes as `drift`. A gradual fade can have high drift and zero overshoot.
+
+With `--sheet`, the extra PNG shows the last moving frame and held frames 1, 4, 12 and 36 in that order. Each row follows the patch with the largest change from frame 36 across all four comparisons. The coordinates can move between runs if the worst region changes. No raw frame sequence is written.
 
 ### Testing moving surfaces
 
@@ -153,6 +155,15 @@ node tools/sdk-cycles.mjs open --rigid
 ```
 
 Choose `open`, `wide`, `gallery` or `room` for moving lights. Choose `contact` for three objects sliding, turning and lifting under a fixed sun. Choose `crossing` for the same motion under three moving colored lights at dusk. Both send the world matrices for each pose to Blender. After generation, add `--auto-motion` to the `contact` replay to test automatic detection of mesh motion without lighting notifications. The summary reports `ground` for mean absolute error on the visible floor and `groundChange` for error in lighting changes on ground pixels visible in both poses. The ground measurement excludes a two-pixel margin at object edges. `rim` reports the mean absolute RGB error on the floor in that margin where a neighboring sample belongs to a different rigid instance.
+
+Add `--studio-hdri` to both generation and replay to test a more concentrated light distribution. Both engines use the same 512 × 256 studio map at exposure 0.2. The sun, lamps and motion still come from the selected scene. The results go into a separate directory with a `-studio` suffix.
+
+```sh
+node tools/sdk-cycles.mjs crossing --studio-hdri --generate
+node tools/sdk-cycles.mjs crossing --studio-hdri --preview
+```
+
+Add `--area-key` to both commands for a rectangular source in addition to the environment. It stays fixed while the other lights and objects follow the scene's trajectory. The SDK uses a 1.8 × 1.3 rectangle with radiance 6. Cycles uses an emitting plane with the same transform and front-face radiance. The plane transmits the background and casts no shadow. Results have a `-key` suffix.
 
 Set `CYCLES_THREADS` to limit CPU rendering threads. Regenerate reference sets created with an earlier version of the Python script. The generator writes six 960 × 540 PNGs and a manifest under `artifacts/cycles/` per view. Each reference uses 128 samples, up to 18 bounces and Open Image Denoise. The helper verifies camera projection and uses a temporary EXR for one render at a time. The comparison checks the scene, reference script and PNG hashes before use. Set `QUASIRAY_REFERENCE` to select another built SDK and `REPLAY_LABEL` to keep distinct score files.
 
