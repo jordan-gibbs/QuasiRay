@@ -18,6 +18,7 @@ struct TraceParams {
   lightMotion: vec4<u32>,
   visit: VisitSet, emitterBounds: vec4f,
   shadowBounds:array<vec4f,32>, // center + signed inner radius, inverse axes + outer radius squared
+  transmissionSpheres:array<vec4f,16>,
 };
 
 @group(0) @binding(0) var<uniform> params: TraceParams;
@@ -1175,6 +1176,30 @@ fn finiteMask(base:u32)->vec4<bool>{
   }
   return activeLanes;
 }
+// Test each glass root against the entire cone of finite-light connections.
+// A single enclosing sphere would put unrelated opaque receivers on the
+// sampled path when a distant object moved. The largest weight covers
+// overlapping objects without depending on the order of the rigid roots.
+// Classification stops at the first intersection with the outer band.
+// Compute the exact weight only for jobs that actually sample glass.
+fn transmissionWeight(o:vec3f,axis:vec3f,radius:f32,classify:bool)->f32{
+  let distance2=max(1.e-8,dot(axis,axis));
+  let reach=1./sqrt(distance2);
+  let band=max(.02,.18*radius);
+  var weight=0.;
+  for(var j=0u;j<16u;j++){
+    let sphere=params.transmissionSpheres[j];
+    if(sphere.w<=0.){break;}
+    let arm=sphere.xyz-o;
+    let fraction=clamp(dot(arm,axis)/distance2,0.,1.);
+    let delta=arm-axis*fraction;
+    let extent=sphere.w+radius*min(1.,fraction+(sphere.w+radius)*reach)+.012;
+    if(dot(delta,delta)>(extent+band)*(extent+band)){continue;}
+    if(classify || dot(delta,delta)<=extent*extent){return 1.;}
+    weight=max(weight,1.-smoothstep(extent,extent+band,length(delta)));
+  }
+  return weight;
+}
 fn finiteAt(q:vec2i,base:u32)->vec4f{
   return unpackFinite(textureLoad(rawDirectIn,q,0),textureLoad(rawSpecIn,q,0),base);
 }
@@ -1199,115 +1224,196 @@ fn sampleDiskJob(p:vec3f,o:vec3f,n:vec3f,gn:vec3f,k:u32,id:vec2u,piece:u32)->f32
   return dot(sum,vec3f(.2126,.7152,.0722));
 }
 
-// 64 receivers × 4 channels × 3 opposed pairs. The count, list and
-// luminances use 4,100 bytes, alongside 8 KiB of traversal storage.
-// Padding lanes still help with jobs at the image boundary.
-var<workgroup> pending:atomic<u32>;
-var<workgroup> work:array<u32,256>;
-var<workgroup> answer:array<f32,768>;
+// Pass 3 has consumed the previous ReSTIR reservoir. Its 12 words per
+// cell can hold both counters, up to 8 jobs and 3 lookup words per cell
+// even at the minimum 2 x 2 grid. A receiver/light pair is enqueued at
+// most once. The two lists grow from opposite ends of the same range.
+// Each job turns into its own f32 result before the final gather.
+struct DiskQueue {
+  samples:atomic<u32>,
+  disks:atomic<u32>,
+  data:array<u32>,
+};
+@group(0) @binding(26) var<storage,read_write> jobs:DiskQueue;
+
 @compute @workgroup_size(8,8)
-fn finiteGuide(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation_index) lane:u32){
-  traversalLane=lane;
-  let valid=all(id.xy<params.dims.xy);
-  let q=vec2i(min(id.xy,params.dims.xy-1u));
+fn finiteGuide(@builtin(global_invocation_id) id:vec3u){
+  if(any(id.xy>=params.dims.xy)){return;}
+  let count=min(8u,params.counts.x);
+  let size=params.dims.x*params.dims.y*count;
+  let at=id.x+id.y*params.dims.x;
+  let head=size+3u*at;
+  jobs.data[head]=0u;
   let p=vec2i(min(id.xy*params.counts.w,params.dims.zw-1u));
-  var a=textureLoad(rawDirectIn,q,0);
-  var b=textureLoad(rawSpecIn,q,0);
   let wp=textureLoad(worldPosTex,p,0);
   let n=textureLoad(worldNormTex,p,0).xyz;
   let gn=textureLoad(geomNormTex,p,0).xyz;
+  if(wp.w<=.5 || abs(textureLoad(matExtraTex,p,0).x)>=.05 || dot(n,n)<=.1 || dot(gn,gn)<=.1){return;}
+  let q=vec2i(id.xy);
   let edge=vec2i(params.dims.xy)-1;
-  let present=valid && wp.w>.5 && abs(textureLoad(matExtraTex,p,0).x)<.05 && dot(n,n)>.1 && dot(gn,gn)>.1;
-  for(var base=0u;base<min(8u,params.counts.x);base+=4u){
-    if(lane==0u){atomicStore(&pending,0u);}
-    var v=unpackFinite(a,b,base);
-    var slots=vec4u(0u);
-    var mixes=vec4f(0.);
-    workgroupBarrier();
-    if(present){
-      var lo=v;
-      var hi=v;
-      for(var j=0;j<8;j++){
-        let delta=select(vec2i(2*(j&1)-1,2*((j>>1)&1)-1),vec2i(1-(j&1),j&1)*(1-(j&2)),j>=4);
-        let neighbor=finiteAt(clamp(q+delta,vec2i(0),edge),base);
-        hi=max(hi,neighbor);
-        lo=min(lo,neighbor);
-      }
-      let refine=finiteMask(base) & (hi>vec4f(.002)) & (lo<vec4f(.998));
-      let norm=normalize(n);
-      let o=shadowOrigin(wp.xyz,norm,gn,params.cameraPos.xyz-wp.xyz);
-      for(var k=0u;k<4u;k++){
-        if(!refine[k]){continue;}
-        let l=params.lights[k+base];
-        let to=l.posType.xyz-wp.xyz;
-        let d2=max(.08,dot(to,to));
-        let inc=dot(norm,to)*inverseSqrt(d2);
-        if(inc<=0. || inc*max(l.colorInt.x,max(l.colorInt.y,l.colorInt.z))<.018*d2){continue;}
-        // The union of shadow segments ending anywhere on a finite disk
-        // lies within a tapered tube. Enclose the section through the
-        // transmission bounds, including the far side and normal offset.
-        let axis=l.posType.xyz-o;
-        let distance2=max(1.e-8,dot(axis,axis));
-        let reach=1./sqrt(distance2);
-        let r=params.emitterBounds.w;
-        let arm=params.emitterBounds.xyz-o;
-        let fraction=clamp(dot(arm,axis)/distance2,0.,1.);
-        let delta=arm-axis*fraction;
-        let extent=r+l.colorInt.w*min(1.,fraction+(r+l.colorInt.w)*reach)+.012;
-        let band=max(.02,.18*l.colorInt.w);
-        if(r>0. && dot(delta,delta)>(extent+band)*(extent+band)){
-          // Only project a complete disk above the tangent plane. The
-          // horizon, two-sided receivers and transmission keep their ray paths.
-          let axisDistance=length(to);
-          let slope=l.colorInt.w/max(.00001,axisDistance);
-          if(slope<.3 && inc>slope+.002 && dot(norm,gn)>.999){
-            let direction=to/axisDistance;
-            let lift=dot(norm-gn,direction);
-            let origin=o+norm*clamp(lift*.005,0.,.003);
-            let tMin=.0003+clamp(lift*.004,0.,.003);
-            let estimate=diskVisibility(origin,direction,slope,tMin,axisDistance-.001,false,false);
-            if(estimate>=0.){v[k]=estimate;}
-          }
-          continue;
-        }
-        let blend=select(1.,1.-smoothstep(extent,extent+band,length(delta)),r>0.);
-        let index=atomicAdd(&pending,1u);
-        slots[k]=index;
-        mixes[k]=blend;
-        work[index]=4u*lane+k;
-      }
+  let norm=normalize(n);
+  let o=shadowOrigin(wp.xyz,norm,gn,params.cameraPos.xyz-wp.xyz);
+  var samples=0u;
+  var disks=0u;
+  for(var base=0u;base<count;base+=4u){
+    let v=finiteAt(q,base);
+    var lo=v;
+    var hi=v;
+    for(var j=0;j<8;j++){
+      let delta=select(vec2i(2*(j&1)-1,2*((j>>1)&1)-1),vec2i(1-(j&1),j&1)*(1-(j&2)),j>=4);
+      let neighbor=finiteAt(clamp(q+delta,vec2i(0),edge),base);
+      hi=max(hi,neighbor);
+      lo=min(lo,neighbor);
     }
-    workgroupBarrier();
-    // All receivers are queued. An invocation can now follow rays
-    // from another receiver, keeping ownership of its stack column.
-    let count=atomicLoad(&pending)*3u;
-    for(var job=lane;job<count;job+=64u){
-      let item=work[job/3u];
-      let pos=(id.xy&vec2u(0xfffffff8u))+vec2u((item>>2u)&7u,item>>5u);
-      let px=vec2i(min(pos*params.counts.w,params.dims.zw-1u));
-      let point=textureLoad(worldPosTex,px,0).xyz;
-      let surface=normalize(textureLoad(worldNormTex,px,0).xyz);
-      let geo=textureLoad(geomNormTex,px,0).xyz;
-      let origin=shadowOrigin(point,surface,geo,params.cameraPos.xyz-point);
-      answer[job]=sampleDiskJob(point,origin,surface,geo,base+(item&3u),pos,job%3u);
-    }
-    workgroupBarrier();
+    let refine=finiteMask(base) & (hi>vec4f(.002)) & (lo<vec4f(.998));
     for(var k=0u;k<4u;k++){
-      if(mixes[k]<=0.){continue;}
-      // The queue is unordered. Sum each receiver in a fixed order.
-      let offset=slots[k]*3u;
-      var sum=0.;
-      for(var h=0u;h<3u;h++){sum+=answer[offset+h];}
-      let estimate=saturate(sum*(1./6.));
-      v[k]=mix(v[k],estimate,mixes[k]);
+      if(!refine[k]){continue;}
+      let l=params.lights[k+base];
+      let to=l.posType.xyz-wp.xyz;
+      let d2=max(.08,dot(to,to));
+      let inc=dot(norm,to)*inverseSqrt(d2);
+      if(inc<=0. || inc*max(l.colorInt.x,max(l.colorInt.y,l.colorInt.z))<.018*d2){continue;}
+      let glass=transmissionWeight(o,l.posType.xyz-o,l.colorInt.w,true)>0.;
+      let bit=1u<<(base+k);
+      // Disk projection only covers a complete source above the horizon.
+      if(!glass){
+        let slope=l.colorInt.w/max(.00001,length(to));
+        if(slope<.3 && inc>slope+.002 && dot(norm,gn)>.999){
+          disks|=bit;
+        }
+      }else{
+        samples|=bit;
+      }
     }
-    if(present){storeFinite(&a,&b,base,v);}
+  }
+  let mask=samples|(disks<<8u);
+  if(mask==0u){return;}
+  jobs.data[head]=mask;
+  if(samples!=0u){
+    var slot=atomicAdd(&jobs.samples,countOneBits(samples));
+    jobs.data[head+1u]=slot;
+    while(samples!=0u){
+      jobs.data[slot]=8u*at+firstTrailingBit(samples);
+      samples&=samples-1u;
+      slot++;
+    }
+  }
+  if(disks!=0u){
+    var slot=size-1u-atomicAdd(&jobs.disks,countOneBits(disks));
+    jobs.data[head+2u]=slot;
+    while(disks!=0u){
+      jobs.data[slot]=8u*at+firstTrailingBit(disks);
+      disks&=disks-1u;
+      slot--;
+    }
+  }
+}
+
+struct DiskReceiver {
+  pos:vec2u,
+  point:vec3f,
+  n:vec3f,
+  gn:vec3f,
+  origin:vec3f,
+}
+fn diskReceiver(index:u32)->DiskReceiver{
+  let cell=index>>3u;
+  let pos=vec2u(cell%params.dims.x,cell/params.dims.x);
+  let px=vec2i(min(pos*params.counts.w,params.dims.zw-1u));
+  let point=textureLoad(worldPosTex,px,0).xyz;
+  let norm=normalize(textureLoad(worldNormTex,px,0).xyz);
+  let gn=textureLoad(geomNormTex,px,0).xyz;
+  let o=shadowOrigin(point,norm,gn,params.cameraPos.xyz-point);
+  return DiskReceiver(pos,point,norm,gn,o);
+}
+
+@compute @workgroup_size(64)
+fn finiteProject(@builtin(global_invocation_id) id:vec3u,@builtin(num_workgroups) groups:vec3u,
+                 @builtin(local_invocation_index) lane:u32){
+  traversalLane=lane;
+  let size=params.dims.x*params.dims.y*min(8u,params.counts.x);
+  let total=atomicLoad(&jobs.disks);
+  for(var j=id.x;j<total;j+=groups.x*64u){
+    let slot=size-1u-j;
+    let index=jobs.data[slot];
+    let r=diskReceiver(index);
+    let l=params.lights[index&7u];
+    let to=l.posType.xyz-r.point;
+    let axisDistance=length(to);
+    let slope=l.colorInt.w/max(.00001,axisDistance);
+    let direction=to/axisDistance;
+    let lift=dot(r.n-r.gn,direction);
+    let origin=r.origin+r.n*clamp(lift*.005,0.,.003);
+    let tMin=.0003+clamp(lift*.004,0.,.003);
+    let estimate=diskVisibility(origin,direction,slope,tMin,axisDistance-.001,false,false);
+    jobs.data[slot]=bitcast<u32>(estimate);
+  }
+}
+
+// Each group processes 21 receivers in parallel. Lanes i, i+21 and i+42
+// evaluate their three paired diameters, then lane i sums in fixed order.
+// The queue order has no effect on the sample positions or reduction.
+var<workgroup> diskPairs:array<f32,63>;
+var<workgroup> jobCount:u32;
+@compute @workgroup_size(64)
+fn finiteSample(@builtin(workgroup_id) wg:vec3u,@builtin(num_workgroups) groups:vec3u,
+                @builtin(local_invocation_index) lane:u32){
+  traversalLane=lane;
+  if(lane==0u){jobCount=atomicLoad(&jobs.samples);}
+  let total=workgroupUniformLoad(&jobCount);
+  for(var base=wg.x*21u;base<total;base+=groups.x*21u){
+    let j=base+lane%21u;
+    let index=jobs.data[min(j,total-1u)];
+    let k=index&7u;
+    let r=diskReceiver(index);
+    if(j<total && lane<63u){
+      diskPairs[lane]=sampleDiskJob(r.point,r.origin,r.n,r.gn,k,r.pos,lane/21u);
+    }
+    // All reads of the in-place job must finish before its first lane writes.
+    storageBarrier();
+    workgroupBarrier();
+    if(j<total && lane<21u){
+      let l=params.lights[k];
+      let blend=transmissionWeight(r.origin,l.posType.xyz-r.origin,l.colorInt.w,false);
+      let before=finiteAt(vec2i(r.pos),k&4u)[k&3u];
+      let sum=diskPairs[lane]+diskPairs[lane+21u]+diskPairs[lane+42u];
+      jobs.data[j]=bitcast<u32>(mix(before,saturate(sum*(1./6.)),blend));
+    }
     workgroupBarrier();
   }
-  if(valid){
-    textureStore(rawDirectOut,q,a);
-    textureStore(rawSpecOut,q,b);
+}
+
+@compute @workgroup_size(8,8)
+fn finiteGather(@builtin(global_invocation_id) id:vec3u){
+  if(any(id.xy>=params.dims.xy)){return;}
+  let count=min(8u,params.counts.x);
+  let size=params.dims.x*params.dims.y*count;
+  let q=vec2i(id.xy);
+  let head=size+3u*(id.x+id.y*params.dims.x);
+  let mask=jobs.data[head];
+  var a=textureLoad(rawDirectIn,q,0);
+  var b=textureLoad(rawSpecIn,q,0);
+  if(mask!=0u){
+    var i=jobs.data[head+1u];
+    var j=jobs.data[head+2u];
+    for(var base=0u;base<count;base+=4u){
+      var value=unpackFinite(a,b,base);
+      for(var k=0u;k<4u;k++){
+        let bit=1u<<(base+k);
+        if((mask&bit)!=0u){
+          value[k]=bitcast<f32>(jobs.data[i]);
+          i++;
+        }else if((mask&(bit<<8u))!=0u){
+          let estimate=bitcast<f32>(jobs.data[j]);
+          if(estimate>=0.){value[k]=estimate;}
+          j--;
+        }
+      }
+      storeFinite(&a,&b,base,value);
+    }
   }
+  textureStore(rawDirectOut,q,a);
+  textureStore(rawSpecOut,q,b);
 }
 
 // Reconstruct incident visibility before applying BRDFs, albedo or textures.

@@ -56,7 +56,7 @@ async function checkBorderHistory(gpu,gi,renderer,camera,draw) {
 // A normal draw can synchronously create a missing pipeline and hide a stall.
 function checkPreparedMaterials(gi, allMaterials) {
   const engine = gi.engine
-  for (const name of ['glass','windowPipeline','finiteGuide','finiteReceiver',
+  for (const name of ['glass','windowPipeline','finiteGuide','finiteProject','finiteSample','finiteGather','finiteReceiver',
     'causticTracePipeline','causticResolvePipeline']) {
     assert(engine[name].current, name+' missing for clear glass')
   }

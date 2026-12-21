@@ -171,6 +171,8 @@ export interface GpuSceneBvhData {
   hasRefractor: boolean;
   transmissiveBoundsCenter: THREE.Vector3;
   transmissiveBoundsRadius: number;
+  /** World-space glass bounds for the static shell and each active rigid root. */
+  transmissionSpheres: Float32Array;
   // v1.0 Multi-Object 2-Level Dynamic BLAS/TLAS metadata (up to 16 instances!)
   instanceCount: number;        // 1 if static-only, up to 16 with dynamic instances
   instanceUniformData: Float32Array; // MAX_TLAS_INSTANCES * TLAS_INSTANCE_FLOATS
@@ -815,6 +817,11 @@ export function refitDynamicInstances(bvh: GpuSceneBvhData): void {
   let mergedTy = bvh.staticTransCenter.y;
   let mergedTz = bvh.staticTransCenter.z;
   let mergedTr = bvh.staticTransRadius;
+  const spheres = bvh.transmissionSpheres;
+  let nextSphere = hasMergedTrans ? 4 : 0;
+  // The static sphere stays in slot zero. Clear inactive or hidden roots
+  // when the compact list shrinks, including a singular transform.
+  spheres.fill(0, nextSphere);
   let anyDynEmissive = false;
 
   for (let di = 0; di < dynList.length; di++) {
@@ -903,6 +910,9 @@ export function refitDynamicInstances(bvh: GpuSceneBvhData): void {
       const yz = Math.abs(m4*m8+m5*m9+m6*m10);
       const maxScale = Math.sqrt(Math.max(sx*sx+xy+xz, sy*sy+xy+yz, sz*sz+xz+yz));
       const dynWRadius = Math.max(1e-4, entry.transLocalRadius * maxScale);
+      _refitDynTransCenter.toArray(spheres, nextSphere);
+      spheres[nextSphere + 3] = dynWRadius;
+      nextSphere += 4;
 
       if (!hasMergedTrans) {
         mergedTx = _refitDynTransCenter.x;
@@ -1861,6 +1871,7 @@ export function buildGpuSceneBvh(
       transmissiveTriCount: 0, hasRefractor:false,
       transmissiveBoundsCenter: new THREE.Vector3(0, 0, 0),
       transmissiveBoundsRadius: 0,
+      transmissionSpheres: new Float32Array(MAX_TLAS_INSTANCES * 4),
       instanceCount: 1,
       instanceUniformData: emptyInst,
       dynamicInstances: [],
@@ -2481,6 +2492,11 @@ export function buildGpuSceneBvh(
     return slot===undefined?[]:[{...m,slot}];
   });
   const firstDyn = dynamicInstances[0] ?? null;
+  const transmissionSpheres = new Float32Array(MAX_TLAS_INSTANCES * 4);
+  if (staticHasTransmissive) {
+    staticTransCenter.toArray(transmissionSpheres);
+    transmissionSpheres[3] = staticTransRadius;
+  }
   const bvhData: GpuSceneBvhData = {
     coverageMasks, nodeCount,
     triCount,
@@ -2502,6 +2518,7 @@ export function buildGpuSceneBvh(
     transmissiveTriCount: staticTransTriCount + totalDynTransCount, hasRefractor,
     transmissiveBoundsCenter: staticTransCenter.clone(),
     transmissiveBoundsRadius: staticTransRadius,
+    transmissionSpheres,
     instanceCount: 1 + dynamicInstances.length,
     instanceUniformData,
     dynamicInstances,

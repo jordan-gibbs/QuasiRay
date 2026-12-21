@@ -10,6 +10,7 @@ import {gpuTarget} from './gpu-target.mjs'
 import {fixture} from './lighting-fixtures.mjs'
 import {opticalShape,shapes} from './optical-shapes.mjs'
 import {SHADOW_BOUND_FLOATS} from '../src/experiments/shadowBounds.ts'
+import {VISIT_BYTES} from '../src/experiments/instancePackets.ts'
 
 // Partial workgroups on both grids. The larger one crosses the optical budget.
 const coverage=process.argv.includes('--coverage')
@@ -97,6 +98,27 @@ function checkTransmission(bvh,name){
   }
 }
 
+// Read back the CPU uniform at the same offset as the glass shader. Check
+// the current transform independently, including hide, wake and setScene.
+const boundOffset=4288+VISIT_BYTES+16
+function checkSpheres(engine,label){
+  const bvh=engine.bvhData
+  const data=new Float32Array(engine.scratchTraceAb,boundOffset+16*SHADOW_BOUND_FLOATS*4,64)
+  let offset=0
+  function sphere(center,minRadius){
+    for(const [i,x] of center.toArray().entries())assert.equal(data[offset+i],Math.fround(x),label)
+    assert(data[offset+3]>=Math.fround(minRadius)*(1-1.e-6),label)
+    offset+=4
+  }
+  if(bvh.staticHasTransmissive)sphere(bvh.staticTransCenter,bvh.staticTransRadius)
+  for(const entry of bvh.dynamicInstances){
+    if(!entry.hasTransmissive || bvh.instanceUniformData[40*entry.slot+39]<.5)continue
+    sphere(entry.transLocalCenter.clone().applyMatrix4(entry.curModelMatrix),
+      entry.transLocalRadius*entry.curModelMatrix.getMaxScaleOnAxis())
+  }
+  assert(!data.subarray(offset).some(x=>x!==0),'Stale glass volume on '+label)
+}
+
 async function replay(gpu,renderer,forceFresh) {
   const Renderer=forceFresh?controlRenderer:QuasiRayRenderer
   const hashes=[],areas=[]
@@ -105,6 +127,16 @@ async function replay(gpu,renderer,forceFresh) {
   try {
     for(const name of cases){
       const f=varied?opticalShape(name):fixture(name)
+      // Exercise all eight slots, including the shared final channel, across
+      // hide, wake, source removal and the transition back to one light.
+      if(name==='moving-glass'){
+        while(f.emitters.length<7){
+          const lamp=f.emitters[0].clone()
+          f.scene.add(lamp)
+          f.emitters.push(lamp)
+        }
+        f.pose(0)
+      }
       if(coverage){
         f.camera.zoom=name==='two-lenses'?1.72:2.7
         f.camera.updateProjectionMatrix()
@@ -127,7 +159,7 @@ async function replay(gpu,renderer,forceFresh) {
       const engine=gi.engine
       // A previous package may have a different trace uniform layout.
       if(!forceFresh || !reference){
-        const actual=new Float32Array(engine.scratchTraceAb,engine.scratchTraceAb.byteLength-16*SHADOW_BOUND_FLOATS*4)
+        const actual=new Float32Array(engine.scratchTraceAb,boundOffset,16*SHADOW_BOUND_FLOATS)
         if(forceFresh){
           // Compare against full triangle traversal in both shadow shaders.
           actual.fill(0)
@@ -201,6 +233,8 @@ async function replay(gpu,renderer,forceFresh) {
         const flags=new Uint32Array(engine.scratchTraceAb,4272,1)[0]
         const replay=(flags&8192)!==0
         const label=name+' frame '+frame
+        if(!forceFresh)checkSpheres(engine,label)
+        if(name==='moving-glass' && frame===2)assert.equal(new Uint32Array(engine.scratchTraceAb,16,1)[0],8,label)
         if(replay)replayed++
         if(forceFresh || frame>=edits || name==='plaster' || [0,20,23,27,28,29,30,34,38,41,45,56].includes(frame)){
           assert(!replay,'Stale surface path on '+label)

@@ -299,6 +299,9 @@ export class HybridGaussianPtEngine {
   private additionalPipeline?:GPUComputePipeline;
   private additionalFilter?:GPUComputePipeline;
   private finiteGuide?: ScenePipeline;
+  private finiteProject?: ScenePipeline;
+  private finiteSample?: ScenePipeline;
+  private finiteGather?: ScenePipeline;
   private finiteReceiver?: ScenePipeline;
   private readonly quadLights:boolean;
   private readonly sourceLanes:number;
@@ -588,7 +591,9 @@ export class HybridGaussianPtEngine {
   private readonly causticWords = new Uint32Array(2880 / 4);
   private readonly causticFloats = new Float32Array(this.causticWords.buffer);
   private readonly submittedCaustics = new Uint32Array(this.causticWords.length);
-  private scratchTraceAb = new ArrayBuffer(4288+VISIT_BYTES+16+MAX_TLAS_INSTANCES*SHADOW_BOUND_FLOATS*4);
+  private scratchTraceAb = new ArrayBuffer(4288+VISIT_BYTES+16+MAX_TLAS_INSTANCES*(SHADOW_BOUND_FLOATS+4)*4);
+  private readonly transmissionSpheres = new Float32Array(this.scratchTraceAb,
+    4288 + VISIT_BYTES + 16 + MAX_TLAS_INSTANCES * SHADOW_BOUND_FLOATS * 4);
   private scratchRestirAb = new ArrayBuffer(2752+VISIT_BYTES);
   private scratchTemporalAb = new ArrayBuffer(288+MAX_TLAS_INSTANCES*32);
   private readonly temporalBoxes = new Float32Array(this.scratchTemporalAb,288);
@@ -1149,7 +1154,10 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
       this.traceWindows = new ScenePipeline(device, 'Native refraction', glassModule, 'traceWindows');
       this.windowPipeline = new ScenePipeline(device, 'Sun transmittance', glassModule, 'windowVisibility');
       if (slots) {
-        this.finiteGuide = new ScenePipeline(device, 'Disk samples', glassModule, 'finiteGuide');
+        this.finiteGuide = new ScenePipeline(device, 'Classify disk receivers', glassModule, 'finiteGuide');
+        this.finiteProject = new ScenePipeline(device, 'Project opaque disks', glassModule, 'finiteProject');
+        this.finiteSample = new ScenePipeline(device, 'Sample through glass', glassModule, 'finiteSample');
+        this.finiteGather = new ScenePipeline(device, 'Gather disk visibility', glassModule, 'finiteGather');
         this.finiteReceiver = new ScenePipeline(device, 'Disk reconstruction', glassModule, 'finiteReceiver');
       }
     }
@@ -1440,7 +1448,8 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     const contacts = allMaterials || !this.hasTransmissive || !this.windowPipeline;
     const reflect = allMaterials || this.hasMirror || this.hasGloss || this.hasLocalPolish;
     await Promise.all([
-      ...(glass ? [this.countGlass, this.traceWindows, this.windowPipeline, this.finiteGuide, this.finiteReceiver] : []),
+      ...(glass ? [this.countGlass, this.traceWindows, this.windowPipeline, this.finiteGuide,
+        this.finiteProject, this.finiteSample, this.finiteGather, this.finiteReceiver] : []),
       ...(allMaterials || this.hasRefractor ? [this.causticTracePipeline, this.causticResolvePipeline] : []),
       ...(contacts ? [this.contactPipeline, this.larchGuide, this.larchPair, this.fitPipeline] : []),
       reflect ? this.mirrorPipeline : undefined,
@@ -1709,7 +1718,8 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     this.refitPackets();
     // Local shadow bounds follow the existing emitter bounds. Refit changes
     // the ray transform only. Clear all 16 slots when replacing the scene.
-    const shadowBounds = new Float32Array(this.scratchTraceAb, 4288 + VISIT_BYTES + 16);
+    const shadowBounds = new Float32Array(this.scratchTraceAb, 4288 + VISIT_BYTES + 16,
+      MAX_TLAS_INSTANCES * SHADOW_BOUND_FLOATS);
     shadowBounds.fill(0);
     for (const entry of bvh.dynamicInstances) {
       if (entry.shadowBound) shadowBounds.set(entry.shadowBound, entry.slot * SHADOW_BOUND_FLOATS);
@@ -1855,6 +1865,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
   }
 
   private refitPackets(){
+    if (this.bvhData) this.transmissionSpheres.set(this.bvhData.transmissionSpheres);
     if(!this.packetTraversal)return;
     const rows=new Float32Array(this.scratchTraceAb,4288,VISIT_BYTES/4);
     packVisits(this.instanceUniformData,this.instanceCount,rows);
@@ -3908,37 +3919,50 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
         (lp[27]>.5 || (lp[27]<.5 && (traceFlags&0x2000)!==0 && lp[19]>.5));
       const contactPass=fastPair?this.larchPair:this.contactPipeline;
       if(finiteVisibility){
+        // ReSTIR consumed rRead in pass 3 and wrote next frame's history
+        // into rWrite. Reuse the old 48 bytes per cell for both queues.
+        // Only the counters need clearing. Every active cell replaces its mask.
+        enc.clearBuffer(rRead,0,8);
         const pass=enc.beginComputePass({label:'Finite source visibility',timestampWrites:this.profiler.timestampWritesFor('5d. Disk visibility')});
-        const run=(ray:boolean)=>{
-          const pipeline=(ray?this.finiteGuide!:this.finiteReceiver!).get();
-          const group=this.getBg('finite_'+ray+'_'+gCur+'_'+lastAtrousIdx,()=>this.device.createBindGroup({
-            layout:pipeline.getBindGroupLayout(0),
-            entries:[
-              {binding:0,resource:{buffer:this.traceUniformBuf}},
+        const workers=Math.min(2048,Math.ceil(this.traceW*this.traceH/128));
+        const run=(stage:'guide'|'project'|'sample'|'gather'|'receiver',step:ScenePipeline)=>{
+          const pipeline=step.get();
+          const trace=stage==='project' || stage==='sample';
+          const group=this.getBg('finite_'+stage+'_'+this.resPing+'_'+gCur+'_'+lastAtrousIdx,()=>{
+            const receiver=stage==='receiver';
+            const entries:GPUBindGroupEntry[]=[{binding:0,resource:{buffer:this.traceUniformBuf}}];
+            if(stage!=='gather')entries.push(
               {binding:1,resource:this.getView(curWorldPosTex)},
-              {binding:21,resource:this.getView(curGeomNormTex)},
-              {binding:7,resource:this.getView(ray?lastDirDst:this.rawDirectTex!)},
-              {binding:8,resource:this.getView(ray?this.rawEmiNeeTex!:this.rawSpecTex!)},
-              {binding:15,resource:this.getView(ray?this.rawDirectTex!:lastDirDst)},
-              {binding:16,resource:this.getView(ray?this.rawSpecTex!:this.rawEmiNeeTex!)},
-              ...(ray?[
-                {binding:2,resource:this.getView(worldNormGPU)},
-                {binding:4,resource:this.getView(matExtraGPU)},
-                {binding:5,resource:this.getView(this.albedoAtlasTex!)},
-                {binding:6,resource:this.atlasSampler},
-                {binding:9,resource:{buffer:this.bvhNodesBuf!}},
-                {binding:10,resource:{buffer:this.triGeomBuf!}},
-                {binding:11,resource:{buffer:this.triShadeBuf!}},
-                {binding:23,resource:{buffer:this.surfaceMaterialsBuf!}}
-              ]:[])
-            ]
-          }));
+              {binding:21,resource:this.getView(curGeomNormTex)});
+            if(stage!=='project')entries.push(
+              {binding:7,resource:this.getView(receiver?this.rawDirectTex!:lastDirDst)},
+              {binding:8,resource:this.getView(receiver?this.rawSpecTex!:this.rawEmiNeeTex!)});
+            if(receiver || stage==='gather')entries.push(
+              {binding:15,resource:this.getView(receiver?lastDirDst:this.rawDirectTex!)},
+              {binding:16,resource:this.getView(receiver?this.rawEmiNeeTex!:this.rawSpecTex!)});
+            if(trace || stage==='guide')entries.push({binding:2,resource:this.getView(worldNormGPU)});
+            if(stage==='guide')entries.push({binding:4,resource:this.getView(matExtraGPU)});
+            if(trace)entries.push(
+              {binding:5,resource:this.getView(this.albedoAtlasTex!)},
+              {binding:6,resource:this.atlasSampler},
+              {binding:9,resource:{buffer:this.bvhNodesBuf!}},
+              {binding:10,resource:{buffer:this.triGeomBuf!}},
+              {binding:11,resource:{buffer:this.triShadeBuf!}},
+              {binding:23,resource:{buffer:this.surfaceMaterialsBuf!}});
+            if(!receiver)entries.push({binding:26,resource:{buffer:rRead}});
+            return this.device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries});
+          });
           pass.setPipeline(pipeline);
           pass.setBindGroup(0,group);
-          pass.dispatchWorkgroups(Math.ceil(this.traceW/8),Math.ceil(this.traceH/8));
+          // Workers stride through the actual job count on GPU. No readback.
+          if(trace)pass.dispatchWorkgroups(workers);
+          else pass.dispatchWorkgroups(Math.ceil(this.traceW/8),Math.ceil(this.traceH/8));
         };
-        run(true);
-        run(false);
+        run('guide',this.finiteGuide!);
+        run('project',this.finiteProject!);
+        run('sample',this.finiteSample!);
+        run('gather',this.finiteGather!);
+        run('receiver',this.finiteReceiver!);
         pass.end();
       }
       if(this.windowPipeline && this.hasTransmissive && div>1){
