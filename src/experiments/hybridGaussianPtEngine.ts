@@ -2791,9 +2791,13 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
       const contactCount = this.weave && geometryMoved && this.bvhData && this.world.active &&
         !traceHistoryReset && !particlesActive && this.hasPrevViewProj
         ? packContactMotion(this.bvhData.dynamicInstances,this.temporalBoxes) : 0;
+      // Bits 20–23 hold the contact count. Separate concentrated environments
+      // from broad sky so that missing a bright HDR direction isn't treated
+      // as evidence against the area-light estimate.
+      const areaHistory = hasAreaLight ? (broadEnvironment ? 1 << 17 : 1 << 24) : 0;
       const historyFlags = (contactCount<<20) | (rigidGrid?524288:0) | (forecast?262144:0) | traceHistoryReset | (carryMask << 1) | (this.world.active ? 16 : 0) |
         (canCorrect?32:0) | (propOnly?64:0) | (lightingCut && sourceMotion?128:0) |
-        (this.recoveringDisks << 8) | (skyGuide ? 2048 : 0) | (areaMask << 12) | (broadEnvironment && hasAreaLight ? 131072 : 0) |
+        (this.recoveringDisks << 8) | (skyGuide ? 2048 : 0) | (areaMask << 12) | areaHistory |
          (panelSweep && lightChanged===2 && sameEnvironment &&
            !guideChanged && !geometryMoved && !hardReset && !particlesActive ? 32768 : 0) |
          (relaySweep && lightChanged===2 && sameEnvironment &&

@@ -1256,8 +1256,21 @@ let support=smoothstep(1.,6.,reedW);
 let noise=scaleErr+0.08*(sedgeRay+observation)+.003;
 let mismatch=extra/noise;
 let limit=1./(1.+mismatch*mismatch);
-let reliability=select(1.,mix(1.,limit,.4+.6*support),
-    ((params.cfg.y&131072u)!=0u) && !cosineSample && !noProposal);
+// Under a broad sky, the current neighborhood already supports the
+// area-light check. With a concentrated environment, dark rays may
+// simply have missed a softbox. Require disagreement among receivers
+// and a matching surface whose previous illumination was also lower.
+// Only use the old value for confidence. The color follows live rays.
+let broadArea=(params.cfg.y&(1u<<17u))!=0u;
+let concentratedArea=(params.cfg.y&(1u<<24u))!=0u;
+var evidence=select(0.,1.,broadArea);
+if(concentratedArea && matched && !resetHistory){
+    let history=luma(histInd)/max(.01,histW);
+    let prevGap=(estimate-history)/(.004+.10*estimate+.35*scaleErr);
+    let variation=smoothstep(.08,.30,patchMoments.z);
+    evidence=variation*priorMatchSupport*smoothstep(1.5,3.5,min(mismatch,prevGap));
+}
+let reliability=select(1.,mix(1.,limit,(.4+.6*support)*evidence),!cosineSample && !noProposal);
 
 let freshWeight=reliability*(select(1.,1./(1.+.65*sampleAge),movingSource));
 curIndirect=mix(curIndirect,prior.xyz,freshWeight*saturate(sedgeMix+sgGate*clamp(sgY0,-.45,.45)));
