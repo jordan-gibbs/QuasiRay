@@ -80,7 +80,7 @@ renderer.setAnimationLoop(time => {
 });
 ```
 
-Call `gi.notifyLightChanged()` once after stopping, removing or recoloring a light. `setLightSphere(light, 0)` restores an ordinary point light. The renderer reads up to eight active lights in scene traversal order. Dynamic mode can reuse a set of connections between static surfaces. It traces live rays when there are no fixed surfaces or the cache exceeds its allocation limit. See `gi.getStats().worldLighting` after rendering.
+Call `gi.notifyLightChanged()` once after stopping, removing or recoloring a light. `setLightSphere(light, 0)` restores an ordinary point light. The renderer reads up to eight active lights in scene traversal order. Dynamic mode caches connections on fixed surfaces and on eligible rigid meshes. An entirely movable scene can keep this cache. When there are no supported diffuse receivers or the allocation exceeds its limit, the renderer falls back to live rays. Check `gi.getStats().worldLighting` after rendering. `gaussiansL0` counts the uploaded surface samples, including those attached to rigid roots.
 
 ## Bring your own model
 

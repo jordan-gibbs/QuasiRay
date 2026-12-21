@@ -24,7 +24,11 @@ The same camera and models under two different lighting setups, captured through
 
 Set `lighting: 'dynamic'` when constructing the renderer. Use a Three.js point light and [setLightSphere](../src/sdk/setLightSphere.ts) for a visible source. The [SDK guide](sdk.md) has a complete loop. Move rigid objects by tagging roots with `userData.dynamicGI` before initialization. The SDK supports up to 15 moving roots and reads up to eight active lights.
 
-The [world transport pass](../src/experiments/worldTransport.ts) stores 64 sampled directions per fixed receiver. Moving lights change the light transported along these connections. Moving blockers update affected visibility. Rigid roots are excluded from the fixed receivers. `getStats().worldLighting` reports a link count when this path is active. When the scene has no fixed receivers or the link storage exceeds its budget, it uses live rays. Check the first frame and several frames after stopping motion in both paths.
+The [world transport pass](../src/experiments/worldTransport.ts) stores 64 sampled directions per receiver. Moving lights change the light transported along these connections. Moving blockers update affected visibility. A receiver is a small patch of surface that samples incoming light.
+
+In this branch, [rigid receivers](../src/experiments/mobileReceivers.ts) keep their coordinates relative to the object. They follow its transform and retain the same identity when it stops moving. Small triangles use a compact list of nearby patches. A lookup grid scaled to the mesh handles broad triangles and primary hits. Surface orientation and depth checks limit reuse across layers. This works even when the scene has no fixed floor or walls.
+
+Mixed scenes add up to 384 rigid samples. Entirely movable scenes use up to 1,536 within the requested sample budget. Dense meshes can receive fewer samples to fit the allocation. Mirrors, glass and emitters can interact with the field but do not supply diffuse patches. The renderer uses live rays when no eligible receivers fit. Check `getStats().worldLighting` for the active path and link count.
 
 ## Reproduce the checks
 
@@ -50,6 +54,25 @@ Run `npm run test:scans` to repeat the check of all 25 source glTF models in [on
 Run `npm run test:gpu` for a shorter check. After a build, `node tools/sdk-matrix.mjs --sheet` saves an Ultra contact sheet. Add `--standard` for the standard path. `npm run test:showcase` saves ten WebP frames, including moving and held views. Run `node tools/sdk-showcase.mjs --preview --daylight` for a daylight orbit without orbs followed by the same courtyard with moving emitters. Use `REPLAY_FRAMES=360` for a longer replay. The optional `--pace` switch on `node tools/sdk-showcase.mjs` sleeps briefly while waiting for GPU completion to check sensitivity to Node's polling. Both timings include stalls and the final queue drain. Neither includes browser presentation.
 
 To compare a previous package, unpack its SDK archive under `artifacts/` so it uses the same installed Three.js. Set `QUASIRAY_REFERENCE` to its extracted `package/index.js` for a single invocation of `node tools/sdk-matrix.mjs --standard --report`. Unset it before testing the candidate.
+
+### Testing moving surfaces
+
+Run `npm run test:rigid` for the [paired replay](../tools/sdk-rigid.mjs) and the scan suite with a movable floor and wall. The replay runs six 768 × 512 Ultra scenes twice. First the room is fixed, then every mesh can move. A blocker, object, camera and lights move together. After stopping, the key changes power and color in one frame. Finally the entire movable scene translates together with the lights and camera, so relative positions should stay the same.
+
+- `stop` compares the last moving frame with the twelfth held frame. `settle` compares the first and twelfth frames after the light switch. Both use mean absolute RGB change on a 0–255 scale.
+- `edgeRatio` compares signed contrast at the same strong edges in the two held frames. A value near 1 indicates similar contrast. This check can also respond to changed shadows or brightness.
+- `translation` and `translationHeld` measure drift from the relit image during and after the shared translation. Sampling and reprojection can still produce differences.
+- The contact sheet in `artifacts/rigid-transport/candidate.webp` shows the fixed room, movable room and first relit frame side by side. The adjacent JSON file contains per-case measurements. To compare a local build, set `QUASIRAY_REFERENCE` to its SDK entry file for a single run of `node tools/sdk-rigid.mjs --preview`.
+
+For browser timing, run `npm run dev` and open [the 1080p replay](http://localhost:5173/tools/browser-replay.html?rigid) on the printed port. Keep the tab visible. Each run measures 360 submissions after 30 warmup frames and includes the final GPU queue drain in the average FPS. The frame intervals measure submission cadence. The first-frame timer starts before SDK initialization and excludes page and module downloads. Compare both links on the same machine. For GPU timestamps in the offscreen replay, use `node tools/sdk-showcase.mjs --profile` on an adapter that supports timestamp queries.
+
+### Inspecting wall lighting and the cover
+
+Run `npm run test:walls` for fixed-camera 1280 × 720 replays with three bouncing lights and a moving sun. After building the SDK, use `node tools/sdk-walls.mjs --1080 --wide` for a larger view or add `--high` to compare tiers. The program samples 7 × 7 regions inside distant vertical surfaces. It excludes the projected paths of visible light spheres and records the largest channel difference between each frame and the midpoint of its two neighbors. Steady changes score near zero. Moving shadows can produce large values, so the daylight report also checks the sun visibility at the peak using CPU rays. `stop` measures change through 30 held frames and `response` measures the effect of the light movement.
+
+The JSON reports are in `artifacts/walls/`. Add `--preview` to keep the peak, following, last moving and held frames. There are no per-frame files. Set `WALL_ID` to choose a run label and `QUASIRAY_REFERENCE` to compare the same path with another local SDK.
+
+The hero and social card use a separate still capture. Run `node tools/sdk-cover.mjs` after building the SDK to reproduce them in `artifacts/cover/`. It renders the same court with a different camera and lighting, using nine subpixel projections at native ray resolution. Do not use this still to judge interactive frame rate.
 
 ## Reading the results
 

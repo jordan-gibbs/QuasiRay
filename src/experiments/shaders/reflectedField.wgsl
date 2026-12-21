@@ -74,17 +74,8 @@ fn beamGGX(B:mat3x3f,v:vec3f,l:vec3f,f0:vec3f,variance:f32,shape:vec3f)->vec3f{
 fn reflectedMobileCell(h:HitInfo)->vec4u {
   let slot=h.instanceId;
   let count=params.counts2.w;
-  let rows=arrayLength(&hashMeta);
-  if((!qr_liveReflection && params.transBounds.w<.5 && (params.counts2.z&0x2000u)==0u) || !qr_mobileField || (params.counts2.z&0x4000u)==0u ||
-      slot==0u || slot>=count || count>16u ||
-      rows<params.counts.y+1u+132u*(count-1u)){return vec4u(0xffffffffu);}
-  let base=rows-132u*(count-slot);
-  let lo=bitcast<vec3f>(vec3u(hashMeta[base],hashMeta[base+1u].x));
-  let inv=bitcast<vec3f>(vec3u(hashMeta[base+2u],hashMeta[base+3u].x));
-  let rest=(params.instances[slot].invMatrix*vec4f(h.pos,1.0)).xyz;
-  let ijk=vec3u(clamp((rest-lo)*inv*4.0,vec3f(0.0),vec3f(3.0)));
-  let row=base+4u+2u*(ijk.x+4u*ijk.y+16u*ijk.z);
-  return vec4u(hashMeta[row],hashMeta[row+1u]);
+  if((!qr_liveReflection && params.transBounds.w<.5 && (params.counts2.z&0x2000u)==0u) || !qr_mobileField || (params.counts2.z&0x4000u)==0u){return vec4u(0xffffffffu);}
+  return mobileCellAt(h.pos,slot,count).ids;
 }
 
 // A chord within a convex or concave patch lies on opposite sides of

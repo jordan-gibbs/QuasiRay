@@ -9,6 +9,8 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import { QuasiRayRenderer } from '../dist-sdk/index.js'
 import { gpuTarget } from './gpu-target.mjs'
 
+const rigid=process.argv.includes('--rigid')
+const output=rigid?'artifacts/scans-rigid':'artifacts/scans'
 const width=640,height=432,tileW=300,tileH=202
 const root=resolve('public/assets')
 const disk=process.argv.includes('--sheet')
@@ -76,6 +78,7 @@ function fixture(subject) {
   const key=new T.RectAreaLight(0xfff3da,12,1.8,1.3)
   key.position.set(-1.9,2.85,1.7)
   key.lookAt(0,.5,0)
+  if(rigid)base.userData.dynamicGI=wall.userData.dynamicGI=true
   scene.add(base,wall,pivot,key)
   const camera=new T.PerspectiveCamera(36,width/height,.04,32)
   const y=size.y*k*.48
@@ -154,9 +157,10 @@ async function run(){
       f.pivot.position.x=.22
       const moved=await frames(6)
       const info=gi.getStats()
-      const row={path:path.split(sep).join('/'),triangles:info.triangles,control:delta(first,control),light:delta(control,lit),move:delta(lit,moved)}
+      const row={path:path.split(sep).join('/'),triangles:info.triangles,lighting:info.worldLighting,control:delta(first,control),light:delta(control,lit),move:delta(lit,moved)}
       console.log(row.path,row.triangles,row.control,row.light,row.move)
       assert(info.instanceCount>=2 && info.triangles>24)
+      if(rigid)assert(info.worldLighting.startsWith('world'), 'Lost transport on '+path)
       assert(row.light>3*row.control && row.move>3*row.control,'No isolated change in '+path)
       rows.push(row)
       if(disk){
@@ -174,8 +178,8 @@ async function run(){
   if(disk){
     await mkdir('artifacts',{recursive:true})
     await sharp({create:{width:tileW*5,height:tileH*Math.ceil(files.length/5),channels:3,background:'black'}})
-      .composite(tiles).webp({quality:93}).toFile('artifacts/scans.webp')
-    await writeFile('artifacts/scans.json',JSON.stringify({adapter:gpu.adapter,frames:count,rows},null,2)+'\n')
+      .composite(tiles).webp({quality:93}).toFile(output+'.webp')
+    await writeFile(output+'.json',JSON.stringify({adapter:gpu.adapter,frames:count,rows},null,2)+'\n')
   }
   console.log('Passed',rows.length,'glTF assets in',count,'frames')
 }

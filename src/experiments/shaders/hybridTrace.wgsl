@@ -1007,7 +1007,7 @@ fn evalDirectAtHitTextured(hitPos: vec3<f32>, hitNorm: vec3<f32>, hitAlbedo: vec
 fn shadeMobileDiffuse(sHit:HitInfo,numLights:u32)->vec3f{
   // A reflected rigid surface is absent from the static spatial hash.
   // Reuse its live indirect field through its compact BLAS triangle.
-  let ids = mobileCandidates(sHit.triIdx);
+  let ids = mobileCandidates(sHit.triIdx,sHit.pos,sHit.instanceId,params.counts2.w);
   var mass = 0.0;
   var bounce = vec3f(0.0);
   for (var i = 0u; i < 4u; i++) {
@@ -2340,7 +2340,7 @@ fn sedgeTrace(work:vec3u) {
               abs(hit.transmission)<0.05 && hit.metalness<0.94) {
             // Use current material and direct light at the actual ray hit.
             // The surface samples supply only the missing indirect component.
-            let ids=mobileCandidates(hit.triIdx);
+            let ids=mobileCandidates(hit.triIdx,hit.pos,hit.instanceId,params.counts2.w);
             var mass=0.0;
             var bounce=vec3f(0);
             for(var i=0u;i<4u;i++){

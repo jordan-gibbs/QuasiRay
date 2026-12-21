@@ -1374,13 +1374,19 @@ export class LabPipelines {
 
     if (framePlan.useViewOffset) {
       // Bit-exact @pmndrs/upscaler Three.js jitter convention (x right, y down in render pixels)
+      // Jitter in render pixels inside the caller's existing sub-view.
+      // Replacing its projection would send the raster and ray paths
+      // through different parts of the scene on tiled or subpixel views.
+      const view = savedView?.enabled ? savedView : null;
+      const width = view?.width ?? framePlan.renderW;
+      const height = view?.height ?? framePlan.renderH;
       camera.setViewOffset(
-        framePlan.renderW,
-        framePlan.renderH,
-        framePlan.jx,
-        framePlan.jy,
-        framePlan.renderW,
-        framePlan.renderH
+        view?.fullWidth ?? width,
+        view?.fullHeight ?? height,
+        (view?.offsetX ?? 0) + framePlan.jx * (width / framePlan.renderW),
+        (view?.offsetY ?? 0) + framePlan.jy * (height / framePlan.renderH),
+        width,
+        height
       );
     } else if (framePlan.jx !== 0 || framePlan.jy !== 0) {
       camera.projectionMatrix.elements[8] += (framePlan.jx * 2.0) / Math.max(2, framePlan.renderW);

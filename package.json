@@ -27,6 +27,8 @@
     "test": "npm run typecheck && node --test tests/*.test.mjs",
     "check": "npm test && npm run build && node scripts/check-build.mjs",
     "test:gpu": "npm run build:sdk && node tools/sdk-smoke.mjs && node tools/sdk-matrix.mjs --quick",
+    "test:walls": "npm run build:sdk && node tools/sdk-walls.mjs --wide && node tools/sdk-walls.mjs",
+    "test:rigid": "npm run build:sdk && node tools/sdk-rigid.mjs --preview && node tools/sdk-scans.mjs --rigid --sheet",
     "test:scans": "npm run build:sdk && node tools/sdk-scans.mjs --sheet",
     "test:showcase": "npm run build:sdk && npm run prebuild:lab && node tools/sdk-showcase.mjs --preview",
     "test:release": "npm run check && node tools/sdk-smoke.mjs && node tools/sdk-lifecycle.mjs && node tools/sdk-matrix.mjs --standard --report --sheet && node tools/sdk-matrix.mjs --report --sheet && node tools/sdk-showcase.mjs --preview && node tools/sdk-scans.mjs --sheet"

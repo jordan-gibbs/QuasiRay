@@ -89,7 +89,7 @@ async function run() {
           assert.equal(grid.traceW, Math.ceil(width/3));
           assert.equal(grid.traceH, Math.ceil(height/3));
           assert.equal(grid.mode, 'dlaa');
-          assert.equal(stats.worldLighting.startsWith('world'), name !== 'dynamic-only', stats.worldLighting);
+          assert(stats.worldLighting.startsWith('world'), stats.worldLighting);
         }
         const entry = { name, tier, lighting: stats.worldLighting, trace: [grid.traceW,grid.traceH],
           start: summary(start), moving: summary(moving), held: summary(held),

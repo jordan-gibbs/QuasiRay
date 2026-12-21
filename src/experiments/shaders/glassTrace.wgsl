@@ -866,48 +866,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,@builtin(local_invocation_
 // diffuse bounce with a small fixed quadrature rather than one stochastic
 // continuation or a potentially missing surfel at the optical endpoint.
 
-// The static spatial index stays intact while a rigid body moves. Its
-// compacted BLAS triangle identifies up to four compatible rest samples.
-// Called only where the packed trailer was allocated and uploaded.
-fn mobileCandidates(tri: u32) -> vec4u {
-  let f=arrayLength(&hashIndices)-4u;
-  let first=hashIndices[f+2u];
-  let base=hashIndices[f+3u];
-  let count=hashIndices[f+1u];
-  let offset=base+2u*(tri-first);
-  if(tri<first || offset+1u>=f-count*8u) {return vec4u(0xffffffffu);}
-  let a=hashIndices[offset];
-  let b=hashIndices[offset+1u];
-  let ids=vec4u(a&65535u,a>>16u,b&65535u,b>>16u);
-  return select(vec4u(0xffffffffu),ids+hashIndices[f],ids<vec4u(count));
-}
-
-fn mobileWeight(g:Gaussian, p:vec3f, n:vec3f) -> f32 {
-  let cosN=dot(g.normalRgh.xyz,n);
-  let delta=g.posArea.xyz-p;
-  let area=max(1e-7,g.posArea.w);
-  let d2=dot(delta,delta)/area;
-  if(cosN<=0.80 || d2>=4.0) {return 0.0;}
-  let w=cosN*cosN*(1.0-0.25*d2);
-  return w*w/(0.2+d2);
-}
-
 // Lookup only when the mobile table is present. The tail can include
 // another optical field in front of the per-instance grid.
 fn opticalCell(h:HitInfo)->vec4u{
   let slot=h.instanceId;
   let count=params.counts2.w;
-  let rows=arrayLength(&hashMeta);
-  if(!qr_prismWeave || !qr_mobileField || (params.counts2.z&0x4000u)==0u ||
-      slot==0u || slot>=count || count>16u ||
-      rows<params.counts.y+1u+132u*(count-1u)){return vec4u(0xffffffffu);}
-  let base=rows-132u*(count-slot);
-  let lo=bitcast<vec3f>(vec3u(hashMeta[base],hashMeta[base+1u].x));
-  let inv=bitcast<vec3f>(vec3u(hashMeta[base+2u],hashMeta[base+3u].x));
-  let rest=(params.instances[slot].invMatrix*vec4f(h.pos,1.0)).xyz;
-  let ijk=vec3u(clamp((rest-lo)*inv*4.0,vec3f(0.0),vec3f(3.0)));
-  let row=base+4u+2u*(ijk.x+4u*ijk.y+16u*ijk.z);
-  return vec4u(hashMeta[row],hashMeta[row+1u]);
+  if(!qr_prismWeave || !qr_mobileField || (params.counts2.z&0x4000u)==0u){return vec4u(0xffffffffu);}
+  return mobileCellAt(h.pos,slot,count).ids;
 }
 fn opticalWeight(g:Gaussian,p:vec3f,n:vec3f)->f32{
   let delta=g.posArea.xyz-p;
@@ -955,7 +920,7 @@ fn lensBounce(h:HitInfo,full:bool)->vec4f{
   }
   // Rigid bodies are sampled in their own frame. Do not let a moving
   // receiver pick up the floor surfel it happens to be passing near.
-  let ids=mobileCandidates(h.triIdx);
+  let ids=mobileCandidates(h.triIdx,h.pos,h.instanceId,params.counts2.w);
   let cells=opticalCell(h);
   var support=vec4f(0.);
   var sum=vec4f(0.);

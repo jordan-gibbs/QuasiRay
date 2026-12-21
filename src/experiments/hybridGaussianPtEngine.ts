@@ -15,7 +15,7 @@ class PairedUpscaler extends UpscalerCore<GPUTexture>{
   }
 }
 
-import { GAUSSIAN_BYTES, GaussianProxyHierarchy } from '../proxy/meshToGaussianProxy';
+import { buildGaussianProxyFromScene, GAUSSIAN_BYTES, GaussianProxyHierarchy } from '../proxy/meshToGaussianProxy';
 import {
   buildGaussianHashGrid,
   buildGpuSceneBvh,
@@ -111,7 +111,8 @@ import stratifiedSampleWGSL from './shaders/stratifiedSample.wgsl?raw';
 import pairedDiskWGSL from './shaders/pairedDisk.wgsl?raw';
 import diffuseTilesWGSL from './shaders/diffuseTiles.wgsl?raw';
 import { buildMobileGrid, buildMobileReceivers } from './mobileReceivers';
-import mobileLookupWGSL from './shaders/mobileLookup.wgsl?raw';
+import rigidGridWGSL from './shaders/rigidGrid.wgsl?raw';
+import mobileHelpersWGSL from './shaders/mobileLookup.wgsl?raw';
 import svgfAtrousWGSL from './shaders/svgfAtrous.wgsl?raw';
 import volumetricFogWGSL from './shaders/volumetricFog.wgsl?raw';
 import upsampleTaaWGSL from './shaders/upsampleAndTaa.wgsl?raw';
@@ -618,6 +619,7 @@ export class HybridGaussianPtEngine {
   private readonly cosineTrial: boolean;
   public get worldSupported() { return this.world.planned; }
   public fitsWorld(receivers: number) { return this.world.fits(receivers); }
+  public get receiverCount() { return this.l0Count; }
   public get worldStatus() { return this.world.status; }
   constructor(device: GPUDevice, worldLighting = false, experiment?: LightingExperiment, initialScene?: THREE.Scene) {
     this.device = device;
@@ -747,6 +749,7 @@ export class HybridGaussianPtEngine {
     if (worldLighting && usesFieldReuse(experiment?.variant)) {
       this.directField = new DirectField(experiment?.variant === 'prismBank' || experiment?.variant === 'prismStore');
     }
+    const mobileLookupWGSL = rigidGridWGSL + '\n' + mobileHelpersWGSL;
     const surfelModule = makeModule('Surfel lighting', [bvhCommonWGSL,instanceVisitsWGSL,sweptShadowWGSL,fieldBinding(!!this.directField),directFieldWGSL,updateSurfelWGSL,
       worldLighting ? [mobileLookupWGSL,worldTransportWGSL,storeSource].join('\n') : ''].join('\n'));
     const causticModule = makeModule('HybridCausticSplatsV9', bvhCommonWGSL + '\n' + causticSplatsWGSL);
@@ -759,7 +762,7 @@ export class HybridGaussianPtEngine {
     const hull=usesHull(experiment?.variant);
     this.hullCapable=hull;
     const noHull='fn hullVisits(node:u32,q:vec3f,z:f32)->vec4u{return vec4u(0u);}';
-    const glassModule = makeModule('GlassTransport', commonTrace + noHull+'\n'+pairedDiskWGSL+'\n'+glassTraceWGSL+(windows?'':'\nfn diskVisibility(o:vec3f,d:vec3f,r:f32,lo:f32,hi:f32,solar:bool,first:bool)->f32{return -1.;}\n')+
+    const glassModule = makeModule('GlassTransport', commonTrace + noHull+'\n'+pairedDiskWGSL+'\n'+mobileLookupWGSL+'\n'+glassTraceWGSL+(windows?'':'\nfn diskVisibility(o:vec3f,d:vec3f,r:f32,lo:f32,hi:f32,solar:bool,first:bool)->f32{return -1.;}\n')+
       (slots?'\n'+additionalLightsWGSL:'')+(windows?'\n'+(experiment?.variant==='prismWeave'?lensVisibilityWGSL:usesOpticalShadow(experiment?.variant) && (experiment?.variant==='prismDiskEdge'||experiment?.variant==='prismLink')?coneVisibilityWGSL:
         'fn diskVisibility(o:vec3f,d:vec3f,r:f32,lo:f32,hi:f32,solar:bool,first:bool)->f32{return -1.0;}')+'\n'+windowVisibilityWGSL:''));
     const contacts=usesContactRays(experiment?.variant);
@@ -1158,7 +1161,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
       device.createComputePipelineAsync({ label: 'HybridCausticTraceV9', layout: 'auto', compute: { module: causticModule, entryPoint: 'traceCaustics' } }),
       device.createComputePipelineAsync({ label: 'HybridCausticResolveV9', layout: 'auto', compute: { module: causticModule, entryPoint: 'resolveCaustics' } }),
       makePipeAsync('HybridRestirGiV9', [bvhCommonWGSL,instanceVisitsWGSL,traversalStackWGSL,sampleScheduleWGSL,restirGiWGSL].join('\n')),
-      makePipeAsync('HybridSvgfTemporalV9', bvhCommonWGSL + '\n' + casterSourceWGSL + freshSupport + svgfTemporalWGSL),
+      makePipeAsync('HybridSvgfTemporalV9', bvhCommonWGSL + '\n' + casterSourceWGSL + freshSupport + '\n' + rigidGridWGSL + '\n' + svgfTemporalWGSL),
       makePipeAsync('HybridSvgfAtrousV5', svgfAtrousWGSL),
       makePipeAsync('HybridVolumetricFogV9', bvhCommonWGSL + '\n' + volumetricFogWGSL),
       device.createComputePipelineAsync({ label: 'HybridLightingOnlyV52', layout: 'auto', compute: { module: taaModule, entryPoint: 'main_lighting_only' } }),
@@ -1532,30 +1535,45 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     scene: THREE.Scene,
     hierarchy: GaussianProxyHierarchy,
     dynamicRoot?: THREE.Object3D | THREE.Object3D[] | null,
-    maxSafeTriangles?: number
+    maxSafeTriangles?: number,
+    fallbackBudget?: number
   ): { bvhMs: number; hashMs: number } {
     const limitTris =
       maxSafeTriangles ??
       Math.max(65_536, Math.min(900_000, Math.floor((this.device.limits.maxStorageBufferBindingSize * 0.8) / 96)));
     const maxAtlasDim = Math.min(4096, this.device.limits.maxTextureDimension2D || 2048);
     const bvh = buildGpuSceneBvh(scene, dynamicRoot ?? null, limitTris, maxAtlasDim);
-    const hash = buildGaussianHashGrid(hierarchy);
-    // Preserve every static bucket and index. Rigid receivers live in a
-    // separate tail, addressed through their actual BLAS triangles.
+    // An all-rigid scene can have a full fallback proxy. Its positions are
+    // from the initial pose, so never publish them in the static hash when
+    // the solve is attached to the rigid bodies.
     const staticCount = bvh.instanceUniformData[39] > 0.5 ? hierarchy.l0Count : 0;
-    const mobile = this.mobileEnabled && this.world.planned && this.world.fits(staticCount) && bvh.instanceCount>1
-      ? buildMobileReceivers(bvh,hierarchy.l0Data,hash.indices) : undefined;
+    const rigidOnly = staticCount === 0 && this.mobileEnabled && this.world.planned && bvh.instanceCount > 1;
+    const prefix = rigidOnly ? { ...hierarchy, l0Count: 0, l0Data: new Float32Array(0),
+      boundsMin: bvh.boundsMin, boundsMax: bvh.boundsMax } : hierarchy;
+    const budget = rigidOnly ? Math.min(1536, Math.floor(fallbackBudget ?? hierarchy.l0Count)) : 384;
+    let hash = buildGaussianHashGrid(prefix);
+    const mobile = this.mobileEnabled && this.world.planned && (rigidOnly || this.world.fits(staticCount)) && bvh.instanceCount>1
+      ? buildMobileReceivers(bvh,prefix.l0Data,hash.indices,budget, this.world.directional || this.reflectedField) : undefined;
     const limit = Math.min(this.device.limits.maxStorageBufferBindingSize,this.device.limits.maxBufferSize);
+    const rowBytes = this.world.directional ? directionalStride + 288 : 0;
+    let grid = (this.world.directional || this.reflectedField) && mobile?.count
+      ? buildMobileGrid(bvh,mobile) : undefined;
+    // The grid is part of the same binding as the hash and directional rows.
+    // Never publish mobile IDs unless every lookup table can be uploaded.
     this.mobileCount = mobile && this.world.fits(staticCount+mobile.count) &&
-      mobile.indices.byteLength<=limit && mobile.data.byteLength<=limit ? mobile.count : 0;
+      mobile.indices.byteLength<=limit && mobile.data.byteLength<=limit &&
+      hash.bucketMeta.byteLength + rowBytes*(staticCount+mobile.count) + (grid?.byteLength ?? 0) <= limit
+      ? mobile.count : 0;
+    if (!this.mobileCount) grid = undefined;
+    if (!this.mobileCount && (rigidOnly || fallbackBudget !== undefined)) {
+      if (fallbackBudget !== undefined) hierarchy = buildGaussianProxyFromScene(scene, fallbackBudget, true);
+      hash = buildGaussianHashGrid(hierarchy);
+    }
     const rows = this.mobileCount ? mobile!.data : hierarchy.l0Data;
     const indices = this.mobileCount ? mobile!.indices : hash.indices;
     const receivers = staticCount + this.mobileCount;
     this.linkCount=receivers;
-    const directionalBytes = this.world.directional ? receivers * (directionalStride + 288) : 0;
-    const grid = (this.world.directional || this.reflectedField) && this.mobileCount && mobile
-      ? buildMobileGrid(bvh,mobile) : undefined;
-    if(grid && grid.byteLength !== (bvh.instanceCount-1)*132*8) throw new Error('Mobile reflection grid size');
+    const directionalBytes = receivers * rowBytes;
     const tailBytes = directionalBytes + (grid?.byteLength ?? 0);
     this.world.setScene(hash.bucketMeta.byteLength + tailBytes <= limit ? receivers : 0);
     this.bvhData = bvh;
@@ -1567,7 +1585,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
       this.rasterSlots = owners;
     }
     this.hashData = hash;
-    this.l0Count = hierarchy.l0Count + this.mobileCount;
+    this.l0Count = this.mobileCount ? receivers : hierarchy.l0Count;
     this.emissiveCount = bvh.emissiveCount;
     this.atlasTexCount = bvh.atlasTexCount;
     this.atlasRects.set(bvh.atlasRects);
@@ -2552,9 +2570,11 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
       const dy = (this.frameIndex * 0.569840291) % 1 < 0.5 ? (lensJitter.y < 0 ? 1 : 2) : 0;
       glassSample = (dx << 24) | (dy << 26);
     }
+    // A correlated change requires the same visibility and camera. Fast
+    // edits, new geometry and camera motion keep the responsive estimator.
     const forecast = lightChanged===2 && !!this.previousField && this.world.active && this.frameIndex>2 &&
-      this.world.directional && broadSky && multiBounce>.001 && !guideChanged && sourceMotion &&
-      !hardReset && sameEnvironment && !geometryMoved && !particlesActive;
+      this.world.directional && broadSky && multiBounce>.001 && !guideChanged && (sourceMotion || sunMoved) &&
+      consistent && !cameraMoved && !hardReset && sameEnvironment && !geometryMoved && !particlesActive;
     const canCorrect = this.relightDelta && this.previousField && this.world.active && this.frameIndex>2 && lightingCut &&
       !geometryMoved && !particlesActive && !hardReset && !cameraMoved && sameEnvironment &&
       !this.hasTransmissive && !this.hasSssMaterials && !this.interiorAperture && !hasAreaLight &&
@@ -2730,7 +2750,8 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
       // Rectangles estimate uncertainty independently of the remaining lights.
       const areaMask=this.areaSources
         ? packAreaSources(this.areaSources,lightData,axes,numLights,separate,!!this.hasTransmissive) : 0;
-      const historyFlags = (forecast?262144:0) | traceHistoryReset | (carryMask << 1) | (this.world.active ? 16 : 0) |
+      const rigidGrid = this.world.active && this.world.directional && this.mobileCount > 0;
+      const historyFlags = (rigidGrid?524288:0) | (forecast?262144:0) | traceHistoryReset | (carryMask << 1) | (this.world.active ? 16 : 0) |
         (canCorrect?32:0) | (propOnly?64:0) | (lightingCut && sourceMotion?128:0) |
         (this.recoveringDisks << 8) | (skyGuide ? 2048 : 0) | (areaMask << 12) | (broadEnvironment && hasAreaLight ? 131072 : 0) |
          (panelSweep && lightChanged===2 && sameEnvironment &&
@@ -2764,9 +2785,6 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
         this.world.active && !this.interiorAperture && !this.emissiveCount ? cellSize : 0,
         giGain, multiBounce, tableMask,
       ]);
-      // The G-buffer tags only actively moving instances. On a stationary
-      // lamp switch use the same current TLAS bounds as the transport solve
-      // to narrow receiver candidates. Do not add per-frame raster work.
       if(canCorrect){
         const boxes=new Float32Array(ab,288,MAX_TLAS_INSTANCES*8);
         boxes[0]=this.instanceCount;
@@ -3529,6 +3547,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
             { binding: 20, resource: { buffer: this.hashIndicesBuf! } },
             { binding: 21, resource: { buffer: this.diffuseTiles ?? gOut } },
             { binding: 22, resource: { buffer: this.previousField ?? gOut } },
+            { binding: 24, resource: { buffer: this.surfelUniformBuf } },
             {binding:31, resource:{buffer:this.candResBuf!}},
             ...(this.opticalPass?[{binding:23,resource:this.getView(albedoMetGPU)}]:[]),
             ...(this.localCaster?[{binding:30,resource:{buffer:this.surfelUniformBuf}}]:[]),

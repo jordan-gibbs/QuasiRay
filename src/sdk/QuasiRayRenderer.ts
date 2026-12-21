@@ -1,7 +1,7 @@
 import * as THREE from 'three/webgpu';
 import { version } from '../../package.json';
 import { movingRoots, TLAS_INSTANCE_FLOATS } from '../experiments/gpuSceneBvh';
-import { buildGaussianProxyFromScene, type GaussianProxyHierarchy } from '../proxy/meshToGaussianProxy';
+import { buildGaussianProxyFromScene } from '../proxy/meshToGaussianProxy';
 import { HybridGaussianPtEngine, type HybridPtSettings, type UpscaleMode } from '../experiments/hybridGaussianPtEngine';
 import {
   classifyGpuAdapter, HardwareGovernor, QUALITY_TIERS,
@@ -81,7 +81,6 @@ export class QuasiRayRenderer {
   private pipelines: LabPipelines | null = null;
   private governor: HardwareGovernor | null = null;
   private hwClass: AdapterClassification | null = null;
-  private hierarchy: GaussianProxyHierarchy | null = null;
   private dynamicObjects: THREE.Object3D[];
   private dynamicMatrixSnapshots: Float32Array[] = [];
   private lightDescriptors: SceneLightDescriptor[] = [];
@@ -314,13 +313,13 @@ export class QuasiRayRenderer {
     const budget = this.options.proxyBudget ?? (this.dynamicLighting ? 3 * baseBudget : baseBudget);
     const world = this.engine.worldSupported;
     const excluded = world ? new Set(movingRoots(this.scene, this.dynamicObjects)) : undefined;
-    this.hierarchy = buildGaussianProxyFromScene(this.scene, budget, true, world, excluded);
-    // The live fallback must sample moving surfaces too. This also covers
-    // all-dynamic scenes, where there is no static domain to precompute.
-    if (world && !this.engine.fitsWorld(this.hierarchy.l0Count)) {
-      this.hierarchy = buildGaussianProxyFromScene(this.scene, budget, true);
+    let hierarchy = buildGaussianProxyFromScene(this.scene, budget, true, world, excluded);
+    if (world && hierarchy.l0Count && !this.engine.fitsWorld(hierarchy.l0Count)) {
+      hierarchy = buildGaussianProxyFromScene(this.scene, budget, true);
     }
-    this.engine.uploadSceneAndProxy(this.scene, this.hierarchy, this.dynamicObjects, this.hwClass?.maxSafeTriangles);
+    // Defer sampling the full scene when every mesh belongs to a rigid root.
+    this.engine.uploadSceneAndProxy(this.scene, hierarchy, this.dynamicObjects,
+      this.hwClass?.maxSafeTriangles, world && !hierarchy.l0Count ? budget : undefined);
     this.engine.setInteriorAperture(this.options.interiorAperture ?? null);
     this.dynamicMatrixSnapshots = (this.engine.bvhData?.dynamicInstances ?? [])
       .map(d => new Float32Array(d.root.matrixWorld.elements));
@@ -420,7 +419,7 @@ export class QuasiRayRenderer {
       lighting: this.dynamicLighting ? 'dynamic' : 'standard',
       est3060Ms: Number((totalMs * (prof?.scaleTo3060 ?? 1)).toFixed(2)),
       triangles: bvh?.triCount ?? 0,
-      gaussiansL0: this.hierarchy?.l0Count ?? 0,
+      gaussiansL0: this.engine?.receiverCount ?? 0,
       instanceCount: bvh?.instanceCount ?? 1,
       atlasSize: [bvh?.atlasWidth ?? 1, bvh?.atlasHeight ?? 1],
       hdriName: this.engine?.getHdriName() ?? 'Scene Default',

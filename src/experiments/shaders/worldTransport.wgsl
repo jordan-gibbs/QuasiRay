@@ -53,7 +53,7 @@ fn relayEncode(id:u32,origin:vec3f,d:vec3f,lengthToHit:f32,key:u32)->u32{
     if(hit.instanceId==0u){
       recipient=receiverAt(hit);
     }else if(qr_mobileField && (params.transport.x>>8u)>0u){
-      let ids=mobileCandidates(hit.triIdx);
+      let ids=mobileCandidates(hit.triIdx,hit.pos,hit.instanceId,params.tlasCfg.x);
       var best=0.;
       for(var i=0u;i<4u;i++){
         if(ids[i]>=params.counts.x){continue;}
@@ -204,7 +204,7 @@ fn refitWorld(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_ind
     id = UNMAPPED | (hit.instanceId << 24u) | hit.triIdx;
     if(hit.metalness>.5 && abs(hit.transmission)<.05 && hit.atlasIdx<0.){id|=METAL_ENDPOINT;}
     if(qr_mobileField && (params.transport.x>>8u)>0u && abs(hit.transmission)<0.05 && !(hit.metalness>.5 && abs(hit.transmission)<.05 && hit.atlasIdx<0.)) {
-      let ids=mobileCandidates(hit.triIdx);
+      let ids=mobileCandidates(hit.triIdx,hit.pos,hit.instanceId,params.tlasCfg.x);
       var best=0.0;
       for(var i=0u;i<4u;i++){
         if(ids[i]==OPEN_SKY || ids[i]==idx){continue;}

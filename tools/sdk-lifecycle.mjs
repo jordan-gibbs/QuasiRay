@@ -82,6 +82,27 @@ async function exercise(gpu, lighting) {
       for(let j=0;j<pixels.length && colors.size<=64;j+=4)
         colors.add((pixels[j]<<16)|(pixels[j+1]<<8)|pixels[j+2])
       assert(colors.size>64,'Flat '+mode+' output')
+      if(mode==='dlaa'){
+        // A shifted view must move the rasterized mesh and the lighting
+        // together. Geometry jitter must not overwrite the requested tile.
+        const dx=Math.floor(w/6)
+        camera.setViewOffset(w,h,dx,0,w,h)
+        const saved={...camera.view}
+        gi.resetHistory()
+        await draw(6)
+        assert.deepEqual(camera.view,saved)
+        const shifted=await gpu.pixels()
+        let aligned=0,same=0
+        for(let y=0;y<h;y++)for(let x=0;x<w-dx;x++){
+          const p=4*(y*w+x)
+          for(let c=0;c<3;c++){
+            aligned+=Math.abs(shifted[p+c]-pixels[p+4*dx+c])
+            same+=Math.abs(shifted[p+c]-pixels[p+c])
+          }
+        }
+        assert(aligned<same*.65,'Unexpected view offset error '+aligned/same)
+        camera.clearViewOffset()
+      }
     }
     console.log('Passed',lighting,count,'frames')
   } finally {

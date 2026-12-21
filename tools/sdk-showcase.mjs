@@ -61,6 +61,7 @@ const width=1920,height=1080
 // Both runs require real queue completion and record every frame, even stalls.
 const daylight=process.argv.includes('--daylight')
 const pace=process.argv.includes('--pace')
+const profile=process.argv.includes('--profile')
 const signal=new Int32Array(new SharedArrayBuffer(4))
 const frames=Number(process.env.REPLAY_FRAMES??180)
 assert(Number.isSafeInteger(frames)&&frames>=30&&frames<=1800)
@@ -69,6 +70,30 @@ function summary(a){
   const sorted=[...a].sort((a,b)=>a-b)
   return {fps:+(1000*a.length/a.reduce((x,y)=>x+y,0)).toFixed(1),p50:quant(sorted,.5),
     p95:quant(sorted,.95),p99:quant(sorted,.99),max:quant(sorted,1),late:a.filter(x=>x>1000/60).length}
+}
+// Match delayed timestamps by submission. GPU timestamps share a clock
+// with each other, not with performance.now(). Never subtract across clocks.
+function timingReport(wall,spans,stalls){
+  const work=[],gaps=[]
+  const gpuMs=i=>spans[i]?Number(spans[i].last-spans[i].first)/1e6:null
+  const gapMs=i=>spans[i]&&spans[i-1]?Number(spans[i].first-spans[i-1].last)/1e6:null
+  for(let i=0;i<wall.length;i++){
+    if(spans[i])work.push(gpuMs(i))
+    if(spans[i]&&spans[i-1])gaps.push(gapMs(i))
+  }
+  function dist(a){
+    if(!a.length)return null
+    a.sort((x,y)=>x-y)
+    return {n:a.length,median:quant(a,.5),p95:quant(a,.95),p99:quant(a,.99),max:quant(a,1)}
+  }
+  for(const stall of stalls){
+    const i=stall.frame
+    // The timed submission waits for the previous fence, except on drain.
+    stall.neighbors=[i-1,i,i+1].filter(j=>j>=0&&j<wall.length).map(frame=>({
+      frame,gpuMs:gpuMs(frame),gapMs:gapMs(frame)
+    }))
+  }
+  return {measuredSpanMs:dist(work),betweenSpansMs:dist(gaps)}
 }
 function capture(gpu,pixels,name){
   let min=255,max=0
@@ -140,7 +165,9 @@ async function run(){
             gi.notifyLightChanged()
           }
           for(let i=0;i<20;i++)await gpu.renderFrame(gi)
-          const ms=[],stalls=[]
+          const ms=[],stalls=[],spans=[]
+          const timer=profile?gi.engine.profiler:null
+          if(timer)assert(timer.supported,'Profiling requires GPU timestamp queries')
           let last=null,rest=1
           for(let i=0;i<frames;i++){
             const begin=performance.now()
@@ -155,30 +182,37 @@ async function run(){
               assert.equal(balls.count,daylight && pose==='orbit'?0:3)
             }
             gi.notifyLightGliding()
+            if(timer)timer.onFrame=(first,last)=>{spans[i]={first,last}}
             gi.render()
             const submit=performance.now()-begin
             const done=gpu.device.queue.onSubmittedWorkDone()
+            let sleepMs=0
             if(last){
               if(pace && rest>0)Atomics.wait(signal,0,0,rest)
               const wait=performance.now()
+              sleepMs=wait-begin-submit
               await last
               const pending=performance.now()-wait
               rest=Math.min(24,Math.max(0,rest+Math.min(2,(pending-.4)*.65)))
             }
             last=done
             if(i===frames-1)await done
+            const fenceMs=performance.now()-begin-submit-sleepMs
             await new Promise(resolve=>setImmediate(resolve))
             if(gpu.errors.length)throw Error(gpu.errors[0])
             const dt=performance.now()-begin
-            if(dt>40 && stalls.length<8) stalls.push({frame:i,submitMs:+submit.toFixed(2),dtMs:+dt.toFixed(2)})
+            if(dt>40 && stalls.length<8) stalls.push({frame:i,submitMs:+submit.toFixed(2),dtMs:+dt.toFixed(2),
+              ...(profile?{sleepMs:+sleepMs.toFixed(2),fenceMs:+fenceMs.toFixed(2)}:{})})
             ms.push(dt)
           }
+          if(timer)timer.onFrame=undefined
           const moving=capture(gpu,await gpu.pixels(),name+'-'+pose)
           assert.notEqual(moving,first)
           for(let i=0;i<24;i++)await gpu.renderFrame(gi)
           const held=capture(gpu,await gpu.pixels(),name+'-'+pose+'-held')
           console.log(JSON.stringify({name,pose,arch,pace,version:info.version,prepMs,frames,grid,triangles:info.triangles,
-            links:info.worldLighting,giMs:gi.getStats().gpuGiMs,stalls,first,moving,held,...summary(ms)}))
+            links:info.worldLighting,giMs:gi.getStats().gpuGiMs,stalls,first,moving,held,...summary(ms),
+            ...(profile?timingReport(ms,spans,stalls):{})}))
         }
       }finally{
         gi.dispose();renderer.dispose();balls.dispose();space.dispose();world.dispose()

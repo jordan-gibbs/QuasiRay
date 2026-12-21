@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>QuasiRay · 1080p court replay</title>
+  <style>
+    @font-face{font-family:"Google Sans";src:url("../src/fonts/google-sans-latin.woff2")}
+    *{box-sizing:border-box}
+    body{margin:0;background:#12151e;color:white;font:15px/1.45 "Google Sans",system-ui}
+    canvas{display:block;width:100vw;height:100dvh;object-fit:contain}
+    section{position:fixed;top:20px;left:20px;max-width:calc(100vw - 40px);padding:14px 20px;background:#101522db;
+      border:1px solid #ffffff26;border-radius:14px;font-variant-numeric:tabular-nums}
+    strong{font-size:19px;letter-spacing:-.025em}
+    output{display:block;color:#e3eafe;white-space:pre-line;margin:.4em 0}
+    a{color:#94e6ee;text-underline-offset:3px}
+  </style>
+</head>
+<body>
+  <canvas aria-label="Animated glass court benchmark"></canvas>
+  <section><strong>QuasiRay · Browser replay</strong>
+    <output>Preparing the court…</output>
+    <a href="?mixed">Fixed shell</a> · <a href="?rigid">Movable shell</a>
+  </section>
+  <script type="module" src="./browser-replay.mjs"></script>
+</body>
+</html>

@@ -28,6 +28,8 @@ export class WebGPUTimestampProfiler {
   // Optional benchmarking hook. Capture it at submit so a delayed readback
   // still belongs to the frame that issued the timestamp queries.
   public onPass?: (name: string, ms: number) => void;
+  /** Raw timestamp span of the instrumented passes, before smoothing. */
+  public onFrame?: (firstNs: bigint, lastNs: bigint) => void;
 
   /** Approximate scaling factor from local GPU to RTX 3060 Laptop reference budget */
   public scaleTo3060 = 1.0;
@@ -127,6 +129,7 @@ export class WebGPUTimestampProfiler {
     if (!slot || slot.passNames.length === 0) return;
 
     const onPass = this.onPass;
+    const onFrame = this.onFrame;
     const capturedCount = slot.passNames.length;
     const capturedEntries = slot.allEntries.map((e) => ({ ...e }));
     slot.inFlight = true;
@@ -134,6 +137,7 @@ export class WebGPUTimestampProfiler {
       .mapAsync(GPUMapMode.READ)
       .then(() => {
         const view = new BigInt64Array(slot.readBuf.getMappedRange(0, capturedCount * 16));
+        onFrame?.(view[0], view[capturedCount * 2 - 1]);
         const alpha = 0.15;
         this.orderedNames = capturedEntries.map((e) => e.name);
         for (let i = 0; i < capturedEntries.length; i++) {
