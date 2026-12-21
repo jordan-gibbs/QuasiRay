@@ -1,6 +1,23 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { localDrift } from '../tools/measure-replay.mjs'
+import { localDrift, measureReplay } from '../tools/measure-replay.mjs'
+
+test('GPU cadence counts gaps separately and never bridges a missing readback',async()=>{
+  const profiler={supported:true}
+  const gpu={device:{queue:{onSubmittedWorkDone:()=>Promise.resolve()}},errors:[]}
+  let frame=0,now=1000000000000000000n
+  const gi={engine:{profiler},notifyLightGliding(){},render(){
+    const i=frame++
+    const first=now+(i===2?9000000n:0n)
+    now=first+(i===1?20000000n:10000000n)
+    if(i!==4)profiler.onFrame(first,now)
+  }}
+  const r=await measureReplay(gpu,gi,{frames:30,profile:true,pace:false},()=>{})
+  assert.equal(r.measuredSpanMs.n,29)
+  assert.equal(r.measuredSpanMs.late,1)
+  assert.equal(r.betweenSpansMs.max,9)
+  assert.deepEqual(r.completionMs,{n:27,median:10,p95:19,p99:20,max:20,late:2,lateWithGap:1})
+})
 
 test('the stop comparison ignores alpha and counts strict per-pixel RGB changes',()=>{
   const a=new Uint8Array(4*10*10)

@@ -688,8 +688,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,@builtin(local_invocation_
   let curSpec = textureLoad(rawSpecIn, outCoord, 0);
   let matExtra = textureLoad(matExtraTex, fullCoord, 0);
 
-  countOptical(fullCoord,matExtra);
-
   // Do not revisit every opaque shadow in an interior with a small glass
   // object. The first pass recorded exactly which light rays hit glass.
   let needsShadow = any(probe.rgb > vec3<f32>(1.5));
@@ -769,6 +767,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,@builtin(local_invocation_
   }
 
   if (matExtra.r > 0.05) {
+    // A minimum-size dispatch may pad the grid at a clamped corner.
+    if(all(gid.xy*scaleDiv<params.dims.zw) && shareOptical(wn,wp,am)){
+      textureStore(rawDirectOut,outCoord,curDirect);
+      textureStore(rawSpecOut,outCoord,curSpec);
+      return;
+    }
     let thin = am.w < -0.5;
     let id = select(am.w, -1.0 - am.w, thin);
     let ior = clamp(matExtra.g, 1.0, 4.0);

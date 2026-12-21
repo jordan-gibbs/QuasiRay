@@ -298,6 +298,8 @@ export class HybridGaussianPtEngine {
   private finiteReceiver?: ScenePipeline;
   private readonly quadLights:boolean;
   private readonly sourceLanes:number;
+  private countGlass?: ScenePipeline;
+  private traceWindows?: ScenePipeline;
   private windowPipeline?: ScenePipeline;
   private opticalValid=false;
   private opticalDepthKey=0;
@@ -766,7 +768,7 @@ export class HybridGaussianPtEngine {
     const hull=usesHull(experiment?.variant);
     this.hullCapable=hull;
     const noHull='fn hullVisits(node:u32,q:vec3f,z:f32)->vec4u{return vec4u(0u);}';
-    const glassModule = makeModule('GlassTransport', commonTrace + noHull+'\n'+pairedDiskWGSL+'\n'+mobileLookupWGSL+'\n'+glassTraceWGSL+(windows?'':'\nfn countOptical(c:vec2i,m:vec4f){}\nfn diskVisibility(o:vec3f,d:vec3f,r:f32,lo:f32,hi:f32,solar:bool,first:bool)->f32{return -1.;}\n')+
+    const glassModule = makeModule('GlassTransport', commonTrace + noHull+'\n'+pairedDiskWGSL+'\n'+mobileLookupWGSL+'\n'+glassTraceWGSL+(windows?'':'\nfn shareOptical(n:vec4f,p:vec4f,am:vec4f)->bool{return false;}\nfn diskVisibility(o:vec3f,d:vec3f,r:f32,lo:f32,hi:f32,solar:bool,first:bool)->f32{return -1.;}\n')+
       (slots?'\n'+additionalLightsWGSL:'')+(windows?'\n'+(experiment?.variant==='prismWeave'?lensVisibilityWGSL:usesOpticalShadow(experiment?.variant) && (experiment?.variant==='prismDiskEdge'||experiment?.variant==='prismLink')?coneVisibilityWGSL:
         'fn diskVisibility(o:vec3f,d:vec3f,r:f32,lo:f32,hi:f32,solar:bool,first:bool)->f32{return -1.0;}')+'\n'+windowVisibilityWGSL:''));
     const contacts=usesContactRays(experiment?.variant);
@@ -1137,6 +1139,8 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     if (this.refineMetal) this.metalPipeline = new ScenePipeline(device, 'Metal footprint',
       makeModule('MetalFootprint', metalResolveWGSL), 'metalResolve');
     if (windows) {
+      this.countGlass = new ScenePipeline(device, 'Visible glass area', glassModule, 'countOptical');
+      this.traceWindows = new ScenePipeline(device, 'Native refraction', glassModule, 'traceWindows');
       this.windowPipeline = new ScenePipeline(device, 'Sun transmittance', glassModule, 'windowVisibility');
       if (slots) {
         this.finiteGuide = new ScenePipeline(device, 'Disk samples', glassModule, 'finiteGuide');
@@ -1428,7 +1432,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     const contacts = allMaterials || !this.hasTransmissive || !this.windowPipeline;
     const reflect = allMaterials || this.hasMirror || this.hasGloss || this.hasLocalPolish;
     await Promise.all([
-      ...(glass ? [this.windowPipeline, this.finiteGuide, this.finiteReceiver] : []),
+      ...(glass ? [this.countGlass, this.traceWindows, this.windowPipeline, this.finiteGuide, this.finiteReceiver] : []),
       ...(allMaterials || this.hasRefractor ? [this.causticTracePipeline, this.causticResolvePipeline] : []),
       ...(contacts ? [this.contactPipeline, this.larchGuide, this.larchPair, this.fitPipeline] : []),
       reflect ? this.mirrorPipeline : undefined,
@@ -3496,6 +3500,55 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
         label: 'GlassTraceV15',
         timestampWrites: this.profiler.timestampWritesFor('2b. Glass Refraction + Shadows'),
       });
+      // Dispatch boundaries make the coverage count and the aligned raw
+      // specular writes visible before the coarse glass pass reads them.
+      if(refineGlass){
+        const count=this.countGlass!.get();
+        const inputs=this.getBg('optical_area_'+gCur,()=>this.device.createBindGroup({
+          layout:count.getBindGroupLayout(0),
+          entries:[
+            {binding:0,resource:{buffer:this.traceUniformBuf}},
+            {binding:1,resource:this.getView(curWorldPosTex)},
+            {binding:2,resource:this.getView(worldNormGPU)},
+            {binding:3,resource:this.getView(albedoMetGPU)},
+            {binding:4,resource:this.getView(matExtraGPU)},
+            {binding:25,resource:{buffer:this.nativeVisibilityBuffer!}},
+          ],
+        }));
+        pass.setPipeline(count);
+        pass.setBindGroup(0,inputs);
+        pass.dispatchWorkgroups(Math.ceil(this.traceW/8),Math.ceil(this.traceH/8));
+
+        const optics=this.traceWindows!.get();
+        const group=this.getBg('optics_'+gCur+'_'+gActiveIdx,()=>this.device.createBindGroup({
+          layout:optics.getBindGroupLayout(0),
+          entries:[
+            {binding:0,resource:{buffer:this.traceUniformBuf}},
+            {binding:1,resource:this.getView(curWorldPosTex)},
+            {binding:2,resource:this.getView(worldNormGPU)},
+            {binding:3,resource:this.getView(albedoMetGPU)},
+            {binding:4,resource:this.getView(matExtraGPU)},
+            {binding:5,resource:this.getView(this.albedoAtlasTex!)},
+            {binding:6,resource:this.atlasSampler},
+            {binding:9,resource:{buffer:this.bvhNodesBuf!}},
+            {binding:10,resource:{buffer:this.triGeomBuf!}},
+            {binding:11,resource:{buffer:this.triShadeBuf!}},
+            {binding:12,resource:{buffer:gOut}},
+            {binding:13,resource:{buffer:this.hashMetaBuf!}},
+            {binding:14,resource:{buffer:this.hashIndicesBuf!}},
+            {binding:15,resource:this.getView(this.renderSssOutTex!)},
+            {binding:16,resource:this.getView(this.rawSpecTex!)},
+            {binding:17,resource:this.getView(this.hdriGpu.texture)},
+            {binding:18,resource:this.hdriGpu.sampler},
+            {binding:22,resource:this.getView(this.surfaceAtlasTex!)},
+            {binding:23,resource:{buffer:this.surfaceMaterialsBuf!}},
+            {binding:25,resource:{buffer:this.nativeVisibilityBuffer!}},
+          ]
+        }));
+        pass.setPipeline(optics);
+        pass.setBindGroup(0,group);
+        pass.dispatchWorkgroups(Math.ceil(this.fullW/8),Math.ceil(this.fullH/8));
+      }
       pass.setPipeline(glassPipeline);
       pass.setBindGroup(0, bg);
       pass.dispatchWorkgroups(Math.ceil(this.traceW / 8), Math.ceil(this.traceH / 8));
@@ -3867,13 +3920,6 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
             {binding:6,resource:this.atlasSampler},
             {binding:7,resource:this.getView(lastDirDst)},
             {binding:25,resource:{buffer:this.nativeVisibilityBuffer!}},
-            {binding:3,resource:this.getView(albedoMetGPU)},
-            {binding:12,resource:{buffer:gOut}},
-            {binding:13,resource:{buffer:this.hashMetaBuf!}},
-            {binding:14,resource:{buffer:this.hashIndicesBuf!}},
-            {binding:17,resource:this.getView(this.hdriGpu.texture)},
-            {binding:18,resource:this.hdriGpu.sampler},
-            {binding:22,resource:this.getView(this.surfaceAtlasTex!)},
             {binding:9,resource:{buffer:this.bvhNodesBuf!}},
             {binding:10,resource:{buffer:this.triGeomBuf!}},
             {binding:11,resource:{buffer:this.triShadeBuf!}},

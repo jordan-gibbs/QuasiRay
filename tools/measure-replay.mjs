@@ -3,22 +3,32 @@
 import {PerformanceObserver} from 'node:perf_hooks'
 import assert from 'node:assert/strict'
 
+const frameBudget=1000/60
 const signal=new Int32Array(new SharedArrayBuffer(4))
 const quant=(a,p)=>+a[Math.ceil(a.length*p)-1].toFixed(3)
 function summary(a){
   const sorted=[...a].sort((a,b)=>a-b)
   return {fps:+(1000*a.length/a.reduce((x,y)=>x+y,0)).toFixed(1),p50:quant(sorted,.5),
-    p95:quant(sorted,.95),p99:quant(sorted,.99),max:quant(sorted,1),late:a.filter(x=>x>1000/60).length}
+    p95:quant(sorted,.95),p99:quant(sorted,.99),max:quant(sorted,1),late:a.filter(x=>x>frameBudget).length}
 }
 // Match delayed timestamps by submission. GPU timestamps share a clock
 // with each other, not with performance.now(). Never subtract across clocks.
 function timingReport(wall,spans,stalls,passes,starts,collections){
-  const work=[],gaps=[]
+  const work=[],gaps=[],completions=[]
+  let lateWithGap=0
   const gpuMs=i=>spans[i]?Number(spans[i].last-spans[i].first)/1e6:null
   const gapMs=i=>spans[i]&&spans[i-1]?Number(spans[i].first-spans[i-1].last)/1e6:null
   for(let i=0;i<wall.length;i++){
     if(spans[i])work.push(gpuMs(i))
-    if(spans[i]&&spans[i-1])gaps.push(gapMs(i))
+    // Only adjacent samples on the GPU clock are comparable. A missing
+    // readback must not make a double-length frame. Include idle time
+    // before this frame, independently of the host's two-deep fence loop.
+    if(spans[i]&&spans[i-1]){
+      gaps.push(gapMs(i))
+      const elapsed=Number(spans[i].last-spans[i-1].last)/1e6
+      completions.push(elapsed)
+      if(elapsed>frameBudget && gpuMs(i)<=frameBudget)lateWithGap++
+    }
   }
   function dist(a){
     if(!a.length)return null
@@ -43,7 +53,9 @@ function timingReport(wall,spans,stalls,passes,starts,collections){
   for(const stall of stalls)stall.gcMs=+overlap[stall.frame].toFixed(3)
   const passMs=[...passes].map(([name,times])=>({name,...dist(times.filter(Number.isFinite))}))
     .sort((a,b)=>b.median-a.median)
-  return {measuredSpanMs:dist(work),betweenSpansMs:dist(gaps),passMs,
+  const budget=a=>a.length?{...dist(a),late:a.filter(x=>x>frameBudget).length}:null
+  return {measuredSpanMs:budget(work),betweenSpansMs:dist(gaps),passMs,
+    completionMs:completions.length?{...budget(completions),lateWithGap}:null,
     gcMs:+overlap.reduce((a,b)=>a+b,0).toFixed(3)}
 }
 

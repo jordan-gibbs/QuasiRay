@@ -113,10 +113,13 @@ fn polishedInterface(n:vec4f,p:vec4f,am:vec4f)->bool{
   return p.w>.5 && n.w<=.045 && dot(n.xyz,n.xyz)>.05 && am.w>=0.;
 }
 
-// Include static paths. A trace cell represents a clipped square of native
-// pixels. Only its frontmost surface can request the detailed glass path.
-fn countOptical(c:vec2i,m:vec4f){
-  if((params.lightMotion.w&2048u)==0u || m.r<=.05){return;}
+// Use exactly the same clipped front samples as the secondary grid, including
+// static paths. Finish the count before deciding which grid traces the glass.
+@compute @workgroup_size(8,8)
+fn countOptical(@builtin(global_invocation_id) id:vec3u){
+  if(any(id.xy>=params.dims.xy) || any(id.xy*params.counts.w>=params.dims.zw)){return;}
+  let c=vec2i(id.xy*params.counts.w);
+  if(textureLoad(matExtraTex,c,0).r<=.05){return;}
   if(polishedInterface(textureLoad(worldNormTex,c,0),textureLoad(worldPosTex,c,0),
                        textureLoad(albedoMetTex,c,0))){
     let size=min(vec2u(params.counts.w),params.dims.zw-vec2u(c));
@@ -124,8 +127,13 @@ fn countOptical(c:vec2i,m:vec4f){
   }
 }
 
+const fullOpticalArea=225000u;
+fn shareOptical(n:vec4f,p:vec4f,am:vec4f)->bool{
+  return (params.lightMotion.w&2048u)!=0u && polishedInterface(n,p,am) &&
+         atomicLoad(&opticalPool.visible)<=fullOpticalArea;
+}
 var<workgroup> needsTile:atomic<u32>;
-var<workgroup> assignedTile:vec2u;
+var<workgroup> assignedTile:u32;
 var<private> receiverSlot:u32;
 var<private> opticalSlot:u32;
 var<private> opticalNext:u32;
@@ -136,41 +144,35 @@ const opticalStride=opticalDepth+1u;
 var<private> opticalSun:vec4u;
 var<private> opticalBranch:u32;
 
-fn prepareOptics(id:vec2u,lane:u32,transmissive:bool,receiver:bool){
+fn prepareOptics(id:vec2u,lane:u32,glass:bool,request:bool){
   // The mode is uniform. All lanes, including padding, reach both
   // barriers in capture mode. A replay never allocates or synchronizes.
   let mode=(params.lightMotion.x>>12u)&3u;
   if(mode==0u){return;}
   let dims=(params.dims.zw+7u)/8u;
   let tile=id.x/8u+(id.y/8u)*dims.x;
-  var slot=vec2u(0u);
+  let channel=select(1u,0u,glass);
+  var slot=0u;
   if(mode==1u){
-    if(transmissive){
-      atomicOr(&needsTile,1u);
-    }else if(receiver){
-      atomicOr(&needsTile,2u);
-    }
+    if(request){atomicStore(&needsTile,1u);}
     workgroupBarrier();
     if(lane==0u){
-      let needs=atomicLoad(&needsTile);
-      if(needs!=0u){
-        let glass=(needs&1u)*opticalStride;
-        let blocks=glass+(needs>>1u);
+      if(atomicLoad(&needsTile)!=0u){
+        let blocks=select(1u,opticalStride,glass);
         let first=dims.x*dims.y+atomicAdd(&opticalPool.tiles,blocks)*64u;
-        let after=first+64u*glass;
-        let end=arrayLength(&opticalPool.entries);
-        if(glass!=0u && after<=end){assignedTile.x=first;}
-        if(blocks>glass && after+64u<=end){assignedTile.y=after;}
+        if(first+64u*blocks<=arrayLength(&opticalPool.entries)){assignedTile=first;}
       }
-      opticalPool.entries[tile]=vec4u(assignedTile,0u,0u);
+      // Allocate glass first. The later sun dispatch owns only the second
+      // directory word. A full pool always falls back to fresh traversal.
+      opticalPool.entries[tile][channel]=assignedTile;
     }
     workgroupBarrier();
     slot=assignedTile;
   }else{
-    slot=opticalPool.entries[tile].xy;
+    slot=opticalPool.entries[tile][channel];
   }
-  opticalSlot=select(0u,slot.x+lane,slot.x!=0u);
-  receiverSlot=select(0u,slot.y+lane,slot.y!=0u);
+  let pixel=select(0u,slot+lane,slot!=0u);
+  if(glass){opticalSlot=pixel;}else{receiverSlot=pixel;}
 }
 
 fn traceOpticalHit(p:vec3f,d:vec3f,t:f32,media:GlassMedia)->HitInfo{
@@ -598,6 +600,36 @@ fn sunTransitions(c:vec2i)->u32 {
   return bits;
 }
 
+// The full grid also supplies the raw specular input at aligned trace
+// locations. Even when it is hidden by the native result, the coarse history
+// stays lit for a zoom through the coverage transition.
+@compute @workgroup_size(8,8)
+fn traceWindows(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation_index) lane:u32){
+  traversalLane=lane;
+  let c=vec2i(id.xy);
+  let valid=all(id.xy<params.dims.zw);
+  var m=vec4f(0.);
+  if(valid){m=textureLoad(matExtraTex,c,0);}
+  prepareOptics(id.xy,lane,true,m.r>.05);
+  if(!valid || m.r<=.05){return;}
+  let area=atomicLoad(&opticalPool.visible);
+  let detail=1.-smoothstep(f32(fullOpticalArea),PI*335.*335.,f32(area));
+  let n=textureLoad(worldNormTex,c,0);
+  let p=textureLoad(worldPosTex,c,0);
+  let am=textureLoad(albedoMetTex,c,0);
+  if(detail>0. && polishedInterface(n,p,am)){
+    let optics=opticalDetail(c,m,n,p,am);
+    let tag=round(spread*7.);
+    textureStore(rawDirectOut,c,vec4f(optics,-(2.*tag+detail)));
+    let cell=id.xy/params.counts.w;
+    if(area<=fullOpticalArea && all(cell<params.dims.xy) && all(id.xy==cell*params.counts.w)){
+      textureStore(rawSpecOut,vec2i(cell),vec4f(optics,0.));
+    }
+  }else{
+    textureStore(rawDirectOut,c,vec4f(-1.,-1.,-1.,0.));
+  }
+}
+
 @compute @workgroup_size(8,8)
 fn windowVisibility(@builtin(global_invocation_id) id:vec3u, @builtin(local_invocation_index) laneIndex:u32){
   traversalLane = laneIndex;
@@ -611,25 +643,10 @@ fn windowVisibility(@builtin(global_invocation_id) id:vec3u, @builtin(local_invo
   }
   let bits=guided&7u;
   let solar=bits==select(1u,7u,params.counts.x==1u) && params.lights[0].posType.w>=.5;
-  prepareOptics(id.xy,laneIndex,m.r>.05,solar);
-  if(!valid){return;}
+  prepareOptics(id.xy,laneIndex,false,solar);
+  if(!valid || (m.r>.05 && (params.lightMotion.w&2048u)!=0u)){return;}
   var result=vec4f(-1.0,-1.0,-1.0,0.0);
 
-  if(m.r>.05 && (params.lightMotion.w&2048u)!=0u){
-    // Saturate the budget near a 535 px disk. Retain the old 670 px
-    // upper cutoff, expressed in covered pixels, with a smooth handoff.
-    let area=f32(atomicLoad(&opticalPool.visible));
-    let detail=1.-smoothstep(225000.,PI*335.*335.,area);
-    let n=textureLoad(worldNormTex,c,0);
-    let p=textureLoad(worldPosTex,c,0);
-    let am=textureLoad(albedoMetTex,c,0);
-    if(detail>0. && polishedInterface(n,p,am)){
-      let optics=opticalDetail(c,m,n,p,am);
-      let tag=round(spread*7.);
-      textureStore(rawDirectOut,c,vec4f(optics,-(2.*tag+detail)));
-      return;
-    }
-  }
   var integrated=false;
   var projected=0u;
   var key=0u;

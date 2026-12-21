@@ -23,32 +23,63 @@ const cases=coverage?['two-lenses','clear-glass']:varied?shapes:['two-lenses','a
 
 const sheet=process.argv.includes('--sheet') && createCanvas(width*2,height*Math.ceil(cases.length/2))
 
-// Read just the visible area for the zoom check. The renderer never maps
-// the pool or needs COPY_SRC on it. This small probe is test-only.
+// Test-only readback. A correct displayed image can hide a dark fallback
+// until the next zoom. Check every shared trace sample against the native
+// result before either filtered image can mask a bad handoff.
 function areaProbe(device){
   const module=device.createShaderModule({code:`
-    @group(0) @binding(0) var<storage, read> header: vec2u;
-    @group(0) @binding(1) var<storage, read_write> area: u32;
-    @compute @workgroup_size(1) fn main() { area = header.y; }
+    struct Stats {
+      visible:u32,
+      covered:atomic<u32>,
+      different:atomic<u32>,
+    }
+    struct Grid { dims:vec4u, counts:vec4u }
+    @group(0) @binding(0) var<storage, read> header:vec2u;
+    @group(0) @binding(1) var<storage, read_write> stats:Stats;
+    @group(0) @binding(2) var nativeImage:texture_2d<f32>;
+    @group(0) @binding(3) var specular:texture_2d<f32>;
+    @group(0) @binding(4) var<uniform> grid:Grid;
+    @compute @workgroup_size(8,8)
+    fn main(@builtin(global_invocation_id) id:vec3u){
+      if(all(id.xy==vec2u(0u))){stats.visible=header.y;}
+      if(header.y>225000u || any(id.xy>=grid.dims.xy)){return;}
+      let block=vec2u(grid.counts.w);
+      let p=id.xy*block;
+      let fine=textureLoad(nativeImage,p,0);
+      if(fine.w>=0.){return;}
+      let size=min(block,grid.dims.zw-p);
+      atomicAdd(&stats.covered,size.x*size.y);
+      let low=textureLoad(specular,id.xy,0);
+      if(any(low!=vec4f(fine.rgb,0.))){atomicAdd(&stats.different,1u);}
+    }
   `})
   const pipeline=device.createComputePipeline({layout:'auto',compute:{module,entryPoint:'main'}})
-  const value=device.createBuffer({size:4,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC})
-  const out=device.createBuffer({size:4,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST})
+  const value=device.createBuffer({size:12,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC|GPUBufferUsage.COPY_DST})
+  const out=device.createBuffer({size:12,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST})
   return {
-    async read(buffer){
+    async read(engine,label){
       const enc=device.createCommandEncoder()
+      enc.clearBuffer(value)
       const pass=enc.beginComputePass()
       pass.setPipeline(pipeline)
       pass.setBindGroup(0,device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[
-        {binding:0,resource:{buffer,size:8}},{binding:1,resource:{buffer:value}}
+        {binding:0,resource:{buffer:engine.nativeVisibilityBuffer,size:8}},
+        {binding:1,resource:{buffer:value}},
+        {binding:2,resource:engine.renderSssOutTex.createView()},
+        {binding:3,resource:engine.rawSpecGlassTex.createView()},
+        {binding:4,resource:{buffer:engine.traceUniformBuf,size:32}},
       ]}))
-      pass.dispatchWorkgroups(1)
+      pass.dispatchWorkgroups(Math.ceil(engine.traceW/8),Math.ceil(engine.traceH/8))
       pass.end()
-      enc.copyBufferToBuffer(value,0,out,0,4)
+      enc.copyBufferToBuffer(value,0,out,0,12)
       device.queue.submit([enc.finish()])
       await out.mapAsync(GPUMapMode.READ)
-      const area=new Uint32Array(out.getMappedRange())[0]
+      const [area,covered,different]=new Uint32Array(out.getMappedRange())
       out.unmap()
+      if(area<=225000){
+        assert.equal(covered,area,'Missing shared glass coverage on '+label)
+        assert.equal(different,0,'Mismatched native and coarse glass on '+label)
+      }
       return area
     },
     dispose(){value.destroy();out.destroy()}
@@ -136,7 +167,7 @@ async function replay(gpu,renderer,forceFresh) {
           assert.equal(!!(flags&16384),![4,6,11].includes(frame),'Unexpected sun visibility reuse on '+label)
         }
         if(probe && (frame===2 || frame===8 || frame>=edits)){
-          const area=await probe.read(engine.nativeVisibilityBuffer)
+          const area=await probe.read(engine,label)
           assert(area>=0&&area<=width*height,'Bad optical count on '+label)
           if(frame===8)assert.equal(area,areas.at(-1),'Lighting changed coverage on '+label)
           areas.push(area)
