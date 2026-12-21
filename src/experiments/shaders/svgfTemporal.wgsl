@@ -1272,7 +1272,12 @@ if(concentratedArea && matched && !resetHistory){
 }
 let reliability=select(1.,mix(1.,limit,(.4+.6*support)*evidence),!cosineSample && !noProposal);
 
-let freshWeight=reliability*(select(1.,1./(1.+.65*sampleAge),movingSource));
+// On a broad sky, several consistent cosine samples on this surface
+// can already localize the bounce better than the sparse world cache.
+// Keep the original prior at reveals with poor support, across high
+// variance, or where a ray may have missed a concentrated light.
+let rayConfidence=select(0.,confidence*(1.-smoothstep(.36,1.1,relativeSpread)),cosineSample);
+let freshWeight=(1.-.52*rayConfidence)*reliability*(select(1.,1./(1.+.65*sampleAge),movingSource));
 curIndirect=mix(curIndirect,prior.xyz,freshWeight*saturate(sedgeMix+sgGate*clamp(sgY0,-.45,.45)));
 curIndirect*=1.+freshWeight*sgGate*clamp(sgY1,-.076,.076);
 

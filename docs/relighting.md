@@ -30,6 +30,8 @@ In this branch, [rigid receivers](../src/experiments/mobileReceivers.ts) keep th
 
 Mixed scenes add up to 384 rigid samples. Entirely movable scenes use up to 1,536 within the requested sample budget. Dense meshes can receive fewer samples to fit the allocation. Mirrors, glass and emitters can interact with the field but do not supply diffuse patches. The renderer uses live rays when no eligible receivers fit. Check `getStats().worldLighting` for the active path and link count.
 
+On the first frame and when a surface comes into view, the [diffuse lighting filter](../src/experiments/shaders/svgfTemporal.wgsl) blends the current rays with the nearby receiver estimates. Under a broad sky, it gives more weight to current rays when several samples on the same surface agree. It keeps the usual receiver weight where samples are sparse or inconsistent and under a concentrated environment light. This uses the samples already available to the filter.
+
 ## Reproduce the checks
 
 Use Node 24. The ordinary `npm run check` needs no GPU. It includes simulation and frame pacing tests as well as package, type, asset and build checks. For the full run use a native WebGPU adapter and install the extra tools once.
