@@ -1311,7 +1311,8 @@ fn traceSingleLightShadow(
   origin: vec3<f32>,
   px: vec2<u32>,
   frame: u32,
-  isSSS: bool
+  isSSS: bool,
+  singleArea: bool
 ) -> f32 {
   // Keep the timed R2 sequence but distribute neighboring samples over
   // the rectangle. An odd determinant makes this mapping invertible
@@ -1335,58 +1336,58 @@ fn traceSingleLightShadow(
     if(qr_slabCast){occluderChanged=casterAt(worldPos,li);}
     else{occluderChanged=(casterMask(worldPos)&(1u<<li))!=0u;}
   }
-  // The native sun pass already integrates coverage around changing
-  // boundaries. A center sample on the half grid locates the transition.
-  if((qr_motionFast||qr_streamCenter) && (params.counts2.z&0x800000u)!=0u && occluderChanged && !isSSS &&
-     (params.counts2.z&1u)==0u && params.lights[li].posType.w>=0.5 &&
-     (li<2u || params.counts.x==3u)){
-    return traceSingleLightShadowSample(li,worldPos,worldNorm,geomNorm,origin,vec2f(0.0),false);
-  }
+  // Keep one traversal site across shadow estimators. Changing the
+  // taps changes the direction and count, never the blocker query.
+  let center=(qr_motionFast||qr_streamCenter) && (params.counts2.z&0x800000u)!=0u && occluderChanged && !isSSS &&
+     (params.counts2.z&1u)==0u && params.lights[li].posType.w>=.5 && (li<2u || params.counts.x==3u);
   let changing=recovering || occluderChanged || (editing && (params.lightMotion.x & (1u<<li))==0u);
-  if (qr_disk && changing && params.lights[li].colorInt.w>0.0 && params.lights[li].posType.w>=-0.5) {
-    let spin=pcgHash((li*151u)^qrScreenSeed);
-    let rotation=vec2f(vec2u(spin&65535u,spin>>16u))*(1.0/65536.0);
-    let phase=fract(rotation+f32(frame&1023u)*vec2f(0.754877666,0.569840291));
-    let p=vec2f(px&vec2u(63u));
-    var uv=fract(phase+vec2f(dot(p,vec2f(0.3125,0.5625)),dot(p,vec2f(0.625,0.1875)))+(uShadow-0.5)*0.094);
-    if(qr_mapDisk){uv=pairedDisk(px,frame,li,qrScreenSeed);}
-    let a=traceSingleLightShadowSample(li,worldPos,worldNorm,geomNorm,origin,uv,isSSS);
-    if(qr_soft){return a;}
-    let b=traceSingleLightShadowSample(li,worldPos,worldNorm,geomNorm,origin,fract(uv+vec2f(0.0,0.5)),isSSS);
-    // A probe result of 2 requests ordered transmission. Averaging it
-    // with an ordinary hit loses the request (and could yield vis > 1).
-    // Store both ternary outcomes as an exact half-float integer.
-    if(qr_visibilityPass && (a>1.5 || b>1.5)){return 4.0+3.0*a+b;}
-    if(qr_octet){
-      var total=a+b;
-      for(var k=1u;k<4u;k++){
-        let tap=fract(uv+vec2f(f32(k)*0.25,f32(k)*0.375));
-        total+=traceSingleLightShadowSample(li,worldPos,worldNorm,geomNorm,origin,tap,isSSS);
-        total+=traceSingleLightShadowSample(li,worldPos,worldNorm,geomNorm,origin,fract(tap+vec2f(0.0,0.5)),isSSS);
-      }
-      return total*0.125;
+  let disk=qr_disk && changing && params.lights[li].colorInt.w>0. && params.lights[li].posType.w>= -.5;
+  let dense=qr_highShadow && !center && !disk;
+  var count=select(1u,16u,dense);
+  var first=select(uShadow,vec2f(0.),center);
+  if(singleArea){
+    first=pixelR2Sample(px,frame,1u);
+    count=4u;
+  }else if(disk && !center){
+    count=select(select(select(2u,4u,qr_quad),8u,qr_octet),1u,qr_soft);
+    if(qr_mapDisk){first=pairedDisk(px,frame,li,qrScreenSeed);}
+    else{
+      let spin=pcgHash((li*151u)^qrScreenSeed);
+      let rotation=vec2f(vec2u(spin&65535u,spin>>16u))*(1.0/65536.0);
+      let turn=fract(rotation+f32(frame&1023u)*vec2f(0.754877666,0.569840291));
+      let p=vec2f(px&vec2u(63u));
+      first=fract(turn+vec2f(dot(p,vec2f(0.3125,0.5625)),dot(p,vec2f(0.625,0.1875)))+(uShadow-0.5)*0.094);
     }
-    if(!qr_quad){return (a+b)*0.5;}
-    let c=traceSingleLightShadowSample(li,worldPos,worldNorm,geomNorm,origin,fract(uv+vec2f(0.5,0.25)),isSSS);
-    let d=traceSingleLightShadowSample(li,worldPos,worldNorm,geomNorm,origin,fract(uv+vec2f(0.5,0.75)),isSSS);
-    return (a+b+c+d)*0.25;
   }
-  if (qr_highShadow) {
-    var total = 0.0;
-    for (var i=0u; i<16u; i++) {
-      let u = vec2f((f32(i)+uShadow.x)/16.0,fract(uShadow.y+f32(i)*0.618033989));
-      total += traceSingleLightShadowSample(li,worldPos,worldNorm,geomNorm,origin,u,isSSS);
+  var total=0.;
+  for(var i=0u;i<count;i++){
+    var tap=first;
+    if(singleArea){
+      let angle=first.x*TWO_PI;
+      tap=vec2f((f32(i)+first.y)*.25,fract((angle+f32(i)*2.39996323)*(1./TWO_PI)));
+    }else if(dense){
+      tap=vec2f((f32(i)+first.x)/16.,fract(first.y+f32(i)*.618033989));
+    }else if(i==1u){
+      tap=fract(first+vec2f(0.,.5));
+    }else if(qr_octet && i>=2u){
+      tap=fract(first+f32(i>>1u)*vec2f(.25,.375));
+      if((i&1u)!=0u){tap=fract(tap+vec2f(0.,.5));}
+    }else if(qr_quad && i>=2u){
+      tap=fract(first+vec2f(.5,select(.25,.75,i==3u)));
     }
-    return total/16.0;
+    let value=traceSingleLightShadowSample(li,worldPos,worldNorm,geomNorm,origin,tap,isSSS);
+    // Keep both ternary outcomes in an exact half-float integer so an
+    // opaque sample cannot hide a request for ordered glass transmission.
+    if(qr_visibilityPass && !singleArea && disk && i==1u && (total>1.5 || value>1.5)){
+      return 4.+3.*total+value;
+    }
+    total+=value;
   }
-  return traceSingleLightShadowSample(li, worldPos, worldNorm, geomNorm, origin, uShadow, isSSS);
+  return total/f32(count);
 }
 
-// Shared Section 1: Independent Per-Light RGB Shadow Channels + Adaptive Static/Moving Soft Shadows!
-//   - numLights == 0: (1, 1, 1)
-//   - numLights == 1: 1 crisp R2 blue-noise ray when lighting is static (SVGF averages 48 frames -> -75% shadow rays!);
-//                     automatically upgrades to 4-tap Golden-Angle Vogel disk while lights/gobos move (zero penumbra shimmer!)
-//   - numLights >= 2: even traces L0 -> R and weighted L2.. -> B (G = -1 sentinel); odd traces L1 -> G (R = -1, B = -1 sentinels)
+// Both parities evaluate the first two channels. The even group
+// handles the third light or the weighted tail of a larger set.
 fn evalAnalyticalShadowVisParity(
   casterBits:u32,
   worldPos: vec3<f32>,
@@ -1403,35 +1404,16 @@ fn evalAnalyticalShadowVisParity(
     return vec3<f32>(1.0);
   }
 
-  if (numLights == 1u) {
-    let isLightMoving = ((params.counts2.z >> 5u) & 1u) != 0u;
-    if (!isLightMoving || params.lights[0].posType.w >= -0.5 || (params.counts2.z & 1u) != 0u) {
-      let v1 = traceSingleLightShadow(casterBits,0u, worldPos, worldNorm, geomNorm, origin, px, frame, isSSS);
-      return vec3<f32>(v1);
-    }
-    // Moving light/gobo: 4-tap stratified Golden-Angle Vogel disk -> zero comb/strobe flicker during continuous glide!
-    let u0 = pixelR2Sample(px, frame, 1u);
-    let ang0 = u0.x * TWO_PI;
-    var visAcc = 0.0;
-    for (var st = 0u; st < 4u; st = st + 1u) {
-      let rV = (f32(st) + u0.y) * 0.25;
-      let aV = fract((ang0 + f32(st) * 2.39996323) * (1.0 / TWO_PI));
-      visAcc = visAcc + traceSingleLightShadowSample(0u, worldPos, worldNorm, geomNorm, origin, vec2<f32>(rV, aV), isSSS);
-    }
-    return vec3<f32>(visAcc * 0.25);
+  let moving=(params.counts2.z&32u)!=0u;
+  let singleArea=numLights==1u && moving && params.lights[0].posType.w< -.5 && (params.counts2.z&1u)==0u;
+  let count=select(min(numLights,2u),3u,isEven && numLights==3u);
+  var vis=vec3f(1.);
+  for(var li=0u;li<count;li++){
+    vis[li]=traceSingleLightShadow(casterBits,li,worldPos,worldNorm,geomNorm,origin,px,frame,isSSS,singleArea);
   }
-
-  // V52.4 Always trace both primary lights (L0 -> R, L1 -> G) on EVERY pixel (even & odd)!
-  // Eliminates 100% of checkerboard shadow reconstruction leaks & 1px bevel/molding dashing in all multi-light scenes!
-  let visR = traceSingleLightShadow(casterBits,0u, worldPos, worldNorm, geomNorm, origin, px, frame, isSSS);
-  let visG = traceSingleLightShadow(casterBits,1u, worldPos, worldNorm, geomNorm, origin, px, frame, isSSS);
-  if (!isEven) {
-    return vec3<f32>(visR, visG, select(1.0, -1.0, numLights >= 3u));
-  }
-
-  if (numLights == 3u) {
-    return vec3<f32>(visR, visG, traceSingleLightShadow(casterBits,2u, worldPos, worldNorm, geomNorm, origin, px, frame, isSSS));
-  }
+  if(numLights==1u){return vec3f(vis.x);}
+  if(!isEven){return vec3f(vis.xy,select(1.,-1.,numLights>=3u));}
+  if(numLights<=3u){return vis;}
   var visB = 1.0;
   if (numLights >= 3u) {
     var occVisSum = 0.0;
@@ -1474,7 +1456,7 @@ fn evalAnalyticalShadowVisParity(
     }
     visB = select(1.0, occVisSum / visWeightSum, visWeightSum > 1e-5);
   }
-  return vec3<f32>(visR, visG, visB);
+  return vec3f(vis.xy,visB);
 }
 
 // Shared Section 4: Zero-Barrier Generalized Cycles VNDF FIS GGX Specular
@@ -1917,7 +1899,31 @@ fn evalIndirectSpecular(
       if (gDotR < 0.03) {
         rDir = normalize(rDir + geomNorm * (0.04 - gDotR));
       }
-      let firstHit = traceClosestHit(origin, rDir, 0.001, 120.0);
+      // Trace the optional second reflector through the same interface
+      // walk. Keep the first geometric hit for motion and BRDF decisions.
+      var firstHit:HitInfo;
+      var path:GlassPath;
+      var metalPath:GlassPath;
+      var secondMetal=false;
+      var start=origin;
+      var ray=rDir;
+      var cone=roughness;
+      var remaining=glassBudget();
+      for(var bounce=0u;bounce<2u;bounce++){
+        let first=traceClosestHit(start,ray,select(.001,.0004,bounce!=0u),120.);
+        let salt=select(71u,211u,bounce!=0u)+sr*64u;
+        let segment=followSpecular(first,ray,cone,px,frame,salt,remaining);
+        if(bounce!=0u){metalPath=segment;secondMetal=true;break;}
+        firstHit=first;
+        path=segment;
+        let h=path.surface;
+        if(!allowSecondMetalBounce || !h.hit || path.remaining==0u ||
+            h.metalness<=.45 || dot(h.emissive,h.emissive)>.02){break;}
+        start=h.pos+h.geomNormal*.001;
+        ray=normalize(reflect(path.dir,h.normal));
+        cone=max(h.roughness,roughness);
+        remaining=path.remaining;
+      }
       // One importance-sampled ray tests visibility for the lobe. On a
       // miss, use all the environment samples. Local hits keep their
       // own geometry, transport and selection weight. Visibility is
@@ -1928,7 +1934,6 @@ fn evalIndirectSpecular(
         validDistCnt += 1.0;
         continue;
       }
-      let path = followSpecular(firstHit, rDir, roughness, px, frame, 71u + sr * 64u, glassBudget());
       let sHit = path.surface;
       // Keep reprojection attached to the first real surface (including a window).
       distAccum += select(40.0, firstHit.t, firstHit.hit);
@@ -1940,12 +1945,9 @@ fn evalIndirectSpecular(
           let sampledByNee = numEmi > 0u && roughness >= 0.28 && firstHit.transmission <= 0.05;
           specRad = select(hitEmi, vec3<f32>(0.0), sampledByNee);
         } else if (sHit.metalness > 0.45) {
-          let rDir2 = normalize(reflect(path.dir, sHit.normal));
           let hitMetAlbedo = sampleHitAlbedo(sHit);
           let metF = fresnelSchlick(max(dot(sHit.normal, -path.dir), 0.0), hitMetAlbedo);
-          if (allowSecondMetalBounce && path.remaining > 0u) {
-            let firstMetalHit = traceClosestHit(sHit.pos + sHit.geomNormal * 0.001, rDir2, 0.0004, 120.0);
-            let metalPath = followSpecular(firstMetalHit, rDir2, max(sHit.roughness, roughness), px, frame, 211u + sr * 64u, path.remaining);
+          if (secondMetal) {
             let sHit2 = metalPath.surface;
             var metReflRad = vec3<f32>(0.0);
             if (sHit2.hit) {
@@ -1961,6 +1963,7 @@ fn evalIndirectSpecular(
           } else {
             var metReflRad = vec3<f32>(0.0);
             if (params.tuning.w > 0.5 || params.tuning.z > 0.001) {
+              let rDir2 = normalize(reflect(path.dir, sHit.normal));
               // Attenuate 1-bounce metal-to-metal env fallback inside tight self-occluded crevices (mane curls/cavities)
               let selfBounceOcc = 0.28 + 0.72 * smoothstep(0.0, 0.35, sHit.t);
               metReflRad = evalEnvRadianceRough(rDir2, sunDir, max(roughness, sHit.roughness)) * selfBounceOcc;

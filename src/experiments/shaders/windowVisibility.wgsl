@@ -672,7 +672,8 @@ fn windowVisibility(@builtin(global_invocation_id) id:vec3u, @builtin(local_invo
           }
         }
         }
-        if(point && qr_pairPoint){
+        let paired=point && qr_pairPoint;
+        if(paired){
           // Trace opposing directions on alternating receivers. Preserve
           // transmission when either ray crosses a glass interface.
           let toLight=lamp.posType.xyz-p.xyz;
@@ -685,15 +686,7 @@ fn windowVisibility(@builtin(global_invocation_id) id:vec3u, @builtin(local_invo
             else{result[li]=-2.;}
             continue;
           }
-          let step=f32(c.x&1)*.25+.0625;
-          let first=glassLightAt(li,p.xyz,vec2f(.45,step));
-          let second=glassLightAt(li,p.xyz,vec2f(.45,step+.5));
-          let vis=(glassVisibility(origin,first,normal,gn).xyz+glassVisibility(origin,second,normal,gn).xyz)*.5;
-          if(count==1u){result=vec4f(vis,0.);}
-          else{result[li]=dot(vis,vec3f(.2126,.7152,.0722));}
-          continue;
-        }
-        if(point && lamp.colorInt.w>0.){
+        }else if(point && lamp.colorInt.w>0.){
           let ray=lamp.posType.xyz-p.xyz;
           let dist=max(length(ray),1e-6);
           let dir=ray/dist;
@@ -712,21 +705,22 @@ fn windowVisibility(@builtin(global_invocation_id) id:vec3u, @builtin(local_invo
             }
           }
         }
-        let taps=select(1u,select(2u,4u,qr_window4 || qr_velocityPath),params.lights[li].colorInt.w>0.0);
+        let taps=select(select(1u,select(2u,4u,qr_window4 || qr_velocityPath),params.lights[li].colorInt.w>0.0),2u,paired);
         var sum=vec3f(0.0);
         for(var k=0u;k<taps;k++){
           var u=vec2f(radius2,fract(phase+f32(k)/f32(taps)));
           // Interleave nine groups of two opposed pairs. The square
           // radius visits each of 18 area strata once per neighborhood.
           // Local sources and rectangles still use their original rule.
-          if(lamp.posType.w>=.5 && lamp.colorInt.w>0. && lamp.colorInt.w<.3 && taps==4u){
+          if(paired){u=vec2f(.45,f32(c.x&1)*.25+.0625+.5*f32(k));}
+          else if(lamp.posType.w>=.5 && lamp.colorInt.w>0. && lamp.colorInt.w<.3 && taps==4u){
             let q=u32(c.x)%3u+3u*(u32(c.y)%3u);
             let rank=9u*(k%2u)+(q*5u)%9u;
             let theta=(f32((rank*7u)%18u)+.5)/36.+select(0.,.5,k>=2u);
             u=vec2f((f32(rank)+.5)/18.,theta);
           }
           let ray=glassLightAt(li,p.xyz,u);
-          if(dot(normal,ray.dir)>0.001){
+          if(paired || dot(normal,ray.dir)>0.001){
             // Reuse the four directions to integrate the foreshortened
             // receiver. Opposite directions take opposite offsets and
             // each quarter of the pixel is visited once.

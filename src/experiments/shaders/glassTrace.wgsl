@@ -714,36 +714,37 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,@builtin(local_invocation_
     for (var li = 0u; li < count; li++) {
       if (probe[li] < 1.5) { continue; }
       let shadowTick=shadowFrame(frame);
-      if(qr_visibilityPass && probe[li]>=4.0){
-        let pair=u32(probe[li])-4u;
-        let uv=pairedDisk(px,shadowTick,li,qrScreenSeed);
-        var sum=vec3f(0.0);
-        for(var k=0u;k<2u;k++){
-          let outcome=select(pair/3u,pair%3u,k==1u);
-          if(outcome==2u){
-            let sample=fract(uv+vec2f(0.0,0.5*f32(k)));
-            sum+=glassVisibility(origin,glassLightAt(li,worldPos,sample),worldNorm,gn).rgb;
-          }else{sum+=vec3f(f32(outcome));}
-        }
-        if(numLights==1u){curDirect=vec4f(sum*0.5,curDirect.a);}
-        else{curDirect[li]=dot(sum*0.5,vec3f(0.2126,0.7152,0.0722));}
-        continue;
+      // Decode the same two ternary outcomes used by the primary pass.
+      // A single sample retains the original direct result unless it
+      // actually passed through glass. Both cases share one traversal.
+      let paired=qr_visibilityPass && probe[li]>=4.;
+      var sample=vec2f(0.);
+      var pair=0u;
+      if(paired){
+        pair=u32(probe[li])-4u;
+        sample=pairedDisk(px,shadowTick,li,qrScreenSeed);
+      }else{
+        let dim=li*2u+1u;
+        let stratified=qr_areaGuide && params.lights[li].posType.w< -.5;
+        let phase=pixelR2Sample(select(px,vec2u(qrScreenSeed,li),stratified),shadowTick,dim);
+        let uv=px.x*vec2u(1359u,1663u)+px.y*vec2u(362u,857u);
+        let point=vec2f(uv&vec2u(2047u))*(1./2048.);
+        sample=select(phase,fract(point+phase),stratified);
       }
-      // Continue the same shadow ray, including stratified rectangular lights.
-      let dim=li*2u+1u;
-      let stratified=qr_areaGuide && params.lights[li].posType.w< -0.5;
-      let phase=pixelR2Sample(select(px,vec2u(qrScreenSeed,li),stratified),shadowTick,dim);
-      let uv=px.x*vec2u(1359u,1663u)+px.y*vec2u(362u,857u);
-      let point=vec2f(uv&vec2u(2047u))*(1./2048.);
-      let uShadow=select(phase,fract(point+phase),stratified);
-      let light = glassLightAt(li, worldPos, uShadow);
-      let vis = glassVisibility(origin, light,worldNorm,gn);
-      if (vis.a > 0.5) {
-        if (numLights == 1u) {
-          curDirect = vec4<f32>(vis.rgb, curDirect.a);
-        } else {
-          curDirect[li] = dot(vis.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-        }
+      var sum=vec3f(0.);
+      var replace=paired;
+      for(var k=0u;k<select(1u,2u,paired);k++){
+        let outcome=select(pair/3u,pair%3u,k==1u);
+        if(paired && outcome!=2u){sum+=vec3f(f32(outcome));continue;}
+        let uv=select(sample,fract(sample+vec2f(0.,.5*f32(k))),paired);
+        let vis=glassVisibility(origin,glassLightAt(li,worldPos,uv),worldNorm,gn);
+        sum+=vis.rgb;
+        replace=replace || vis.a>.5;
+      }
+      if(replace){
+        let vis=sum*select(1.,.5,paired);
+        if(numLights==1u){curDirect=vec4f(vis,curDirect.a);}
+        else{curDirect[li]=dot(vis,vec3f(.2126,.7152,.0722));}
       }
     }
   }

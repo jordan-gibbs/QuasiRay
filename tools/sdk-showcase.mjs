@@ -7,7 +7,7 @@ import { measureReplay } from './measure-replay.mjs'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { PerspectiveCamera, Vector3 } from 'three/webgpu'
-import { QuasiRayRenderer } from '../dist-sdk/index.js'
+import {pathToFileURL} from 'node:url'
 import { gpuTarget } from './gpu-target.mjs'
 import assert from 'node:assert/strict'
 import {createCanvas,ImageData} from '@napi-rs/canvas'
@@ -68,6 +68,9 @@ const single=mixed||lights
 const pace=process.argv.includes('--pace')
 const pollBackoff=process.argv.includes('--poll-backoff')
 const profile=process.argv.includes('--profile')
+const startup=process.argv.includes('--startup')
+const reference=startup&&process.env.QUASIRAY_REFERENCE
+const {QuasiRayRenderer}=await import(reference?pathToFileURL(reference).href:'../dist-sdk/index.js')
 const frames=Number(process.env.REPLAY_FRAMES??(single?360:180))
 assert(Number.isSafeInteger(frames)&&frames>=30&&frames<=1800)
 function capture(gpu,pixels,name){
@@ -124,6 +127,9 @@ async function run(){
         gi.notifyLightChanged()
         await gpu.renderFrame(gi)
         const firstFrameMs=Math.round(performance.now()-beginInit)
+        // Read after the first queue drain. A warm image alone could hide
+        // a different first-frame grid, exposure or missing scene light.
+        const initial=startup?capture(gpu,await gpu.pixels(),name+'-first'):undefined
         for(let i=1;i<6;i++)await gpu.renderFrame(gi)
         const prepMs=Math.round(performance.now()-start)
         const first=capture(gpu,await gpu.pixels(),name+'-opening')
@@ -133,6 +139,11 @@ async function run(){
         assert.equal(grid.displayW,width);assert.equal(grid.displayH,height)
         assert.equal(grid.renderW,width);assert.equal(grid.renderH,height)
         assert.equal(grid.traceW,640);assert.equal(grid.traceH,360)
+        if(startup){
+          console.log(JSON.stringify({name,arch,grid,initMs,firstFrameMs,initial,sixth:first}))
+          assert.deepEqual(gpu.errors,[])
+          continue
+        }
         const arm=camera.position.clone().sub(target)
         const move=mixed?courtMotion(world,camera,target):null
         const poses=single?[mixed?'mixed':'lights']:studio?['key','lights']:['orbit','lights']

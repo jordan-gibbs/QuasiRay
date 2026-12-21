@@ -1066,6 +1066,25 @@ export class LabPipelines {
     }
   }
 
+  // A light changes Three's material program even with shadow maps off.
+  // Compile and draw with exactly the same light-free G-buffer layout.
+  private renderGeometry(scene: THREE.Scene, camera: THREE.PerspectiveCamera): void {
+    const lights=this.geometryLights,masks=this.geometryMasks;
+    let count=0;
+    try{
+      scene.traverseVisible(obj=>{
+        if(!(obj as THREE.Light).isLight)return;
+        lights[count]=obj;
+        masks[count++]=obj.layers.mask;
+        obj.layers.mask=0;
+      });
+      this.renderer.render(scene,camera);
+    }finally{
+      for(let i=0;i<count;i++)lights[i].layers.mask=masks[i];
+      lights.length=0;
+    }
+  }
+
   /** Warm Three's material variants on the real MRT without advancing lighting,
    * jitter, or reconstruction history. Skip scenes with render side effects. */
   public primeMaterials(scene: THREE.Scene, camera: THREE.PerspectiveCamera): void {
@@ -1093,7 +1112,7 @@ export class LabPipelines {
       if (this.hybridContextNode) (renderer as any).contextNode = this.hybridContextNode;
       renderer.setMRT(this.hybridGbufferMRT);
       renderer.setRenderTarget(this.hybridGbufferRT);
-      renderer.render(scene, new THREE.PerspectiveCamera().copy(camera, false));
+      this.renderGeometry(scene, new THREE.PerspectiveCamera().copy(camera, false));
     } finally {
       (renderer as any).contextNode = context;
       renderer.setMRT(mrt);
@@ -1418,25 +1437,9 @@ export class LabPipelines {
       this.renderer.setMRT(this.hybridGbufferMRT);
       this.renderer.setRenderTarget(this.hybridGbufferRT);
       this.renderer.clear();
-    const renderGeometry=()=>{
-      const lights=this.geometryLights,masks=this.geometryMasks;
-      let count=0;
-      try{
-        sceneHandle.scene.traverseVisible(obj=>{
-          if(!(obj as THREE.Light).isLight)return;
-          lights[count]=obj;
-          masks[count++]=obj.layers.mask;
-          obj.layers.mask=0;
-        });
-        this.renderer.render(sceneHandle.scene,camera);
-      }finally{
-        for(let i=0;i<count;i++)lights[i].layers.mask=masks[i];
-        lights.length=0;
-      }
-    };
     hybridEngine.overlayColor=undefined;
     if(!hybridEngine.hasForwardAlpha){
-      renderGeometry();
+      this.renderGeometry(sceneHandle.scene,camera);
     }else{
       const scene=sceneHandle.scene,r=this.renderer,base=this.hybridGbufferRT;
       const transparent=new Set<THREE.Material>(),opaque=new Set<THREE.Material>();
@@ -1450,7 +1453,7 @@ export class LabPipelines {
       const auto=r.autoClear,background=scene.background;
       try{
         for(const m of transparent)m.visible=false;
-        renderGeometry();
+        this.renderGeometry(scene,camera);
         if(transparent.size){
           for(const m of transparent)m.visible=true;
           for(const m of opaque)m.visible=false;

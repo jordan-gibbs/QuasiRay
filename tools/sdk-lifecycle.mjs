@@ -67,7 +67,7 @@ function checkPreparedMaterials(gi, allMaterials) {
 }
 
 async function exercise(gpu, lighting) {
-  const {scene,camera,model,dispose} = fixture('clear-glass')
+  const {scene,camera,model,source,dispose} = fixture('clear-glass')
   const background = scene.background = new Color(0x242526)
   const renderer = gpu.newRenderer()
   const gi = new QuasiRayRenderer(renderer,scene,camera,{
@@ -81,15 +81,32 @@ async function exercise(gpu, lighting) {
     }
   }
   try {
-    await Promise.all([gi.init(),gi.init()])
-    assert.equal(gi.getStats().qualityMode,'auto')
-    // Starting on legacy TAA and switching as the upscaler finishes
-    // invalidates lighting history even when the camera never moved.
-    if(gi.engine.temporalUpscaler){
-      assert(gi.engine.isTemporalUpscalerReady(),lighting+' upscaler still compiling after init')
+    // Warmup must compile the same light-free G-buffer variant as a
+    // real frame. The application's layer selection must survive both.
+    source.layers.enable(6)
+    const masks=[]
+    const layer=source.layers.mask
+    const render=renderer.render
+    if(lighting==='dynamic'){
+      renderer.render=function(object,...args){
+        if(object===scene && this.getMRT())masks.push(source.layers.mask)
+        return render.call(this,object,...args)
+      }
     }
-    if(lighting==='dynamic')checkPreparedMaterials(gi,false)
-    await draw(1)
+    try {
+      await Promise.all([gi.init(),gi.init()])
+      assert.equal(source.layers.mask,layer)
+      assert.equal(gi.getStats().qualityMode,'auto')
+      // Starting on legacy TAA and switching as the upscaler finishes
+      // invalidates lighting history even when the camera never moved.
+      if(gi.engine.temporalUpscaler){
+        assert(gi.engine.isTemporalUpscalerReady(),lighting+' upscaler still compiling after init')
+      }
+      if(lighting==='dynamic')checkPreparedMaterials(gi,false)
+      await draw(1)
+      assert.equal(source.layers.mask,layer)
+      if(lighting==='dynamic')assert.deepEqual(masks,[0,0],'Geometry warmup differed from first draw')
+    } finally {renderer.render=render}
     const {renderW,renderH}=gi.getStats().resolution
     await draw(3)
     const grid=gi.getStats().resolution
