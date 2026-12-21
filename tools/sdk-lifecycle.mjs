@@ -1,6 +1,6 @@
 // Test the SDK as an app would use it, including changes on a live renderer.
 import assert from 'node:assert/strict'
-import { Color, PointLight } from 'three/webgpu'
+import { Color, DataUtils, PointLight } from 'three/webgpu'
 import { QuasiRayRenderer, setLightSphere } from '../dist-sdk/index.js'
 import { gpuTarget } from './gpu-target.mjs'
 import { fixture } from './lighting-fixtures.mjs'
@@ -8,6 +8,50 @@ import { fixture } from './lighting-fixtures.mjs'
 const modes = ['dlaa','tsr-fine','tsr-quality','tsr-balanced','tsr-perf','legacy-taa','off']
 const sizes = [[641,359],[273,487],[319,181],[192,192],[517,225],[257,365],[640,360]]
 const curves = ['preview','aces','agx','agx-neutral']
+// A fixed UV margin used to throw away the outer column of history
+// above 500 samples per axis. Check all four edges at actual texel centers.
+// The camera sees only the flat wall, including at the edges.
+async function checkBorderHistory(gpu,gi,renderer,camera,draw) {
+  const device=gpu.device
+  gi.setQuality('ultra')
+  gi.setDof(0)
+  gi.settings.upscaleMode='dlaa'
+  camera.position.set(0,3.2,2)
+  camera.lookAt(0,3.2,-2)
+  const data=device.createBuffer({size:24,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST})
+  try {
+    for(const [w,h] of [[1537,192],[192,1537]]){
+      gpu.resize(w,h)
+      renderer.setSize(w,h,false)
+      camera.aspect=w/h
+      camera.fov=20/Math.max(1,camera.aspect)
+      camera.updateProjectionMatrix()
+      gi.setSize(w,h)
+      await gi.prepareScene()
+      gi.resetHistory()
+      await draw(8)
+      const {traceW,traceH}=gi.getStats().resolution
+      assert(Math.max(traceW,traceH)>500)
+      const engine=gi.engine
+      const texture=engine.momentsPair[engine.tempPing]
+      assert.equal(texture.format,'rgba16float')
+      const cmd=device.createCommandEncoder()
+      const midX=traceW>>1,midY=traceH>>1
+      const probes=w>h?[[0,midY],[midX,midY],[traceW-1,midY]]:[[midX,0],[midX,midY],[midX,traceH-1]]
+      for(const [i,[x,y]] of probes.entries()){
+        cmd.copyTextureToBuffer({texture,origin:[x,y,0]},{buffer:data,offset:i*8},[1,1,1])
+      }
+      device.queue.submit([cmd.finish()])
+      await data.mapAsync(GPUMapMode.READ)
+      const words=new Uint16Array(data.getMappedRange())
+      const ages=probes.map((_,i)=>DataUtils.fromHalfFloat(words[4*i+2]))
+      data.unmap()
+      assert(ages.every(age=>Number.isFinite(age)&&age>1),
+        'Lost surface history on '+traceW+' × '+traceH+' grid. Edge, center, edge ages were '+ages.join(', '))
+    }
+  } finally {data.destroy()}
+}
+
 async function exercise(gpu, lighting) {
   const {scene,camera,model,dispose} = fixture('clear-glass')
   const background = scene.background = new Color(0x242526)
@@ -104,6 +148,7 @@ async function exercise(gpu, lighting) {
         camera.clearViewOffset()
       }
     }
+    if(lighting==='dynamic')await checkBorderHistory(gpu,gi,renderer,camera,draw)
     console.log('Passed',lighting,count,'frames')
   } finally {
     gi.dispose()

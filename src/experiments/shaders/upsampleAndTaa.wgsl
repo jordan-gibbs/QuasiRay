@@ -2158,7 +2158,7 @@ fn main(
       let motionPx = length(motionUV * vec2<f32>(f32(fullW), f32(fullH)));
       moveT = smoothstep(0.12, 2.2, motionPx);
 
-      if (prevUV.x > 0.001 && prevUV.x < 0.999 && prevUV.y > 0.001 && prevUV.y < 0.999) {
+      if (historyOnScreen(prevUV)) {
         // V12/V20 Zero-Pulse Per-Object Rigid-Body TAA History Lookup:
         let tap1Col = textureLoad(taaHistTex, px, 0).rgb;
         let histCol = select(

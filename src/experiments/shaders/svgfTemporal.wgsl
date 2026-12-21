@@ -745,7 +745,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       let scale = min(1.0, curClip.w / prevClip.w);
       areaRatio = scale * scale;
 
-      if (prevUV.x > 0.001 && prevUV.x < 0.999 && prevUV.y > 0.001 && prevUV.y < 0.999) {
+      if (historyOnScreen(prevUV)) {
         var tap1Dir = vec3<f32>(0.0);
         var tap1Ind = vec3<f32>(0.0);
         var tap1Spec = vec3<f32>(0.0);
@@ -1309,7 +1309,7 @@ curIndirect*=1.+freshWeight*sgGate*clamp(sgY1,-.076,.076);
         let prevVirtUV = vec2<f32>(prevVirtNdc.x * 0.5 + 0.5, 0.5 - prevVirtNdc.y * 0.5);
         let virtMotionUV = prevVirtUV - curVirtUV;
         let prevSpecUV = centerUV + virtMotionUV;
-        if (prevSpecUV.x > 0.001 && prevSpecUV.x < 0.999 && prevSpecUV.y > 0.001 && prevSpecUV.y < 0.999) {
+        if (historyOnScreen(prevSpecUV)) {
           let spF = prevSpecUV * vec2<f32>(f32(traceW), f32(traceH)) - vec2<f32>(0.5);
           let sp0 = vec2<i32>(floor(spF));
           let sFrac = clamp(spF - vec2<f32>(sp0), vec2<f32>(0.0), vec2<f32>(1.0));
