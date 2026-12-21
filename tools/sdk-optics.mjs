@@ -37,8 +37,13 @@ async function replay(gpu,renderer,forceFresh) {
       gi.settings.maxPathBounces=12
       gi.settings.hdriExposure=.27
       const engine=gi.engine
+      const radius=f.source.userData.shadowRadius
       for(let frame=0;frame<62;frame++){
         f.emitters[0]?.position.set(Math.sin(frame*.17)*1.34,1.4+.32*Math.cos(frame*.3),1.12)
+        // Cross the disk width threshold with the camera and surfaces fixed.
+        // A radius edit invalidates visibility but leaves glass hits intact.
+        if(frame===4)f.source.userData.shadowRadius=.009
+        if(frame===6)f.source.userData.shadowRadius=radius
         if(frame>8 && frame<=17){
           f.source.position.x+=.41
           f.source.lookAt(0,0,0)
@@ -55,6 +60,11 @@ async function replay(gpu,renderer,forceFresh) {
         if(frame===48)f.source.intensity=0
         if(frame===52)f.source.intensity=1.4
         if(frame===56)gi.resetHistory()
+        // Exercise both packed per-light response and single-source RGB.
+        // Leave the sun unchanged across the channel layout switches.
+        if(frame===57 || frame===60){
+          for(const lamp of f.emitters)lamp.visible=frame===60
+        }
         gi.notifyLightGliding()
         // Force an ordinary BVH walk for the reference, with identical WGSL.
         if(forceFresh)engine.opticalValid=false
@@ -65,9 +75,9 @@ async function replay(gpu,renderer,forceFresh) {
         if(replay)replayed++
         if(forceFresh || name==='plaster' || [0,20,23,27,28,29,30,34,38,41,45,56].includes(frame)){
           assert(!replay,'Stale surface path on '+label)
-        }else if(frame===8 || frame===11 || frame===61){
+        }else if([4,5,6,8,11,61].includes(frame)){
           assert(replay,'No path reuse on '+label)
-          assert.equal(!!(flags&16384),frame!==11,'Unexpected sun visibility reuse on '+label)
+          assert.equal(!!(flags&16384),![4,6,11].includes(frame),'Unexpected sun visibility reuse on '+label)
         }
         const pixels=await gpu.pixels()
         hashes.push(createHash('sha256').update(pixels).digest('hex'))

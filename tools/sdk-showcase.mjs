@@ -1,6 +1,7 @@
 // Verify the actual two showcase scenes using the packaged SDK and no
 // presentation clock. Time a steady-state queue with at most 2 frames
 // in flight. Capture the first, moving and held images outside timing.
+import { courtMotion } from './court-motion.mjs'
 import { scenes } from './load-showcase.mjs'
 import { PerformanceObserver } from 'node:perf_hooks'
 import { mkdirSync, writeFileSync } from 'node:fs'
@@ -61,10 +62,13 @@ const width=1920,height=1080
 // Dawn is busy to test whether rapid Node fence polling affects throughput.
 // Both runs require real queue completion and record every frame, even stalls.
 const daylight=process.argv.includes('--daylight')
+const mixed=process.argv.includes('--mixed'),lights=process.argv.includes('--lights')
+assert(Number(daylight)+Number(mixed)+Number(lights)<=1,'Choose only one replay mode')
+const single=mixed||lights
 const pace=process.argv.includes('--pace')
 const profile=process.argv.includes('--profile')
 const signal=new Int32Array(new SharedArrayBuffer(4))
-const frames=Number(process.env.REPLAY_FRAMES??180)
+const frames=Number(process.env.REPLAY_FRAMES??(single?360:180))
 assert(Number.isSafeInteger(frames)&&frames>=30&&frames<=1800)
 const quant=(a,p)=>+a[Math.ceil(a.length*p)-1].toFixed(3)
 function summary(a){
@@ -130,7 +134,7 @@ async function run(){
   const arch=gpu.adapter
   const up=new Vector3(0,1,0)
   try{
-    for(const studio of daylight?[false]:[false,true]){
+    for(const studio of (daylight||single)?[false]:[false,true]){
       const name=studio?'studio':daylight?'daylight':'court'
       const start=performance.now()
       const world=studio?await scanStudio(s.setupStudio):s.makeCourt()
@@ -173,8 +177,10 @@ async function run(){
         assert.equal(grid.renderW,width);assert.equal(grid.renderH,height)
         assert.equal(grid.traceW,640);assert.equal(grid.traceH,360)
         const arm=camera.position.clone().sub(target)
-        for(const pose of (studio?['key','lights']:['orbit','lights'])){
-          if(pose==='lights'){
+        const move=mixed?courtMotion(world,camera,target):null
+        const poses=single?[mixed?'mixed':'lights']:studio?['key','lights']:['orbit','lights']
+        for(const pose of poses){
+          if(pose==='lights' && !single){
             if(studio){
               s.lightStudio(world,-50,.105,0xfffaff)
               gi.settings.hdriExposure=.165
@@ -182,7 +188,8 @@ async function run(){
             }else s.seedCourt(balls,camera,target)
             gi.notifyLightChanged()
           }
-          for(let i=0;i<20;i++)await gpu.renderFrame(gi)
+          // Single-leg modes share the browser's opening trio and 30 warmup frames.
+          for(let i=0;i<(single?24:20);i++)await gpu.renderFrame(gi)
           const ms=[],stalls=[],spans=[]
           const timer=profile?gi.engine.profiler:null
           if(timer)assert(timer.supported,'Profiling requires GPU timestamp queries')
@@ -195,6 +202,7 @@ async function run(){
           let last=null,rest=1
           for(let i=0;i<frames;i++){
             const begin=performance.now()
+            if(move)move(i,frames)
             if(pose==='orbit'){
               const angle=.42*(.5-.5*Math.cos(Math.PI*i/(frames-1)))
               camera.position.copy(arm).applyAxisAngle(up,-angle).add(target)

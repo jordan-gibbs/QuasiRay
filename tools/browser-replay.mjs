@@ -1,6 +1,7 @@
 // Development-only browser test. Fixed output and trace grids, no image
 // readbacks, and the same bounded requestAnimationFrame loop as the viewer.
 import { PerspectiveCamera,Vector3,WebGPURenderer } from 'three/webgpu'
+import { courtMotion } from './court-motion.mjs'
 import { QuasiRayRenderer } from '../src/sdk/index'
 import { makeCourt, Space, LightBalls, fitView, openingView, seedCourt, skyMap,
   duskExposure, FrameQueue, visibleFrames } from './showcase-scenes'
@@ -21,7 +22,7 @@ async function run(){
   fitView(camera,width/height)
   openingView(camera,target)
   seedCourt(balls,camera,target)
-  const arm=camera.position.clone().sub(target),up=new Vector3(0,1,0)
+  const move=courtMotion(world,camera,target)
   const roots=[...world.objects.values()]
   if(rigid)roots.push(world.shell)
   const gi=new QuasiRayRenderer(renderer,world.scene,camera,{
@@ -36,8 +37,6 @@ async function run(){
   const total=360,warmup=30,times=[]
   let dropped=0,broken=false,frame=0,ready=0
   const reject=e=>{broken=true;fail(e)}
-  const glass=world.objects.get(8),column=world.objects.get(4)
-  const rest=glass.position.clone(),columnRest=column.position.clone()
   const stats=()=>{
     const s=gi.getStats()
     const {displayW,displayH,traceW,traceH}=s.resolution
@@ -62,13 +61,7 @@ async function run(){
       const i=frame-warmup
       if(i>=0){
         times.push(now)
-        if(!lights){
-          const u=i/(total-1),angle=u*Math.PI*2
-          camera.position.copy(arm).applyAxisAngle(up,-.19*(1-Math.cos(angle))).add(target)
-          camera.lookAt(target)
-          glass.position.z=rest.z+.42*Math.sin(angle*2)
-          column.position.x=columnRest.x+.65*Math.sin(angle)
-        }
+        if(!lights)move(i,total)
         balls.advance(.5/60)
         gi.notifyLightGliding()
         if(i%90===0)display([...stats(),(lights?'Three bouncing lights':'Moving camera, glass, column and three lights')+' · '+i+' / '+total])

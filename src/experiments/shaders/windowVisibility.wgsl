@@ -100,49 +100,61 @@ fn lensFootprint(c:vec2i,wp:vec4f,n:vec3f,g:vec3f,mat:vec4f,key:f32,cosV:f32)->L
 }
 
 // A directory entry for every 8x8 tile precedes a compact pool. Only
-// transmissive tiles reserve slots. The first six intersections and the
-// sun visibility of the three endpoints fit in seven vec4s per lane.
-// A full pool or a longer path always falls back to the normal BVH walk.
+// glass or sun boundary tiles reserve storage, in blocks of 64 vec4s.
+// A glass tile stores four intersections plus three endpoint visibilities.
+// A receiver tile needs one block. Exhaustion falls back to live rays.
 struct OpticalPool {
   tiles:atomic<u32>,
   entries:array<vec4u>,
 };
 @group(0) @binding(25) var<storage,read_write> opticalPool:OpticalPool;
 var<workgroup> needsTile:atomic<u32>;
-var<workgroup> assignedTile:u32;
+var<workgroup> assignedTile:vec2u;
+var<private> receiverSlot:u32;
 var<private> opticalSlot:u32;
 var<private> opticalNext:u32;
-const opticalDepth=6u;
+// Spend the shared budget on the first four intersections of more
+// pixels. This limits storage only, never the number of traced bounces.
+const opticalDepth=4u;
 const opticalStride=opticalDepth+1u;
 var<private> opticalSun:vec4u;
 var<private> opticalBranch:u32;
 
-fn prepareOptics(id:vec2u,lane:u32){
+fn prepareOptics(id:vec2u,lane:u32,transmissive:bool,receiver:bool){
   // The mode is uniform. All lanes, including padding, reach both
   // barriers in capture mode. A replay never allocates or synchronizes.
   let mode=(params.lightMotion.x>>12u)&3u;
   if(mode==0u){return;}
   let dims=(params.dims.zw+7u)/8u;
   let tile=id.x/8u+(id.y/8u)*dims.x;
-  var slot=0u;
+  var slot=vec2u(0u);
   if(mode==1u){
-    if(all(id<params.dims.zw) && textureLoad(matExtraTex,vec2i(id),0).x>.05){
-      atomicStore(&needsTile,1u);
+    if(transmissive){
+      atomicOr(&needsTile,1u);
+    }else if(receiver){
+      atomicOr(&needsTile,2u);
     }
     workgroupBarrier();
     if(lane==0u){
-      if(atomicLoad(&needsTile)!=0u){
-        let first=dims.x*dims.y+atomicAdd(&opticalPool.tiles,1u)*64u*opticalStride;
-        if(first+64u*opticalStride<=arrayLength(&opticalPool.entries)){assignedTile=first;}
+      let needs=atomicLoad(&needsTile);
+      if(needs!=0u){
+        let glass=(needs&1u)*opticalStride;
+        let blocks=glass+(needs>>1u);
+        let first=dims.x*dims.y+atomicAdd(&opticalPool.tiles,blocks)*64u;
+        let after=first+64u*glass;
+        let end=arrayLength(&opticalPool.entries);
+        if(glass!=0u && after<=end){assignedTile.x=first;}
+        if(blocks>glass && after+64u<=end){assignedTile.y=after;}
       }
-      opticalPool.entries[tile]=vec4u(assignedTile);
+      opticalPool.entries[tile]=vec4u(assignedTile,0u,0u);
     }
     workgroupBarrier();
     slot=assignedTile;
   }else{
-    slot=opticalPool.entries[tile].x;
+    slot=opticalPool.entries[tile].xy;
   }
-  opticalSlot=select(0u,slot+lane,slot!=0u);
+  opticalSlot=select(0u,slot.x+lane,slot.x!=0u);
+  receiverSlot=select(0u,slot.y+lane,slot.y!=0u);
 }
 
 fn traceOpticalHit(p:vec3f,d:vec3f,t:f32,media:GlassMedia)->HitInfo{
@@ -572,13 +584,21 @@ fn sunTransitions(c:vec2i)->u32 {
 @compute @workgroup_size(8,8)
 fn windowVisibility(@builtin(global_invocation_id) id:vec3u, @builtin(local_invocation_index) laneIndex:u32){
   traversalLane = laneIndex;
-  prepareOptics(id.xy,laneIndex);
-  if(any(id.xy>=params.dims.zw)){return;}
   let c=vec2i(id.xy);
+  let valid=all(id.xy<params.dims.zw);
+  var guided=0u;
+  var m=vec4f(0.);
+  if(valid){
+    m=textureLoad(matExtraTex,c,0);
+    if(abs(m.r)<=.05){guided=sunTransitions(c);}
+  }
+  let bits=guided&7u;
+  let solar=bits==select(1u,7u,params.counts.x==1u) && params.lights[0].posType.w>=.5;
+  prepareOptics(id.xy,laneIndex,m.r>.05,solar);
+  if(!valid){return;}
   var result=vec4f(-1.0,-1.0,-1.0,0.0);
 
   let detail=f32(params.lightMotion.w>>16u)/65535.;
-  let m=textureLoad(matExtraTex,c,0);
   if(m.r>.05 && detail>0.){
     let n=textureLoad(worldNormTex,c,0);
     let p=textureLoad(worldPosTex,c,0);
@@ -592,9 +612,22 @@ fn windowVisibility(@builtin(global_invocation_id) id:vec3u, @builtin(local_invo
   }
   var integrated=false;
   var projected=0u;
-  let guided=sunTransitions(c);
-  let bits=guided&7u;
-  if(bits!=0u && abs(textureLoad(matExtraTex,c,0).r)<=0.05){
+  var key=0u;
+  if(receiverSlot!=0u && solar){
+    // The low-resolution guide can change even with a fixed sun. Include
+    // its two decisions (projection and footprint), the channel layout,
+    // caustic suppression and grid spacing. Never reuse a local light.
+    key=guided | (params.lightMotion.w&256u) | (params.counts.w<<9u);
+    if(params.lights[0].colorInt.w>=.016 && steepGuide(c)){key|=16u;}
+    if((params.lightMotion.x&16384u)!=0u){
+      let cached=opticalPool.entries[receiverSlot];
+      if((cached.w>>10u)==key){
+        textureStore(rawDirectOut,c,vec4f(bitcast<vec3f>(cached.xyz),f32(cached.w&1023u)));
+        return;
+      }
+    }
+  }
+  if(bits!=0u){
     let p=textureLoad(worldPosTex,c,0);
     let gn=textureLoad(geomNormTex,c,0).xyz;
     let wn=textureLoad(worldNormTex,c,0).xyz;
@@ -638,16 +671,7 @@ fn windowVisibility(@builtin(global_invocation_id) id:vec3u, @builtin(local_invo
       if((guided&8u)==0u){
       let longSpan=dot(stride,stride)>0.;
       let wide=radius>=.016;
-      var steep=false;
-      if(wide && longSpan){
-        let q=c/i32(params.counts.w);
-        let hi=vec2i(params.dims.xy)-1;
-        let a=textureLoad(rawDirectIn,clamp(q-vec2i(1,1),vec2i(0),hi),0).r;
-        let b=textureLoad(rawDirectIn,clamp(q-vec2i(1,-1),vec2i(0),hi),0).r;
-        let d=textureLoad(rawDirectIn,clamp(q+vec2i(1,1),vec2i(0),hi),0).r;
-        let e=textureLoad(rawDirectIn,clamp(q+vec2i(1,-1),vec2i(0),hi),0).r;
-        steep=max(abs(d-a),abs(e-b))>.53;
-      }
+      let steep=wide && longSpan && steepGuide(c);
       let steps=select(1,select(4,2,wide),longSpan && (!wide || steep));
       // Smaller angular radii require finer silhouette resolution.
       // The area of the projected disk grows quadratically with radius.
@@ -749,7 +773,22 @@ fn windowVisibility(@builtin(global_invocation_id) id:vec3u, @builtin(local_invo
       result.w=64.*f32(projected)+select(0.,32.,integrated)+f32(bits)*2.0+select(0.0,16.0,qr_velocityPath);
     }
   }
+  if(receiverSlot!=0u){
+    // Clear the key even on inactive lanes, including the first frame
+    // after a sun edit. Preserve visibility at full float precision.
+    opticalPool.entries[receiverSlot]=vec4u(bitcast<vec3u>(result.xyz),u32(result.w)|(key<<10u));
+  }
   textureStore(rawDirectOut,c,result);
+}
+
+fn steepGuide(c:vec2i)->bool{
+  let q=c/i32(params.counts.w);
+  let hi=vec2i(params.dims.xy)-1;
+  let a=textureLoad(rawDirectIn,clamp(q-vec2i(1,1),vec2i(0),hi),0).r;
+  let b=textureLoad(rawDirectIn,clamp(q-vec2i(1,-1),vec2i(0),hi),0).r;
+  let d=textureLoad(rawDirectIn,clamp(q+vec2i(1,1),vec2i(0),hi),0).r;
+  let e=textureLoad(rawDirectIn,clamp(q+vec2i(1,-1),vec2i(0),hi),0).r;
+  return max(abs(d-a),abs(e-b))>.53;
 }
 
 fn receiverSpan(c:vec2i,p:vec3f,n:vec3f,gn:vec3f,axis:vec3f)->vec3f {
