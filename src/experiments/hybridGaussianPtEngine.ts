@@ -1440,16 +1440,20 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     ].map(pass => pass?.prepare()));
   }
 
-  /** Called after upload, concurrently with common passes and raster warmup. */
+  /** Wait for reconstruction and any material variants selected by a dynamic upload. */
   public async prepareScenePipelines(mode: UpscaleMode, allMaterials = false): Promise<void> {
-    if (!this.weave) return;
+    // setSize starts reconstruction separately from the common pipelines.
+    // If it finishes after the first draw, the fallback grid and jitter
+    // change mid-frame sequence and invalidate the accumulated history.
+    const reconstruction = mode === 'legacy-taa' || mode === 'off' || !this.temporalUpscaler
+      ? this.legacyTaa.prepare() : this.upscalerPreparation;
+    if (!this.weave) return reconstruction;
     const traces = allMaterials ? [...this.traceOpaque, ...this.traceFull] : this.tracePair();
     await Promise.all([
       ...traces.map(pass => pass.prepare()),
       allMaterials || this.hasTransmissive ? this.glass.prepare() : undefined,
       this.prepareMaterialPasses(allMaterials),
-      mode === 'legacy-taa' || mode === 'off' || !this.temporalUpscaler
-        ? this.legacyTaa.prepare() : this.upscalerPreparation,
+      reconstruction,
     ]);
   }
 

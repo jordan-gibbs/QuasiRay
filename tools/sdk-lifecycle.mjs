@@ -83,8 +83,17 @@ async function exercise(gpu, lighting) {
   try {
     await Promise.all([gi.init(),gi.init()])
     assert.equal(gi.getStats().qualityMode,'auto')
+    // Starting on legacy TAA and switching as the upscaler finishes
+    // invalidates lighting history even when the camera never moved.
+    if(gi.engine.temporalUpscaler){
+      assert(gi.engine.isTemporalUpscalerReady(),lighting+' upscaler still compiling after init')
+    }
     if(lighting==='dynamic')checkPreparedMaterials(gi,false)
-    await draw(4)
+    await draw(1)
+    const {renderW,renderH}=gi.getStats().resolution
+    await draw(3)
+    const grid=gi.getStats().resolution
+    assert.deepEqual([grid.renderW,grid.renderH],[renderW,renderH],lighting+' grid changed during startup')
     if(lighting==='dynamic')checkPreparedMaterials(gi,false)
     const preload = gi.prepareScene({allMaterials:true})
     await Promise.all([preload,gi.prepareScene(),draw(2)])

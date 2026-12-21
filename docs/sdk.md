@@ -55,7 +55,7 @@ await gi.init();
 renderer.setAnimationLoop(() => gi.render());
 ```
 
-Check `navigator.gpu` and handle a rejected `init()` in a production app. Initialization starts the Three.js renderer, compiles the compute pipelines, builds the scene acceleration structures and uploads the surface samples. QuasiRay draws the whole frame. Call `gi.render()` once per animation frame, after controls and object updates. A second call to `renderer.render(scene, camera)` would overwrite that result.
+Check `navigator.gpu` and handle a rejected `init()` in a production app. Initialization starts the Three.js renderer, compiles the compute pipelines, builds the scene acceleration structures and uploads the surface samples. When temporal upscaling is supported and enabled, initialization also waits for its pipelines so the opening frame uses the requested render grid. QuasiRay draws the whole frame. Call `gi.render()` once per animation frame, after controls and object updates. A second call to `renderer.render(scene, camera)` would overwrite that result.
 
 For the full example with orbit controls, resizing and disposal, see [examples/basic/main.ts](https://github.com/jordan-gibbs/QuasiRay/blob/main/examples/basic/main.ts). Its relative import points at the SDK source in the checkout. Change that import to `'quasiray'` in your application.
 

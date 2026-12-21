@@ -175,7 +175,8 @@ export class QuasiRayRenderer {
       });
       await Promise.all([engine.ready, geometry, materials]);
     } else {
-      await Promise.all([this.engine.ready, environment]);
+      const reconstruction = this.engine.prepareScenePipelines(this.settings.upscaleMode ?? 'tsr-quality');
+      await Promise.all([this.engine.ready, environment, reconstruction]);
       if (!this.disposed) this.rebuildScene();
     }
     if (this.disposed) throw new Error('Renderer disposed during initialization.');
