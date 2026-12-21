@@ -1336,8 +1336,10 @@ fn traceSingleLightShadow(
     count=4u;
   }else if(disk && !center){
     count=select(select(select(2u,4u,qr_quad),8u,qr_octet),1u,qr_soft);
-    if(qr_mapDisk){first=pairedDisk(px,frame,li,qrScreenSeed);}
-    else{
+    if(qr_mapDisk){
+      first=pairedDisk(px,frame,li,qrScreenSeed);
+      if(spreadDiskPair(li)){count=1u;}
+    }else{
       let spin=pcgHash((li*151u)^qrScreenSeed);
       let rotation=vec2f(vec2u(spin&65535u,spin>>16u))*(1.0/65536.0);
       let turn=fract(rotation+f32(frame&1023u)*vec2f(0.754877666,0.569840291));

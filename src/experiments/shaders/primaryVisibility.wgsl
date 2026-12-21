@@ -25,6 +25,7 @@ fn visibilityPass(@builtin(global_invocation_id) id:vec3u, @builtin(local_invoca
   let view=params.cameraPos.xyz-p.xyz;
   let origin=shadowOrigin(p.xyz,n,gn,view);
   let visibility=evalAnalyticalShadowVisParity(u32(max(p.w-1.0,0.0)),p.xyz,n,gn,origin,job.xy,
-    shadowFrame(params.counts.z),min(params.counts.x,select(8u,3u,(params.lightMotion.x&256u)!=0u)),id.z==0u,textureLoad(matExtraTex,c,0).r< -0.05);
+    shadowFrame(params.counts.z),min(params.counts.x,select(8u,3u,(params.lightMotion.x&256u)!=0u)),
+    id.z==0u || spreadDiskPair(2u),textureLoad(matExtraTex,c,0).r< -0.05);
   textureStore(rawDirectOut,t,vec4f(visibility,0.0));
 }

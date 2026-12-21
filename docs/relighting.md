@@ -189,6 +189,10 @@ The hero and social card use a separate still capture. Run `node tools/sdk-cover
 
 ### Measuring flicker and delay
 
+In multi-light scenes with glass, the renderer can refine visibility across a spherical light's disk. During a continuous light edit the initial shadow rays keep their coordinates on that disk. Each cell still traces the current light position against the current scene. This keeps random changes to the input samples from switching which shadow edges get refined.
+
+The first two shadow channels already cover every cell of the trace grid. The third usually samples opposite points on the disk at half the cells, alternating between frames. When that light moves and disk refinement is active, it takes one sample at every cell instead. This keeps the nominal number of primary rays the same and provides the refinement pass with a consistent grid. If a ray hits glass, the transmission pass uses the same disk coordinates. The usual sampling sequence resumes after the edit.
+
 On a continuous light edit the renderer compares indirect light at matching surface samples in the current and previous lighting fields. Several nearby samples that change in the same direction can shift the pixel's color history immediately. The predictor caps the influence of any single path and reduces its weight when the samples disagree. A newly exposed rigid surface starts with its local lighting estimate. As it gathers reliable observations, those observations take over.
 
 This prediction applies to diffuse bounce light where the same surface remains visible. Direct shadow visibility, reflections, refraction and abrupt light switches keep separate update rules. A fast moving light can still outrun the prediction.

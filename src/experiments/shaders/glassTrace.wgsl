@@ -721,8 +721,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,@builtin(local_invocation_
       let paired=qr_visibilityPass && probe[li]>=4.;
       var sample=vec2f(0.);
       var pair=0u;
-      if(paired){
-        pair=u32(probe[li])-4u;
+      // A distributed single ray also uses the disk map. Continue the
+      // exact primary connection if that ray encountered glass.
+      if(paired || spreadDiskPair(li)){
+        if(paired){pair=u32(probe[li])-4u;}
         sample=pairedDisk(px,shadowTick,li,qrScreenSeed);
       }else{
         let dim=li*2u+1u;
