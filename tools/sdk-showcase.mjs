@@ -59,6 +59,7 @@ const width=1920,height=1080
 // Optional offline control. Sleep briefly inside the timed region while
 // Dawn is busy to test whether rapid Node fence polling affects throughput.
 // Both runs require real queue completion and record every frame, even stalls.
+const daylight=process.argv.includes('--daylight')
 const pace=process.argv.includes('--pace')
 const signal=new Int32Array(new SharedArrayBuffer(4))
 const frames=Number(process.env.REPLAY_FRAMES??180)
@@ -91,8 +92,8 @@ async function run(){
   const arch=gpu.adapter
   const up=new Vector3(0,1,0)
   try{
-    for(const studio of [false,true]){
-      const name=studio?'studio':'court'
+    for(const studio of daylight?[false]:[false,true]){
+      const name=studio?'studio':daylight?'daylight':'court'
       const start=performance.now()
       const world=studio?await scanStudio(s.setupStudio):s.makeCourt()
       const space=new s.Space(world),balls=new s.LightBalls(space)
@@ -104,12 +105,15 @@ async function run(){
       }else{
         s.fitView(camera,width/height)
         s.openingView(camera,target)
-        s.seedCourt(balls,camera,target)
+        if(daylight){
+          const {angle,elevation,power}=s.courtLooks.daylight
+          s.lightCourt(world,'daylight',angle,elevation,power)
+        }else s.seedCourt(balls,camera,target)
       }
       const renderer=gpu.newRenderer()
       const gi=new QuasiRayRenderer(renderer,world.scene,camera,{
         lighting:'dynamic',quality:'ultra',autoExposure:false,
-        hdri:studio?s.studioFill():s.skyMap(),hdriExposure:studio?.64:s.duskExposure,
+        hdri:studio?s.studioFill():s.skyMap(),hdriExposure:studio?.64:daylight?s.courtLooks.daylight.exposure:s.duskExposure,
         dynamicObjects:[...world.objects.values()],
         bloom:{strength:.022},lensOptics:{vignette:.18}
       })
@@ -147,8 +151,8 @@ async function run(){
             }
             if(pose==='key')s.lightStudio(world,-118+i*34/60,.88,0xffffff)
             else {
-              balls.advance((studio?.64:.5)/60)
-              assert.equal(balls.count,3)
+              balls.advance(.5/60)
+              assert.equal(balls.count,daylight && pose==='orbit'?0:3)
             }
             gi.notifyLightGliding()
             gi.render()

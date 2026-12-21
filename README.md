@@ -6,15 +6,17 @@ QuasiRay is a real-time WebGPU renderer for Three.js. It traces rays against ord
 
 [![QuasiRay — Ray tracing approximation in your browser. An apple, lime and pomegranate on a sunlit cutting board.](docs/hero.png)](https://quasiray.pages.dev/)
 
-[Live kitchen demo](https://quasiray.pages.dev/) · [SDK guide](docs/sdk.md) · [Dynamic lighting](docs/relighting.md) · [How it works](docs/rendering.md) · [Scene notes](docs/scenes.md) · [Hosting](docs/hosting.md)
+[Live lighting demo](https://quasiray.pages.dev/) · [SDK guide](docs/sdk.md) · [Dynamic lighting](docs/relighting.md) · [How it works](docs/rendering.md) · [Scene notes](docs/scenes.md) · [Hosting](docs/hosting.md)
 
 ## Try moving the lights
 
-The 0.2 alpha adds an optional `lighting: 'dynamic'` mode. Run the examples locally to drop colored lights, pause them in midair and orbit the scene. The meshes stay in place while shadows, reflections and bounced light change.
+Open the [white studio](https://quasiray.pages.dev/) and click the board to drop a light. Pause it, then drag it past the lime. In the [courtyard](https://quasiray.pages.dev/#dusk), switch to [daylight](https://quasiray.pages.dev/#daylight) and move the sun. The camera and orbs stay in place so you can see how shadows, reflections and bounced light change.
+
+Both scenes use the 0.2 alpha SDK's optional `lighting: 'dynamic'` mode.
 
 | [![Dusk Court with three lights around a glass sphere](docs/gallery/07-dusk-court.webp)](docs/gallery/07-dusk-court.webp) | [![Colored lights shining across the scanned fruit and wooden board](docs/gallery/08-fruit-studio.webp)](docs/gallery/08-fruit-studio.webp) |
 | --- | --- |
-| [Dusk Court](examples/relighting/court/live.ts) · Moving light sources and glass | [Fruit Studio](examples/relighting/studio/main.ts) · Relighting textured models |
+| [Dusk Court](https://quasiray.pages.dev/#dusk) · Moving light sources and glass | [Fruit Studio](https://quasiray.pages.dev/#studio) · Relighting textured models |
 
 ## How QuasiRay uses Gaussian splatting
 
@@ -24,7 +26,7 @@ Rasterization determines what the camera sees. WebGPU shaders trace rays for sha
 
 With caustics enabled, the renderer also [traces photons through glass](src/experiments/shaders/causticSplats.wgsl). Where a photon lands, it distributes its energy across nearby splats to capture patterns of focused light.
 
-Orbit the [kitchen](https://quasiray.pages.dev/) and watch the highlight move across the apple while the soft light beneath it stays in place. In the local lab, press **G** to see the splats or **7** to compare the scene with a progressive path tracer.
+Orbit the [kitchen](https://quasiray.pages.dev/kitchen) and watch the highlight move across the apple while the soft light beneath it stays in place. In the local lab, press **G** to see the splats or **7** to compare the scene with a progressive path tracer.
 
 ## Run it locally
 
@@ -42,12 +44,12 @@ Open the URL Vite prints. The default port is 5173.
 | Start here | What to try |
 | --- | --- |
 | [Dusk Court](http://localhost:5173/examples/relighting/court.html) | Choose a color and click to drop a light. Press T for three lights, Space to pause, and R to reset. |
-| [Fruit Studio](http://localhost:5173/examples/relighting/studio.html) | Move a studio light across three fruit scans, then switch to bouncing lights. |
+| [Lighting demo](http://localhost:5173/examples/relighting/studio.html) | Rotate the studio light, drop orbs and switch between dusk and daylight in the courtyard. |
 | [Material study](http://localhost:5173/examples/basic/) | Start with a [small SDK example](examples/basic/main.ts) built from three spheres, a floor and one area light. |
 | [Kitchen](http://localhost:5173/showcase.html) | Drag to orbit, scroll or pinch to zoom, double-click or press Home to reset. |
 | [Lab](http://localhost:5173/?mode=lab&scene=leica-hero) | Choose a scene, adjust lighting or compare the hybrid renderer to a reference. Drop in a self-contained GLB or a Radiance HDR file. |
 
-The kitchen retains a still image when WebGPU is unavailable. For the lab and SDK, run from localhost or HTTPS with a working WebGPU adapter.
+The lighting demo and kitchen show still previews when WebGPU is unavailable. For the lab and SDK, run from localhost or HTTPS with a working WebGPU adapter.
 
 ## Add it to a Three.js project
 
@@ -83,12 +85,12 @@ The [scene notes](docs/scenes.md) cover these materials and the [bronze lion](do
 
 ## Builds
 
-For a prebuilt copy, open the latest successful [main build](https://github.com/jordan-gibbs/QuasiRay/actions/workflows/ci.yml?query=branch%3Amain). Under **Artifacts**, download the SDK `.tgz` to install in a Three.js app or `quasiray-demo.zip` to serve the kitchen. These files are kept for seven days. You can also build them locally.
+For a prebuilt copy, open the latest successful [main build](https://github.com/jordan-gibbs/QuasiRay/actions/workflows/ci.yml?query=branch%3Amain). Under **Artifacts**, download the SDK `.tgz` to install in a Three.js app or `quasiray-demo.zip` to serve the demo from that build. These files are kept for seven days. You can also build them locally.
 
 | Command | Result |
 | --- | --- |
 | `npm test` | Type-check the sources and example, validate model buffers, textures and credits. |
-| `npm run build:demo` | Portable kitchen site in `dist-demo/` with its own assets and notices. |
+| `npm run build:demo` | Portable lighting demo and kitchen in `dist-demo/` with its own assets and notices. |
 | `npm run zip:demo` | Verified upload archive at `artifacts/quasiray-demo.zip`. |
 | `npm run build:lab` | Full lab, kitchen, both lighting demos and the SDK example in `dist/`. |
 | `npm run build:sdk` | Standalone ES module package in `dist-sdk/`. |

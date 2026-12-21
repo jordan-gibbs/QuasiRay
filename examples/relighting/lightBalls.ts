@@ -1,5 +1,5 @@
 import {setLightSphere} from '../../src/sdk/index'
-import {PointLight,Ray,Vector3,type Camera} from 'three/webgpu'
+import {PointLight,Ray,Sphere,Vector3,type Camera} from 'three/webgpu'
 import type {Space} from './space'
 
 export const ballRadius=.165
@@ -43,6 +43,49 @@ export class LightBalls {
   }
   get balls():readonly Ball[]{return this.active}
   get count(){return this.active.length}
+
+  // Pick only visible emitters, before the nearest opaque surface.
+  pick(ray:Ray) {
+    const shell=new Sphere(new Vector3(),ballRadius)
+    const point=new Vector3()
+    let nearest=this.space.cast(ray,-1,100,true)?.distance??Infinity
+    let choice:Ball|undefined
+    for(const ball of this.active){
+      shell.center.copy(ball.lamp.position)
+      if(!ray.intersectSphere(shell,point))continue
+      const distance=point.distanceTo(ray.origin)
+      if(distance>=nearest)continue
+      nearest=distance
+      choice=ball
+    }
+    return choice
+  }
+
+  // Move along the drag segment in short steps. Never teleport a light
+  // through a thin surface or through another orb on a fast pointer move.
+  reposition(ball:Ball,destination:Vector3) {
+    if(!this.active.includes(ball))return false
+    const start=ball.lamp.position.clone()
+    const steps=Math.min(160,Math.ceil(start.distanceTo(destination)/(ballRadius*.4)))
+    if(!steps)return false
+    const target=destination.clone().sub(start).clampLength(0,steps*ballRadius*.4).add(start)
+    const p=new Vector3()
+    let moved=false
+    for(let i=1;i<=steps;i++){
+      p.lerpVectors(start,target,i/steps)
+      if(this.space.sphereContact(p,ballRadius,this.normal)>0 ||
+        this.active.some(other=>other!==ball && other.lamp.position.distanceToSquared(p)<4*ballRadius*ballRadius))break
+      ball.lamp.position.copy(p)
+      moved=true
+    }
+    if(moved){
+      ball.position.copy(ball.lamp.position)
+      ball.previous.copy(ball.position)
+      ball.velocity.setScalar(0)
+      ball.lamp.updateMatrixWorld(true)
+    }
+    return moved
+  }
 
   // Launch relative to the current view, including a walker's pitch. Sweep
   // the spawn path in short increments to avoid firing through nearby props.

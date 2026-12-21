@@ -1,11 +1,18 @@
 # QuasiRay dynamic lighting
 
-The 0.2 alpha adds an opt-in lighting path for moving lights and rigid objects. Run `npm ci` and `npm run dev`, then open either example on the port Vite prints.
+Try the [live demo](https://quasiray.pages.dev/). The 0.2 alpha adds an opt-in lighting path for moving lights and rigid objects. For local development, run `npm ci` and `npm run dev`, then open the [viewer](http://localhost:5173/examples/relighting/studio.html) on the port Vite prints.
 
-- [Dusk Court](http://localhost:5173/examples/relighting/court.html) starts with three moving lights. Pause them, orbit the glass, clear the lights and drop one beside the sphere. The bright patch on the floor should move as the light bounces.
-- [Fruit Studio](http://localhost:5173/examples/relighting/studio.html) starts with an adjustable studio light. Rotate it and vary its power. Switch to balls to see the same scans under moving colored lights.
+- [Studio](https://quasiray.pages.dev/#studio) starts with a white light. Change its color, direction and brightness, or play the rotation. The default key dims when the first orb arrives. Use **Light** to bring it back up or reset the scene.
+- [Dusk](https://quasiray.pages.dev/#dusk) opens with three bouncing lights. Pause them, drag one around the glass and look for the moving patch of light on the ground.
+- [Daylight](https://quasiray.pages.dev/#daylight) opens on the same geometry. **Sun** changes direction, elevation, brightness and color. Switching between dusk and daylight preserves your view, orb positions and pause state.
 
-Add `?stats` to either URL for the tier, display and trace sizes, average frame rate and 95th percentile interval between submitted frames. The window covers up to 180 visible frames and restarts on resize and visibility changes. These examples build into the lab. The standalone kitchen build keeps its existing entry point.
+Drag to orbit, Shift-drag to pan, and pinch or scroll to zoom. Tap an open surface to drop an orb, or choose **Orbs** and a color for the next drop. Up to three lights can be active at once. Use **T** for a trio, **F** to pause or resume, **C** to clear and **R** to reset.
+
+Add `?stats` before the hash, as in [the court with statistics](https://quasiray.pages.dev/?stats#dusk), for the tier, display and trace sizes, average frame rate and 95th percentile interval between submitted frames. The window covers up to 180 visible frames and restarts on resize and visibility changes. The lab also has a [standalone court example](http://localhost:5173/examples/relighting/court.html).
+
+| Dusk with orbs | Daylight without orbs |
+| --- | --- |
+| [![Dusk court](gallery/07-dusk-court.webp)](gallery/07-dusk-court.webp) | [![Daylight court](gallery/10-daylight-court.webp)](gallery/10-daylight-court.webp) |
 
 The same camera and models under two different lighting setups, captured through the built SDK.
 
@@ -40,7 +47,7 @@ The release run builds the SDK, exercises its original public example, switches 
 
 Run `npm run test:scans` to repeat the check of all 25 source glTF models in [one common rig](../tools/sdk-scans.mjs). This renders 40 frames per asset at 640 × 432 on High. It caps texture dimensions at 1024 pixels, keeps the camera fixed, moves one area light, then moves the model. It checks the mean RGB change in a central crop against a held view and saves a WebP contact sheet. The scans come from this repository. They are a material compatibility test, and the rig does not reproduce the original scene compositions.
 
-Run `npm run test:gpu` for a shorter check. After a build, `node tools/sdk-matrix.mjs --sheet` saves an Ultra contact sheet. Add `--standard` for the standard path. `npm run test:showcase` saves ten WebP frames, including moving and held views. Use `REPLAY_FRAMES=360` for a longer replay. The optional `--pace` switch on `node tools/sdk-showcase.mjs` sleeps briefly while waiting for GPU completion to check sensitivity to Node's polling. Both timings include stalls and the final queue drain. Neither includes browser presentation.
+Run `npm run test:gpu` for a shorter check. After a build, `node tools/sdk-matrix.mjs --sheet` saves an Ultra contact sheet. Add `--standard` for the standard path. `npm run test:showcase` saves ten WebP frames, including moving and held views. Run `node tools/sdk-showcase.mjs --preview --daylight` for a daylight orbit without orbs followed by the same courtyard with moving emitters. Use `REPLAY_FRAMES=360` for a longer replay. The optional `--pace` switch on `node tools/sdk-showcase.mjs` sleeps briefly while waiting for GPU completion to check sensitivity to Node's polling. Both timings include stalls and the final queue drain. Neither includes browser presentation.
 
 To compare a previous package, unpack its SDK archive under `artifacts/` so it uses the same installed Three.js. Set `QUASIRAY_REFERENCE` to its extracted `package/index.js` for a single invocation of `node tools/sdk-matrix.mjs --standard --report`. Unset it before testing the candidate.
 
@@ -72,6 +79,6 @@ Each row covers 360 timed frames. The camera orbit includes three moving lights.
 
 Both polling methods produced matching opening, moving and held frame hashes. The difference reflects sensitivity to the host loop. Even with paced polling each run had a long frame between 110 and 227 ms. Preparing the scenes through the first six frames took roughly 19–21 seconds per example. Profile startup and tail latency before promising a minimum frame rate.
 
-The final release check repeated the default replay for 180 frames per workload after isolating the standard tier budgets. Court orbit and court lights averaged 57.2 and 54.6 FPS. Studio key and studio lights averaged 85.1 and 86.6 FPS. The worst interval was 331 ms in the court lights replay.
+An earlier release check repeated the default replay for 180 frames per workload after isolating the standard tier budgets. Court orbit and court lights averaged 57.2 and 54.6 FPS. Studio key and studio lights averaged 85.1 and 86.6 FPS. The worst interval was 331 ms in the court lights replay.
 
 The desktop in-app browser reported about 57 FPS in each example over 180 submitted frames. At a 1920 × 1080 viewport its automatic Ultra budget selected a 1713 × 963 drawing buffer. Browser checks covered orbit, clearing, color changes, pausing, three lights, a rotating key light and a phone-width layout. A resized desktop window provides no evidence about mobile GPU performance. Test integrated graphics, actual phones and additional browser engines before making cross-device claims.

@@ -1,9 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { PerspectiveCamera, Vector3 } from 'three/webgpu'
+import { PerspectiveCamera, Ray, Vector3 } from 'three/webgpu'
 import { scenes } from '../tools/load-showcase.mjs'
 
-const { FrameBudget, FrameQueue, visibleFrames, makeCourt, Space, LightBalls, ballRadius,
+const { FrameBudget, FrameQueue, visibleFrames, makeCourt, lightCourt, courtLooks, Space, LightBalls, ballRadius,
   fitView, openingView, seedCourt, dropTrio, ballColors } = await scenes({source:true})
 
 test('hidden views cancel work, reset the clock and never schedule duplicate frames', () => {
@@ -69,6 +69,58 @@ test('a slow moving view reduces work, a stop and a clock reset immediately rest
   assert.equal(budget.tick(3000,true,true),0)
   assert.equal(budget.percentiles(),null)
   for (let t=0; t<3000; t+=32) assert.equal(budget.tick(t,true,false),0)
+})
+
+test('switching the sun preserves all geometry and updates direction, brightness and tint', () => {
+  const world = makeCourt()
+  try {
+    const {sun,scene} = world
+    const dusk = sun.position.clone()
+    const tint = sun.color.clone()
+    const children = [...scene.children]
+    const {angle,elevation,power} = courtLooks.daylight
+    lightCourt(world,'daylight',angle,elevation,power)
+    assert(sun.position.distanceTo(dusk)>1)
+    assert(!sun.color.equals(tint))
+    assert.equal(sun.intensity,4.3)
+    assert(courtLooks.daylight.exposure>courtLooks.dusk.exposure)
+    lightCourt(world,'dusk',-90,30,0,0x5affbc)
+    assert.equal(sun.intensity,0)
+    assert(Math.abs(sun.position.y-10)<1e-5)
+    assert(sun.position.x<0)
+    assert.equal(sun.color.getHex(),0x5affbc)
+    const d = courtLooks.dusk
+    lightCourt(world,'dusk',d.angle,d.elevation,d.power)
+    assert(sun.position.equals(dusk) && sun.color.equals(tint))
+    assert.equal(sun.intensity,4.3*13/100)
+    assert.deepEqual(scene.children,children)
+  } finally { world.dispose() }
+})
+
+test('dragging a visible paused lamp synchronizes physics and cannot cross a floor', () => {
+  const world = makeCourt(), space = new Space(world), balls = new LightBalls(space)
+  try {
+    const camera = new PerspectiveCamera(), target = new Vector3()
+    fitView(camera,16/9)
+    openingView(camera,target)
+    seedCourt(balls,camera,target)
+    balls.paused = true
+    const first = balls.balls[0]
+    const above = first.lamp.position.clone().add(new Vector3(0,.6,0))
+    const ray = new Ray(above,new Vector3(0,-1,0))
+    assert.equal(balls.pick(ray),first)
+    assert(balls.reposition(first,above))
+    assert(first.lamp.position.distanceTo(above)<1e-6)
+    assert.equal(first.velocity.length(),0)
+    assert(balls.reposition(first,above.clone().setY(-5)))
+    assert(first.position.y>=ballRadius-.001 && first.position.y<above.y)
+    assert(first.previous.equals(first.position))
+    assert(first.lamp.position.equals(first.position))
+    assert.equal(balls.advance(1/30),false)
+    balls.clear()
+    assert.equal(balls.pick(ray),undefined)
+    assert.equal(balls.reposition(first,above),false)
+  } finally { balls.dispose(); space.dispose(); world.dispose() }
 })
 
 for (const [width,height] of [[1920,1080],[390,844],[1024,768],[2560,1080]]) {

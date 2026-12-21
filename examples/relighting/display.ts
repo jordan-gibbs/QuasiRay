@@ -45,6 +45,18 @@ export class Display {
     }
   }
 
+  // Keep one device and one compiled renderer alive across the two sets.
+  // Drain outstanding draws before the SDK releases their scene resources.
+  async changeScene(world:World,hdri:HdriEnvData){
+    await this.flush()
+    if(this.disposed)return
+    this.gi.setScene(world.scene,[...world.objects.values()])
+    await Promise.all([this.gi.setHdri(hdri),this.gi.prepareScene()])
+    this.gi.resetHistory()
+    this.budget.reset()
+    this.dirty=true
+  }
+
   draw(timestamp?:number){
     if(this.dirty){
       this.budget.reset()

@@ -92,6 +92,17 @@ const demo = await readdir('dist-demo/assets', { recursive: true });
 assert.equal(demo.filter(f => f.endsWith('.glb')).length, 5);
 assert.equal(demo.filter(f => f.endsWith('.hdr')).length, 1);
 assert(!demo.some(f => f.endsWith('.gltf') || f.endsWith('.bin')));
-assert((await text('dist-demo/index.html')).includes('id="load-progress"'));
+const viewer = await text('dist-demo/index.html');
+const kitchen = await text('dist-demo/kitchen.html');
+for (const token of ['id="load-progress"', 'href="#studio"', 'href="#daylight"', 'href="#dusk"',
+    'id="balls"', 'id="elevation"', 'id="direction"', 'href="./kitchen.html"']) {
+  assert(viewer.includes(token), 'Missing control or route ' + token);
+}
+assert(kitchen.includes('id="showcase-canvas"'));
+assert(kitchen.includes('href="./"'));
+assert(demo.includes('quasiray-studio.webp'));
+for (const look of ['07-dusk-court', '09-studio-key', '10-daylight-court']) {
+  assert(demo.some(file => file.startsWith(look) && file.endsWith('.webp')), 'Missing preview for ' + look);
+}
 assert(!(await readdir('dist-demo/assets')).includes('sunlit_loft'));
 console.log('SDK interface, TypeScript example, documentation snippets, lab and portable demo passed.');

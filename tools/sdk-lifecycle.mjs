@@ -26,6 +26,8 @@ async function exercise(gpu, lighting) {
     await Promise.all([gi.init(),gi.init()])
     assert.equal(gi.getStats().qualityMode,'auto')
     await draw(4)
+    const preload = gi.prepareScene({allMaterials:true})
+    await Promise.all([preload,gi.prepareScene(),draw(2)])
     assert(gi.focusAtNdc(0,0)>0)
     const lamp = new PointLight(0xffc484,5)
     lamp.position.set(1,1.5,.76)

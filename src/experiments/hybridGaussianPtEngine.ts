@@ -1414,12 +1414,12 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
   private tracePair() { return this.hasTransmissive ? this.traceFull : this.traceOpaque; }
 
   /** Called after upload, concurrently with common passes and raster warmup. */
-  public async prepareScenePipelines(mode: UpscaleMode): Promise<void> {
+  public async prepareScenePipelines(mode: UpscaleMode, allMaterials = false): Promise<void> {
     if (!this.weave) return;
-    const [even, odd] = this.tracePair();
+    const traces = allMaterials ? [...this.traceOpaque, ...this.traceFull] : this.tracePair();
     await Promise.all([
-      even.prepare(), odd.prepare(),
-      this.hasTransmissive ? this.glass.prepare() : undefined,
+      ...traces.map(pass => pass.prepare()),
+      allMaterials || this.hasTransmissive ? this.glass.prepare() : undefined,
       mode === 'legacy-taa' || mode === 'off' || !this.temporalUpscaler
         ? this.legacyTaa.prepare() : this.upscalerPreparation,
     ]);

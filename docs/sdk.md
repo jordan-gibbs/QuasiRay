@@ -112,7 +112,7 @@ If the SDK is already running, call `gi.rebuildScene()` after adding the model. 
 | Resize | Call `renderer.setSize(w, h)`, set `camera.aspect = w / h` and call `camera.updateProjectionMatrix()`. The SDK follows the drawing buffer. |
 | Move a rigid object | Tag the root with `root.userData.dynamicGI = true` before initialization or pass `dynamicObjects: [root]`. The SDK detects matrix changes and refits the acceleration structure. |
 | Add, remove or deform geometry, replace maps, change a baked material property | Call `gi.rebuildScene()` once the edit is complete. Moving vertices inside a skinned mesh differs from moving a rigid root. |
-| Swap the whole scene | Call `gi.setScene(nextScene, [movingRoot])`. Omit the array for a static scene. The camera stays the same. Use `await gi.prepareScene()` after switching to prepare scene-specific pipelines before a visible frame. |
+| Swap the whole scene | Call `gi.setScene(nextScene, [movingRoot])`. Omit the array for a static scene. The camera stays the same. Use `await gi.prepareScene()` after switching to prepare scene-specific pipelines before a visible frame. With dynamic lighting, `gi.prepareScene({ allMaterials: true })` can compile both opaque and glass variants in the background once the first scene is visible. It leaves the current scene intact and uses additional compilation time and memory. |
 | Move a light continuously | Update the light and call `gi.notifyLightGliding()` during motion. |
 | Toggle a light, change its color, or end a drag | Call `gi.notifyLightChanged()` so indirect lighting catches up. |
 | Replace the environment | Use `await gi.setHdri('/light/studio.hdr')`. Pass `null` to clear the SDK environment. |

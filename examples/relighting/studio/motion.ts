@@ -1,5 +1,5 @@
 import {PerspectiveCamera,Vector3,Ray} from 'three/webgpu'
-import type {LightBalls} from '../lightBalls'
+import {ballColors,type LightBalls} from '../lightBalls'
 import {focus} from './scene'
 
 export function fitStudio(camera:PerspectiveCamera,aspect:number){
@@ -15,7 +15,7 @@ export function openStudio(camera:PerspectiveCamera,target:Vector3){
   camera.updateMatrixWorld()
 }
 
-export function dropStudio(balls:LightBalls,camera:PerspectiveCamera,target:Vector3){
+export function dropStudio(balls:LightBalls,camera:PerspectiveCamera,target:Vector3,first=0){
   balls.clear()
   const front=camera.position.clone().sub(target).setY(0).normalize()
   const right=new Vector3(front.z,0,-front.x)
@@ -25,7 +25,7 @@ export function dropStudio(balls:LightBalls,camera:PerspectiveCamera,target:Vect
   for(const [tint,x,z,speed] of [[0,-1.60,.64,-1.56],[1,1.93,.36,-.25],[2,-.12,1.52,-.78]]){
     for(const offset of [0,.25,-.25,.50,-.50]){
       ray.origin.copy(target).addScaledVector(right,x).addScaledVector(front,z+offset).setY(7)
-      if(!balls.drop(ray,tint))continue
+      if(!balls.drop(ray,(first+tint)%ballColors.length))continue
       balls.balls[balls.count-1].velocity.y=speed
       break
     }

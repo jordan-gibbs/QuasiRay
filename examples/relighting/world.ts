@@ -36,14 +36,29 @@ export class World {
   }
 }
 
-export const duskExposure=.31*.22
+export const courtLooks = {
+  dusk: {angle:160, elevation:9, power:13, exposure:.31*.22, tint:0x779aff, mix:.65},
+  daylight: {angle:132, elevation:34, power:100, exposure:.31, tint:0xff993c, mix:.14},
+} as const
+export const duskExposure=courtLooks.dusk.exposure
+
+// A single sun and a sunless procedural sky. Neither the transport links
+// nor the collision world need to be rebuilt when the time of day changes.
+export function lightCourt(world:World,look:keyof typeof courtLooks,angle:number,elevation:number,power:number,color?:number){
+  const a=angle*Math.PI/180,e=elevation*Math.PI/180
+  const {tint,mix}=courtLooks[look]
+  world.sun.position.set(Math.sin(a)*Math.cos(e),Math.sin(e),Math.cos(a)*Math.cos(e)).multiplyScalar(20)
+  if(color===undefined)world.sun.color.setHex(0xffffff).lerp(new T.Color(tint),mix)
+  else world.sun.color.setHex(color)
+  world.sun.intensity=4.3*power/100
+  world.sun.updateMatrixWorld()
+}
+
 export function makeCourt(){
   const world=new World()
   court(world.shell)
-  const a=160*Math.PI/180,e=9*Math.PI/180
-  world.sun.position.set(Math.sin(a)*Math.cos(e),Math.sin(e),Math.cos(a)*Math.cos(e)).multiplyScalar(20)
-  world.sun.color.set(0xffffff).lerp(new T.Color(0x779aff),.65)
-  world.sun.intensity=4.3*.13
+  const {angle,elevation,power}=courtLooks.dusk
+  lightCourt(world,'dusk',angle,elevation,power)
   const block=new T.Mesh(new RoundedBoxGeometry(1,1,1,3,.023),plaster(.52))
   const sphere=new T.Mesh(new T.SphereGeometry(.5,64,40),plaster(.24))
   const column=new T.Mesh(new T.CylinderGeometry(.41,.41,1.92,72),plaster(.52))

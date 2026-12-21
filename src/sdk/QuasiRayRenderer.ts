@@ -328,8 +328,8 @@ export class QuasiRayRenderer {
   }
 
   /** Prime newly required glass or resolve kernels during an editor scene change. */
-  public async prepareScene(): Promise<void> {
-    await this.engine?.prepareScenePipelines(this.settings.upscaleMode ?? 'tsr-quality');
+  public async prepareScene({ allMaterials = false }: { allMaterials?: boolean } = {}): Promise<void> {
+    await this.engine?.prepareScenePipelines(this.settings.upscaleMode ?? 'tsr-quality', allMaterials);
   }
 
   public isUpscalerReady(): boolean { return this.engine?.isTemporalUpscalerReady() ?? false; }
