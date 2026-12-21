@@ -61,6 +61,32 @@ export function compareSweep(live,poses,areas){
   }
 }
 
+// Compare patches at identical poses. A second forward run measures
+// repeatability. A time-reversed run also exposes direction-dependent lag.
+// Keep the frame order of the first run for localization.
+export function comparePath(live,other,areas) {
+  if(live.length!==other.length||live.length<3||!areas.length)throw new RangeError('Mismatched paths')
+  const n=areas.length*3
+  let total=0,squares=0,peak=-1,patch=0,frame=0,over2=0
+  const gap=live.map((colors,i)=>{
+    if(colors.length!==n||other[i].length!==n)throw new RangeError('Mismatched patches')
+    const diff=new Float32Array(n)
+    for(let j=0;j<n;j++){
+      const d=colors[j]-other[i][j]
+      if(!Number.isFinite(d))throw new RangeError('Invalid patch color')
+      diff[j]=d
+      total+=Math.abs(d)
+      squares+=d*d
+      if(Math.abs(d)>peak){peak=Math.abs(d);patch=Math.floor(j/3);frame=i}
+      if(Math.abs(d)>2)over2++
+    }
+    return diff
+  })
+  const count=n*live.length
+  return {mean:fmt(total/count),rms:fmt(Math.sqrt(squares/count)),max:fmt(peak),over2,
+    xy:areas[patch].slice(0,2),frame,curvature:phase(gap,areas)}
+}
+
 // Use the receiver grid spacing in both directions. An alternating ±A
 // residual keeps amplitude A, while a constant offset or ramp cancels.
 // NaN marks excluded pixels. Require all nine taps on the same surface.

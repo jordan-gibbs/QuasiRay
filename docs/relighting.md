@@ -199,6 +199,10 @@ The renderer finishes the continuous sequence before any hold. Each checkpoint r
 
 Use `--sweep --matched-samples` to repeat the hold at every position with the same starting sample index. Only the diagnostic holds reset that internal counter. The live sequence retains ordinary sampling. The sweep subtracts the stationary estimate at each pose before measuring frame-to-frame deviations from a linear change. `reference` measures the stationary sequence itself and `control` measures the residual change from frame 48 to 64. A large control score makes small differences inconclusive. The sweep keeps patch means in memory, with no full frame sequence on disk.
 
+Run `node tools/sdk-walls.mjs --1080 --dusk --repeat` to play the same light positions again with a different sampling sequence, then in reverse. The `phase` result measures how much the forward repeats differ. The `back` result also includes light history from approaching a pose in the opposite direction. Both compare matching poses, report the worst patch and frame, and count individual channel differences over two display levels. Their `curvature` field scores sudden changes in that difference. A large reverse error can indicate delay. A small repeat error can still conceal a consistent bias, so check the held poses and Cycles too.
+
+Add `--floor` to sample upward-facing surfaces such as floors, steps and block tops in place of distant walls. Moving shadows on those surfaces can produce large changes even with perfect sampling. Use the repeat comparisons to tell those changes apart from sampling noise.
+
 ### Comparing with Blender Cycles
 
 The optional [Cycles replay](../tools/sdk-cycles.mjs) uses Blender 4.5 in background mode. Install the tool dependencies and build the SDK first. Set `BLENDER_EXE` if Blender is outside the search path. `CYCLES_DEVICE` defaults to `CPU` and can select a configured Cycles backend such as `OPTIX`.

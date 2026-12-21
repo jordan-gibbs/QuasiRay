@@ -1,10 +1,29 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {phase,compareHeld,compareSweep,receiverPattern,contactBand} from '../tools/light-response.mjs'
+import {phase,compareHeld,compareSweep,comparePath,receiverPattern,contactBand} from '../tools/light-response.mjs'
 
 const areas=[[2,3],[5,7]]
 const rgb=(a,b)=>Float32Array.of(a,a,a,b,b,b)
 const ramp=Array.from({length:36},(_,i)=>rgb(i,255-i*2))
+
+test('pose repeats distinguish a one-channel flash from a persistent offset',()=>{
+  const samples=ramp.map(p=>p.slice())
+  for(const p of samples)p[1]+=1
+  const offset=comparePath(ramp,samples,areas)
+  assert.equal(offset.mean,.167)
+  assert.equal(offset.curvature.max,0)
+  samples[13][5]-=6
+  const flash=comparePath(ramp,samples,areas)
+  assert.equal(flash.frame,13)
+  assert.deepEqual(flash.xy,[5,7])
+  assert.equal(flash.curvature.max,6)
+  assert.equal(flash.over2,1)
+  assert.throws(()=>comparePath(ramp,samples.slice(1),areas),RangeError)
+  assert.throws(()=>comparePath(ramp,samples,areas.slice(1)),RangeError)
+  samples[1][0]=NaN
+  assert.throws(()=>comparePath(ramp,samples,areas),RangeError)
+})
+
 const checkpointFrames=[6,12,18,24]
 function checkpoints(samples){
   return checkpointFrames.map(frame=>({frame,target:samples[frame],control:samples[frame]}))

@@ -1,6 +1,6 @@
-// Use fixed views and measure the temporal curvature of the RGB signal on
-// distant walls. Only keep samples well inside a single vertical surface.
-import {phase,compareHeld,compareSweep,fmt} from './light-response.mjs'
+// Measure fluctuations in a fixed view of distant walls or horizontal
+// receivers. Require the center and corners to lie on the same surface.
+import {phase,compareHeld,compareSweep,comparePath,fmt} from './light-response.mjs'
 import * as T from 'three/webgpu'
 import {transportRoom,roomView,roomLights} from './transport-room.mjs'
 import {scenes} from './load-showcase.mjs'
@@ -17,12 +17,14 @@ const tier=process.argv.includes('--high')?'high':'ultra'
 const steps=Number(process.env.REPLAY_FRAMES||72)
 assert(Number.isSafeInteger(steps)&&steps>=3&&steps<=900)
 const room=process.argv.includes('--room'),rigid=process.argv.includes('--rigid')
-const id=process.env.WALL_ID||(room?'room':process.argv.includes('--wide')?'wide':'opening')+(rigid?'-rigid':'')
+const floor=process.argv.includes('--floor')
+const id=process.env.WALL_ID||(room?'room':process.argv.includes('--wide')?'wide':'opening')+(rigid?'-rigid':'')+(floor?'-floor':'')
 assert(/^[a-z0-9_-]+$/i.test(id))
 const dir='artifacts/walls/'+id
 const s=await scenes()
 const wide=process.argv.includes('--wide')
 assert(!(wide&&room),'Choose a single camera view')
+const repeat=process.argv.includes('--repeat')
 const sweep=process.argv.includes('--sweep')
 const matched=process.argv.includes('--matched-samples')
 const align=matched||sweep||process.argv.includes('--checkpoints')
@@ -38,11 +40,11 @@ function patches(world,camera){
     return ray.intersectObjects(world.scene.children,true)[0]
   }
   const patches=[]
-  for(let y=6;y<h*.55;y+=12)for(let x=6;x<w-6;x+=12){
+  for(let y=6;y<(floor?h-6:h*.55);y+=12)for(let x=6;x<w-6;x+=12){
     const a=hit(x,y)
-    if(!a||a.distance<7||!a.face)continue
+    if(!a||(!floor&&a.distance<7)||!a.face)continue
     const normal=a.face.normal.clone().applyNormalMatrix(new T.Matrix3().getNormalMatrix(a.object.matrixWorld))
-    if(Math.abs(normal.y)>.08)continue
+    if(floor?normal.y<.997:Math.abs(normal.y)>.08)continue
     if(![[-4,-4],[4,-4],[-4,4],[4,4]].every(([dx,dy])=>{
       const b=hit(x+dx,y+dy)
       return b?.object===a.object&&b.face.normal.dot(a.face.normal)>.998&&Math.abs(b.distance-a.distance)<.24
@@ -116,8 +118,19 @@ async function run(){
       const sun=i=>s.lightCourt(world,look,angle+i*34/60,elevation,power)
       sun(0);gi.settings.hdriExposure=exposure
       gi.notifyLightChanged();gi.resetHistory()
-      await draw(24)
+      const startTick=gi.engine.frameIndex
+      const warmup=24
+      await draw(warmup)
       const held=[],live=[],poses=[]
+      const pose=frame=>({frame,lights:balls.balls.map(b=>b.lamp.position.clone())})
+      const setPose=anchor=>{
+        if(look==='dusk')anchor.lights.forEach((p,j)=>{
+          const light=balls.balls[j].lamp
+          light.position.copy(p);light.updateMatrixWorld(true)
+        })
+        else sun(anchor.frame+1)
+      }
+      const origin=pose(-1)
       const times=new Set(Array.from({length:9},(_,i)=>5+Math.round((steps-14)*i/8)))
       for(let i=0;i<15;i++)held.push(sample(await record(),areas))
       const stats=gi.getStats()
@@ -125,7 +138,7 @@ async function run(){
       for(let i=0;i<steps;i++){
         if(look==='dusk')balls.advance(.5/60)
         else sun(i+1)
-        if(align)poses.push({frame:i,lights:balls.balls.map(b=>b.lamp.position.clone())})
+        if(align||repeat)poses.push(pose(i))
         gi.notifyLightGliding()
         const pixels=await record()
         live.push(sample(pixels,areas))
@@ -136,7 +149,7 @@ async function run(){
         previous=pixels
       }
       const movement=live.at(-1).map((v,i)=>Math.abs(v-held.at(-1)[i]))
-      const metrics={look,wide,room,rigid,w,h,tier,areas:areas.length,steps,grid:stats.resolution.traceW,
+      const metrics={look,wide,room,rigid,floor,w,h,tier,areas:areas.length,steps,grid:stats.resolution.traceW,
         response:fmt(movement.reduce((a,b)=>a+b)/movement.length),
         held:phase(held,areas),live:phase(live,areas)}
       save(frames[0],look+'-peak');save(frames[1],look+'-next')
@@ -155,11 +168,7 @@ async function run(){
         const framesToHold=sweep?poses.keys():new Set([...times,...peakFrames])
         for(const frame of framesToHold){
           const anchor=poses[frame]
-          if(look==='dusk')anchor.lights.forEach((p,j)=>{
-            const light=balls.balls[j].lamp
-            light.position.copy(p);light.updateMatrixWorld(true)
-          })
-          else sun(anchor.frame+1)
+          setPose(anchor)
           gi.notifyLightChanged()
           gi.resetHistory()
           if(matched){
@@ -184,7 +193,7 @@ async function run(){
           metrics.sweep=compareSweep(live,poses,areas)
         }
       }
-      assert(metrics.response>Math.max(.1,metrics.held.mean*5),'The walls did not respond to the moving light')
+      assert(metrics.response>Math.max(.1,metrics.held.mean*5),'The receivers did not respond to the moving light')
       if(look==='daylight'){
         // A moving shadow edge can produce a legitimate large signal. Keep
         // the complete score and independently check sun visibility around
@@ -200,6 +209,28 @@ async function run(){
           visibility.push(exposed?1:0)
         }
         metrics.peakSunVisibility=visibility
+      }
+      if(repeat){
+        // Changing the sequence index only on these diagnostic passes
+        // keeps the original live sequence and all its holds untouched.
+        const replay=async backwards=>{
+          setPose(backwards?poses.at(-1):origin)
+          gi.notifyLightChanged()
+          gi.resetHistory()
+          assert(Number.isSafeInteger(startTick)&&startTick>=0)
+          gi.engine.frameIndex=startTick+37
+          await draw(warmup+held.length)
+          const other=[]
+          for(let i=0;i<steps;i++){
+            const index=backwards?steps-1-i:i
+            setPose(poses[index])
+            gi.notifyLightGliding()
+            other[index]=sample(await record(),areas)
+          }
+          return comparePath(live,other,areas)
+        }
+        metrics.phase=await replay(false)
+        metrics.back=await replay(true)
       }
       console.log(JSON.stringify(metrics))
       writeFileSync(dir+'/'+look+'.json',JSON.stringify(metrics,null,2)+'\n')
