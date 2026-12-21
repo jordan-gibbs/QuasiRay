@@ -47,6 +47,33 @@ function timingReport(wall,spans,stalls,passes,starts,collections){
     gcMs:+overlap.reduce((a,b)=>a+b,0).toFixed(3)}
 }
 
+
+// Locate the strongest local lighting change in the uncompressed pixels.
+// Scan the whole output so a small trouble spot cannot hide in an average.
+export function localDrift(a,b,width,height) {
+  assert(width>0&&height>0&&width*height*4===a.length&&a.length===b.length)
+  const block=16
+  const hist=new Uint32Array(256)
+  let strongest=0,sum=0,large=0,ax=0,ay=0
+  for(let by=0;by<height;by+=block)for(let bx=0;bx<width;bx+=block){
+    const bottom=Math.min(height,by+block),right=Math.min(width,bx+block)
+    let s=0
+    for(let y=by;y<bottom;y++)for(let x=bx;x<right;x++){
+      const i=4*(y*width+x)
+      const d=(Math.abs(a[i]-b[i])+Math.abs(a[i+1]-b[i+1])+Math.abs(a[i+2]-b[i+2]))/3
+      s+=d
+      hist[Math.round(d)]++
+      if(d>12)large++
+    }
+    sum+=s
+    const avg=s/((right-bx)*(bottom-by))
+    if(avg>strongest){strongest=avg;ax=bx;ay=by}
+  }
+  let p=0,n=0
+  while(n+hist[p]<width*height*.99){n+=hist[p++]}
+  return {mean:+(sum/(width*height)).toFixed(4),p99:p,maxBlock:+strongest.toFixed(3),over12:large,x:ax,y:ay}
+}
+
 export async function measureReplay(gpu,gi,{frames,profile,pace},pose){
   assert(Number.isSafeInteger(frames)&&frames>=30&&frames<=1800)
   const ms=[],stalls=[],spans=[]

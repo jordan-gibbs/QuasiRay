@@ -8,7 +8,7 @@ import * as T from 'three/webgpu'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import {pathToFileURL} from 'node:url'
 import {createHash} from 'node:crypto'
-import {measureReplay} from './measure-replay.mjs'
+import {localDrift,measureReplay} from './measure-replay.mjs'
 import { gpuTarget } from './gpu-target.mjs'
 
 const baseline=process.env.QUASIRAY_REFERENCE
@@ -16,10 +16,11 @@ const {QuasiRayRenderer}=await import(baseline?pathToFileURL(baseline).href:'../
 
 const rigid=process.argv.includes('--rigid')
 const groups=process.argv.includes('--groups')
-const motion=groups||process.argv.includes('--motion')
+const settle=process.argv.includes('--settle')
+const motion=groups||settle||process.argv.includes('--motion')
 const pace=process.argv.includes('--pace')
 const timed=Number(process.env.REPLAY_FRAMES??90)
-const output='artifacts/scans'+(rigid?'-rigid':'')+(groups?'-groups':motion?'-motion':'')+(baseline?'-reference':'')
+const output='artifacts/scans'+(rigid?'-rigid':'')+(groups?'-groups':motion?'-motion':'')+(settle?'-settle':'')+(baseline?'-reference':'')
 const width=motion?1920:640,height=motion?1080:432,tileW=groups?640:300,tileH=groups?360:motion?169:202
 const root=resolve('public/assets')
 const disk=process.argv.includes('--sheet')
@@ -192,7 +193,8 @@ async function run(){
   const gpu=await gpuTarget(width,height,{timestamps:motion})
   globalThis.self.URL=URL
   const renderer=gpu.newRenderer()
-  const rows=[],tiles=[]
+  const rows=[],tiles=[],crops=[]
+  const cw=320,ch=192
   let gi,camera,previous,count=0
   async function frames(n){
     for(let i=0;i<n;i++){await gpu.renderFrame(gi);count++}
@@ -257,11 +259,31 @@ async function run(){
         })
         count+=timed
         const moving=await frames(0)
-        const held=await frames(12)
+        const one=settle?await frames(1):null
+        const four=settle?await frames(3):null
+        const held=await frames(settle?8:12)
+        let drift
+        if(settle){
+          const end=await frames(24)
+          drift=[moving,one,four,held].map((frame,i)=>({
+            heldFrames:[0,1,4,12][i],...localDrift(frame,end,width,height)
+          }))
+          if(disk){
+            // Keep only the worst patch, at the same location on all three frames.
+            const {x,y}=drift[0]
+            const left=Math.min(width-cw,Math.max(0,x+8-cw/2))
+            const top=Math.min(height-ch,Math.max(0,y+8-ch/2))
+            for(const [col,frame] of [moving,one,end].entries()){
+              const input=await sharp(frame,{raw:{width,height,channels:4}})
+                .extract({left,top,width:cw,height:ch}).png().toBuffer()
+              crops.push({input,top:ch*index,left:col*cw})
+            }
+          }
+        }
         const digest=bytes=>createHash('sha256').update(bytes).digest('hex').slice(0,16)
         const row={path:path.split(sep).join('/'),triangles:info.triangles,lighting:info.worldLighting,
           instances:info.instanceCount,stress,grid:[renderW,renderH,traceW,traceH],frames:timed,pace,first:digest(first),moving:digest(moving),
-          held:digest(held),move:delta(first,moving),stop:delta(moving,held),...measured}
+          held:digest(held),move:delta(first,moving),stop:delta(moving,held),drift,...measured}
         assert(row.move>0 && row.first!==row.moving,'No response on '+path)
         assert(row.measuredSpanMs?.n>0,'No GPU samples on '+path)
         rows.push(row)
@@ -305,13 +327,16 @@ async function run(){
     renderer.dispose()
     gpu.dispose()
   }
+  if(disk||motion)await mkdir('artifacts',{recursive:true})
   if(disk){
-    await mkdir('artifacts',{recursive:true})
+    if(settle){
+      await sharp({create:{width:cw*3,height:ch*loads,channels:3,background:'black'}})
+        .composite(crops).png().toFile(output+'.png')
+    }
     await sharp({create:{width:tileW*cols,height:tileH*Math.ceil(loads/cols),channels:3,background:'black'}})
       .composite(tiles).webp({quality:93}).toFile(output+'.webp')
   }
   if(disk||motion){
-    await mkdir('artifacts',{recursive:true})
     await writeFile(output+'.json',JSON.stringify({adapter:gpu.adapter,frames:count,rows},null,2)+'\n')
   }
   console.log('Passed',rows.length,groups?'groups of glTF assets in':'glTF assets in',count,'frames')

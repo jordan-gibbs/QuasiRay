@@ -518,7 +518,6 @@ export class HybridGaussianPtEngine {
   private atlasRects = new Float32Array(MAX_ATLAS_TEXTURES * 4);
   private transCenter = new THREE.Vector3();
   private transRadius = 0;
-  private readonly extentCenter = new THREE.Vector3();
   private instanceCount = 1;
   private instanceUniformData = new Float32Array(MAX_TLAS_INSTANCES * TLAS_INSTANCE_FLOATS);
   private interiorAperture: InteriorApertureDescriptor | null = null;
@@ -767,7 +766,7 @@ export class HybridGaussianPtEngine {
     const hull=usesHull(experiment?.variant);
     this.hullCapable=hull;
     const noHull='fn hullVisits(node:u32,q:vec3f,z:f32)->vec4u{return vec4u(0u);}';
-    const glassModule = makeModule('GlassTransport', commonTrace + noHull+'\n'+pairedDiskWGSL+'\n'+mobileLookupWGSL+'\n'+glassTraceWGSL+(windows?'':'\nfn diskVisibility(o:vec3f,d:vec3f,r:f32,lo:f32,hi:f32,solar:bool,first:bool)->f32{return -1.;}\n')+
+    const glassModule = makeModule('GlassTransport', commonTrace + noHull+'\n'+pairedDiskWGSL+'\n'+mobileLookupWGSL+'\n'+glassTraceWGSL+(windows?'':'\nfn countOptical(c:vec2i,m:vec4f){}\nfn diskVisibility(o:vec3f,d:vec3f,r:f32,lo:f32,hi:f32,solar:bool,first:bool)->f32{return -1.;}\n')+
       (slots?'\n'+additionalLightsWGSL:'')+(windows?'\n'+(experiment?.variant==='prismWeave'?lensVisibilityWGSL:usesOpticalShadow(experiment?.variant) && (experiment?.variant==='prismDiskEdge'||experiment?.variant==='prismLink')?coneVisibilityWGSL:
         'fn diskVisibility(o:vec3f,d:vec3f,r:f32,lo:f32,hi:f32,solar:bool,first:bool)->f32{return -1.0;}')+'\n'+windowVisibilityWGSL:''));
     const contacts=usesContactRays(experiment?.variant);
@@ -2635,6 +2634,11 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     const refineMirrors=this.mirrorPipeline && div>1 && (this.hasMirror || fineGloss);
     const useSplitLighting = this.gameResolveActive || useTemporalSr || reqUpscaleMode === 'off';
     const separate=!!this.additionalPipeline && numLights>3 && useSplitLighting;
+    // Count visible polished interfaces on the GPU before tracing their
+    // native rays. A union of glass bounds includes empty space, hidden
+    // back layers and offscreen geometry, especially after a rigid edit.
+    const stableGlass=this.hasRefractor && this.weave && !lensJitter;
+    const refineGlass=stableGlass && !!this.windowPipeline && div>1 && useSplitLighting;
     let opticalMode=0;
     let finiteVisibility=false;
     if(this.finiteGuide && this.finiteReceiver && this.weave && this.hasTransmissive &&
@@ -2711,31 +2715,9 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
         new Float32Array(ab, 3968, 12).fill(0);
       }
       new Float32Array(ab, 4016, 64).set(axes);
-      // Bits 24..27 of traceFlags are occupied by the glass sampling phase.
-      // Keep visibility reuse independent of lens jitter and transmission.
-
-
-      const stableGlass=this.hasRefractor && this.weave && !lensJitter;
-      let area=0;
-      if(stableGlass && this.bvhData){
-        const b=this.bvhData;
-        if(b.staticTransRadius>0)area=(b.staticTransRadius/Math.max(.01,b.staticTransCenter.distanceTo(camPos)))**2;
-        if(b.dynamicHasTransmissive){
-          const center=this.extentCenter;
-          for(const obj of b.dynamicInstances){
-            if(!obj.hasTransmissive || !obj.root.visible)continue;
-            const world=obj.curModelMatrix;
-            center.copy(obj.transLocalCenter).applyMatrix4(world);
-            area+=(obj.transLocalRadius*world.getMaxScaleOnAxis()/Math.max(.01,center.distanceTo(camPos)))**2;
-          }
-        }
-      }
-      const extent=this.fullH*unjitteredProj.elements[5]*Math.sqrt(area);
-      const refine=this.hasRefractor && this.weave && div>1 && useSplitLighting && !lensJitter ?
-        Math.min(1,Math.max(0,(670-extent)/270)):0;
       // Only centered native samples have deterministic primary glass paths.
       // Test exact transforms, including edits below the motion thresholds.
-      const capture=refine>0 && this.nativeFootprints &&
+      const capture=refineGlass && this.nativeFootprints &&
         !geometryMoved && !particlesActive && !hardReset && (this.nativeVisibilityBuffer?.size ?? 0)>32 &&
         maxMatDiff===0 && this.prevCamPos.equals(camPos) && this.hasPrevViewProj &&
         this.bvhData?.dynamicInstances.every(obj=>!obj.root.visible || obj.curModelMatrix.equals(obj.root.matrixWorld));
@@ -2751,7 +2733,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
         (this.diskFilter && (!geometryMoved || mixedEdit) && !particlesActive ? unchangedShadows : 0) | (separate?256:0) | (groupLobes?1024:0) | (useReflectionLinks?0x80000000:0) | (finiteVisibility?2048:0) |
           (opticalMode<<12) | (opticalMode===2 && fixedSun?16384:0),
         lightChanged !== 0 && !propOnly && sourceMotion ? 1 : 0,
-        this.diskFilter && lightChanged === 2 && !propOnly ? 1 : 0, this.recoveringDisks | (causticsActive?256:0) | (stableGlass?512:0) | (causticMask===0?1024:0) | (Math.round(refine*65535)<<16),
+        this.diskFilter && lightChanged === 2 && !propOnly ? 1 : 0, this.recoveringDisks | (causticsActive?256:0) | (stableGlass?512:0) | (causticMask===0?1024:0) | (refineGlass?2048:0),
       ]);
       if(this.solar){
         // visit.hi.w is reserved for the per-frame native contact phase.
@@ -3473,11 +3455,18 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     let effectiveRawDirect = this.rawDirectTex;
     let effectiveRawSpec = this.rawSpecTex;
     if (this.hasTransmissive !== 0) {
+      // The first word counts allocated tiles. The second counts visible
+      // glass, including paths that reuse history. Keep cached tiles intact.
+      if(refineGlass){
+        if(opticalMode===1)enc.clearBuffer(this.nativeVisibilityBuffer!,0,8);
+        else enc.clearBuffer(this.nativeVisibilityBuffer!,4,4);
+      }
       const glassPipeline = this.glass.get();
       const bg = this.getBg(`p2b_${gActiveIdx}_${gCur}`, () =>
         this.device.createBindGroup({
           layout: glassPipeline.getBindGroupLayout(0),
           entries: [
+            ...(this.windowPipeline?[{binding:25,resource:{buffer:this.nativeVisibilityBuffer!}}]:[]),
             { binding: 0, resource: { buffer: this.traceUniformBuf } },
             { binding: 1, resource: this.getView(curWorldPosTex) },
             { binding: 2, resource: this.getView(worldNormGPU) },
@@ -3866,7 +3855,6 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
         pass.end();
       }
       if(this.windowPipeline && this.hasTransmissive && div>1){
-        if(opticalMode===1)enc.clearBuffer(this.nativeVisibilityBuffer!,0,4);
         const pipeline=this.windowPipeline.get();
         const group=this.getBg('window_'+gCur+'_'+lastAtrousIdx+'_'+gActiveIdx,()=>this.device.createBindGroup({
           layout:pipeline.getBindGroupLayout(0),

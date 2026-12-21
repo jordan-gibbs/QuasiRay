@@ -68,6 +68,10 @@ The default is 30 warmup frames, 90 timed frames and 12 held frames per scene. S
 - `measuredSpanMs` summarizes intervals between the first and last GPU timestamps. Check its sample count against `frames` before comparing percentiles.
 - `stop` measures mean absolute RGB change in a central crop between the last moving frame and the twelfth held frame, on a 0–255 scale. A small mean can hide a localized artifact.
 
+Add `--settle` to either motion test for a longer stop. For example, run `node tools/sdk-scans.mjs --groups --settle --sheet`. The `-settle.json` report compares the last moving frame and held frames 1, 4 and 12 against held frame 36. Each `drift` entry includes the full-frame mean, rounded 99th percentile, number of pixels above 12 levels and the largest mean change on a grid of 16 × 16 blocks. Changes are absolute RGB differences averaged over the three channels, on a 0–255 scale. The last frame is a stability reference. An incorrect image that never changes will also score zero.
+
+With `--sheet`, the extra PNG shows the worst region from the last moving frame, the first held frame and the final frame in that order. The crops keep the same coordinates within a row. They can move between runs if the worst region changes. No raw frame sequence is written.
+
 ### Testing moving surfaces
 
 Run `npm run test:rigid` for the [paired replay](../tools/sdk-rigid.mjs) and the scan suite with a movable floor and wall. The replay runs six 768 × 512 Ultra scenes twice. First the room is fixed, then every mesh can move. A blocker, object, camera and lights move together. After stopping, the key changes power and color in one frame. Finally the entire movable scene translates together with the lights and camera, so relative positions should stay the same.
@@ -104,6 +108,10 @@ After building the SDK, run `node tools/sdk-optics.mjs` for the frame-by-frame c
 At 1080p Ultra on the RTX 5070 Ti, median GPU time in the fixed-camera replay fell from 13.76 to 12.91 ms compared with `5bccd06`. The glass and shadow pass accounted for that change, from 2.43 to 1.57 ms. When the camera and objects moved together the cache was bypassed and the median stayed near 14.5 ms. Each run used 360 measured frames with `--profile`. Opening, moving and held image hashes matched between builds on both paths. GPU times exclude host stalls and browser presentation.
 
 Use `--motion` on either glass replay to add 32 simultaneous camera, object and light updates to every scene. To check the candidate against a compatible earlier build, set `QUASIRAY_REFERENCE` to the earlier SDK entry. The control forces fresh traversal in the earlier build while the candidate uses its normal reuse decisions. The replay checks every frame and identifies the scene and frame on a mismatch.
+
+Native glass detail depends on the approximate screen area of the frontmost polished glass. The renderer counts the visible interfaces on the ray grid before checking for reusable paths. Each sample contributes the number of render pixels in its cell. Offscreen or fully occluded objects cannot increase the count. Thin sheets and rough glass use their own paths. Up to 225,000 covered pixels get full detail, then the renderer blends toward the coarse result until the previous limit of a 670-pixel diameter disk. This estimates work from coverage. Expensive overlapping refractions can still take longer than a single interface with identical coverage.
+
+Run `node tools/sdk-optics.mjs --coverage` to zoom through both thresholds at 1103 × 735. A test shader reads the area counter on selected frames. The check requires all three detail ranges, unchanged counts during lighting-only edits and identical pixels with fresh and reused paths. The running demo never reads this counter back to the CPU.
 
 ### Inspecting wall lighting and the cover
 

@@ -105,9 +105,25 @@ fn lensFootprint(c:vec2i,wp:vec4f,n:vec3f,g:vec3f,mat:vec4f,key:f32,cosV:f32)->L
 // A receiver tile needs one block. Exhaustion falls back to live rays.
 struct OpticalPool {
   tiles:atomic<u32>,
+  visible:atomic<u32>, // uses existing padding before the 16-byte entries
   entries:array<vec4u>,
 };
 @group(0) @binding(25) var<storage,read_write> opticalPool:OpticalPool;
+fn polishedInterface(n:vec4f,p:vec4f,am:vec4f)->bool{
+  return p.w>.5 && n.w<=.045 && dot(n.xyz,n.xyz)>.05 && am.w>=0.;
+}
+
+// Include static paths. A trace cell represents a clipped square of native
+// pixels. Only its frontmost surface can request the detailed glass path.
+fn countOptical(c:vec2i,m:vec4f){
+  if((params.lightMotion.w&2048u)==0u || m.r<=.05){return;}
+  if(polishedInterface(textureLoad(worldNormTex,c,0),textureLoad(worldPosTex,c,0),
+                       textureLoad(albedoMetTex,c,0))){
+    let size=min(vec2u(params.counts.w),params.dims.zw-vec2u(c));
+    atomicAdd(&opticalPool.visible,size.x*size.y);
+  }
+}
+
 var<workgroup> needsTile:atomic<u32>;
 var<workgroup> assignedTile:vec2u;
 var<private> receiverSlot:u32;
@@ -599,12 +615,15 @@ fn windowVisibility(@builtin(global_invocation_id) id:vec3u, @builtin(local_invo
   if(!valid){return;}
   var result=vec4f(-1.0,-1.0,-1.0,0.0);
 
-  let detail=f32(params.lightMotion.w>>16u)/65535.;
-  if(m.r>.05 && detail>0.){
+  if(m.r>.05 && (params.lightMotion.w&2048u)!=0u){
+    // Saturate the budget near a 535 px disk. Retain the old 670 px
+    // upper cutoff, expressed in covered pixels, with a smooth handoff.
+    let area=f32(atomicLoad(&opticalPool.visible));
+    let detail=1.-smoothstep(225000.,PI*335.*335.,area);
     let n=textureLoad(worldNormTex,c,0);
     let p=textureLoad(worldPosTex,c,0);
     let am=textureLoad(albedoMetTex,c,0);
-    if(p.w>.5 && n.w<=.045 && dot(n.xyz,n.xyz)>.05 && am.w>=0.){
+    if(detail>0. && polishedInterface(n,p,am)){
       let optics=opticalDetail(c,m,n,p,am);
       let tag=round(spread*7.);
       textureStore(rawDirectOut,c,vec4f(optics,-(2.*tag+detail)));
