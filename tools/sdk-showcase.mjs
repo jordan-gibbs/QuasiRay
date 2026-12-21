@@ -2,6 +2,7 @@
 // presentation clock. Time a steady-state queue with at most 2 frames
 // in flight. Capture the first, moving and held images outside timing.
 import { scenes } from './load-showcase.mjs'
+import { PerformanceObserver } from 'node:perf_hooks'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { PerspectiveCamera, Vector3 } from 'three/webgpu'
@@ -73,7 +74,7 @@ function summary(a){
 }
 // Match delayed timestamps by submission. GPU timestamps share a clock
 // with each other, not with performance.now(). Never subtract across clocks.
-function timingReport(wall,spans,stalls){
+function timingReport(wall,spans,stalls,passes,starts,collections){
   const work=[],gaps=[]
   const gpuMs=i=>spans[i]?Number(spans[i].last-spans[i].first)/1e6:null
   const gapMs=i=>spans[i]&&spans[i-1]?Number(spans[i].first-spans[i-1].last)/1e6:null
@@ -93,7 +94,19 @@ function timingReport(wall,spans,stalls){
       frame,gpuMs:gpuMs(frame),gapMs:gapMs(frame)
     }))
   }
-  return {measuredSpanMs:dist(work),betweenSpansMs:dist(gaps)}
+  // GC entries and frame starts both use the Node performance clock. A
+  // collection may span multiple intervals. Only count the actual overlap.
+  const overlap=starts.map((start,i)=>{
+    const stop=start+wall[i]
+    let ms=0
+    for(const [a,b] of collections)ms+=Math.max(0,Math.min(stop,b)-Math.max(start,a))
+    return ms
+  })
+  for(const stall of stalls)stall.gcMs=+overlap[stall.frame].toFixed(3)
+  const passMs=[...passes].map(([name,times])=>({name,...dist(times.filter(Number.isFinite))}))
+    .sort((a,b)=>b.median-a.median)
+  return {measuredSpanMs:dist(work),betweenSpansMs:dist(gaps),passMs,
+    gcMs:+overlap.reduce((a,b)=>a+b,0).toFixed(3)}
 }
 function capture(gpu,pixels,name){
   let min=255,max=0
@@ -136,6 +149,7 @@ async function run(){
         }else s.seedCourt(balls,camera,target)
       }
       const renderer=gpu.newRenderer()
+      let observer
       const gi=new QuasiRayRenderer(renderer,world.scene,camera,{
         lighting:'dynamic',quality:'ultra',autoExposure:false,
         hdri:studio?s.studioFill():s.skyMap(),hdriExposure:studio?.64:daylight?s.courtLooks.daylight.exposure:s.duskExposure,
@@ -143,9 +157,13 @@ async function run(){
         bloom:{strength:.022},lensOptics:{vignette:.18}
       })
       try{
+        const beginInit=performance.now()
         await gi.init()
+        const initMs=Math.round(performance.now()-beginInit)
         gi.notifyLightChanged()
-        for(let i=0;i<6;i++)await gpu.renderFrame(gi)
+        await gpu.renderFrame(gi)
+        const firstFrameMs=Math.round(performance.now()-beginInit)
+        for(let i=1;i<6;i++)await gpu.renderFrame(gi)
         const prepMs=Math.round(performance.now()-start)
         const first=capture(gpu,await gpu.pixels(),name+'-opening')
         const info=gi.getStats()
@@ -168,6 +186,12 @@ async function run(){
           const ms=[],stalls=[],spans=[]
           const timer=profile?gi.engine.profiler:null
           if(timer)assert(timer.supported,'Profiling requires GPU timestamp queries')
+          const passes=new Map(),starts=[],collections=[]
+          const collect=entries=>{
+            for(const e of entries)collections.push([e.startTime,e.startTime+e.duration])
+          }
+          observer=profile?new PerformanceObserver(list=>collect(list.getEntries())):null
+          observer?.observe({entryTypes:['gc']})
           let last=null,rest=1
           for(let i=0;i<frames;i++){
             const begin=performance.now()
@@ -182,7 +206,17 @@ async function run(){
               assert.equal(balls.count,daylight && pose==='orbit'?0:3)
             }
             gi.notifyLightGliding()
-            if(timer)timer.onFrame=(first,last)=>{spans[i]={first,last}}
+            if(timer){
+              starts.push(begin)
+              // The profiler captures callbacks on submit. Missing readbacks
+              // leave a hole, and repeated passes sum within their own frame.
+              timer.onFrame=(first,last)=>{spans[i]={first,last}}
+              timer.onPass=(name,ms)=>{
+                let times=passes.get(name)
+                if(!times)passes.set(name,times=[])
+                times[i]=(times[i]??0)+ms
+              }
+            }
             gi.render()
             const submit=performance.now()-begin
             const done=gpu.device.queue.onSubmittedWorkDone()
@@ -205,16 +239,21 @@ async function run(){
               ...(profile?{sleepMs:+sleepMs.toFixed(2),fenceMs:+fenceMs.toFixed(2)}:{})})
             ms.push(dt)
           }
-          if(timer)timer.onFrame=undefined
+          if(timer){
+            timer.onFrame=timer.onPass=undefined
+            collect(observer.takeRecords())
+            observer.disconnect()
+          }
           const moving=capture(gpu,await gpu.pixels(),name+'-'+pose)
           assert.notEqual(moving,first)
           for(let i=0;i<24;i++)await gpu.renderFrame(gi)
           const held=capture(gpu,await gpu.pixels(),name+'-'+pose+'-held')
           console.log(JSON.stringify({name,pose,arch,pace,version:info.version,prepMs,frames,grid,triangles:info.triangles,
             links:info.worldLighting,giMs:gi.getStats().gpuGiMs,stalls,first,moving,held,...summary(ms),
-            ...(profile?timingReport(ms,spans,stalls):{})}))
+            ...(profile?{initMs,firstFrameMs,...timingReport(ms,spans,stalls,passes,starts,collections)}:{})}))
         }
       }finally{
+        observer?.disconnect()
         gi.dispose();renderer.dispose();balls.dispose();space.dispose();world.dispose()
       }
     }
