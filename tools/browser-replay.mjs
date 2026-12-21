@@ -6,8 +6,9 @@ import { makeCourt, Space, LightBalls, fitView, openingView, seedCourt, skyMap,
   duskExposure, FrameQueue, visibleFrames } from './showcase-scenes'
 
 const output=document.querySelector('output')
-const rigid=new URLSearchParams(location.search).has('rigid')
-const label=rigid?'Movable shell':'Fixed shell'
+const options=new URLSearchParams(location.search)
+const rigid=options.has('rigid'),lights=options.has('lights')
+const label=(rigid?'Movable shell':'Fixed shell')+(lights?' · Light motion only':'')
 const fail=e=>{output.textContent='Replay failed. '+e.message;console.error(e)}
 const display=lines=>{output.textContent=lines.join('\n')}
 
@@ -61,14 +62,16 @@ async function run(){
       const i=frame-warmup
       if(i>=0){
         times.push(now)
-        const u=i/(total-1),angle=u*Math.PI*2
-        camera.position.copy(arm).applyAxisAngle(up,-.19*(1-Math.cos(angle))).add(target)
-        camera.lookAt(target)
-        glass.position.z=rest.z+.42*Math.sin(angle*2)
-        column.position.x=columnRest.x+.65*Math.sin(angle)
+        if(!lights){
+          const u=i/(total-1),angle=u*Math.PI*2
+          camera.position.copy(arm).applyAxisAngle(up,-.19*(1-Math.cos(angle))).add(target)
+          camera.lookAt(target)
+          glass.position.z=rest.z+.42*Math.sin(angle*2)
+          column.position.x=columnRest.x+.65*Math.sin(angle)
+        }
         balls.advance(.5/60)
         gi.notifyLightGliding()
-        if(i%90===0)display([...stats(),'Moving camera, glass, column and three lights · '+i+' / '+total])
+        if(i%90===0)display([...stats(),(lights?'Three bouncing lights':'Moving camera, glass, column and three lights')+' · '+i+' / '+total])
       }
       gi.render()
       const done=device.queue.onSubmittedWorkDone()
