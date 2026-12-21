@@ -1,23 +1,27 @@
 // Development-only browser test. Fixed output and trace grids, no image
 // readbacks, and the same bounded requestAnimationFrame loop as the viewer.
 import { PerspectiveCamera,Vector3,WebGPURenderer } from 'three/webgpu'
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
+import { groupMotion,scanFixture } from './scan-rig.mjs'
+import { captureFrame,gpuTimings } from './gpu-timings.mjs'
 import { courtMotion } from './court-motion.mjs'
 import { QuasiRayRenderer } from '../src/sdk/index'
 import { makeCourt, Space, LightBalls, fitView, openingView, seedCourt, skyMap,
-  duskExposure, FrameQueue, visibleFrames } from './showcase-scenes'
+  courtLooks, lightCourt, FrameQueue, visibleFrames } from './showcase-scenes'
 
 const output=document.querySelector('output')
 const options=new URLSearchParams(location.search)
 const rigid=options.has('rigid'),lights=options.has('lights')
-const label=(rigid?'Movable shell':'Fixed shell')+(lights?' · Light motion only':'')
+const sky=options.has('daylight')?'daylight':'dusk'
+const look=courtLooks[sky]
+const scans=options.has('scans')
+const label=scans?'Five scans · Two lenses':sky+' · '+(rigid?'Movable shell':'Fixed shell')+(lights?' · Light motion only':'')
 const fail=e=>{output.textContent='Replay failed. '+e.message;console.error(e)}
 const display=lines=>{output.textContent=lines.join('\n')}
 
-async function run(){
-  const width=1920,height=1080
-  const renderer=new WebGPURenderer({canvas:document.querySelector('canvas'),antialias:false})
-  renderer.setSize(width,height,false)
+function courtReplay(width,height){
   const world=makeCourt(),space=new Space(world),balls=new LightBalls(space)
+  lightCourt(world,sky,look.angle,look.elevation,look.power)
   const camera=new PerspectiveCamera(40,width/height,.035,100),target=new Vector3()
   fitView(camera,width/height)
   openingView(camera,target)
@@ -25,9 +29,45 @@ async function run(){
   const move=courtMotion(world,camera,target)
   const roots=[...world.objects.values()]
   if(rigid)roots.push(world.shell)
-  const gi=new QuasiRayRenderer(renderer,world.scene,camera,{
-    lighting:'dynamic',quality:'ultra',autoExposure:false,hdri:skyMap(),hdriExposure:duskExposure,
-    dynamicObjects:roots,bloom:{strength:.022},lensOptics:{vignette:.18}
+  return {scene:world.scene,camera,
+    settings:{hdri:skyMap(),hdriExposure:look.exposure,dynamicObjects:roots,bloom:{strength:.022},lensOptics:{vignette:.18}},
+    description:lights?'Three bouncing lights':'Moving camera, glass, column and three lights',
+    move(i,total){
+      if(!lights)move(i,total)
+      balls.advance(.5/60)
+    },
+    dispose(){balls.dispose();space.dispose();world.dispose()}
+  }
+}
+
+async function scanReplay(width,height){
+  // Keep the heavy overlapping-glass trajectory reproducible without
+  // downloading the other twenty assets in the development collection.
+  const paths=[
+    'sunlit_loft/potted_plant_02/potted_plant_02_2k.gltf',
+    'sunlit_loft/book_encyclopedia_set_01/book_encyclopedia_set_01_2k.gltf',
+    'lion_head/lion_head_4k.gltf',
+    'sunlit_loft/tea_set_01/tea_set_01_1k.gltf',
+    'sunlit_loft/wine_bottles_01/wine_bottles_01_1k.gltf',
+  ]
+  display([label,'Loading source glTFs…'])
+  const loader=new GLTFLoader()
+  const models=await Promise.all(paths.map(async path=>(await loader.loadAsync('/assets/'+path)).scene))
+  const stage=scanFixture(models[0],width,height,rigid)
+  const move=groupMotion(stage,models.slice(1),true)
+  return {...stage,description:'Scans, overlapping lenses, moving lights and camera',
+    settings:{hdri:'studio',hdriExposure:.2},
+    move(i,total){move(stage.camera,(i+1)/total)}
+  }
+}
+
+async function run(){
+  const width=1920,height=1080
+  const renderer=new WebGPURenderer({canvas:document.querySelector('canvas'),antialias:false})
+  renderer.setSize(width,height,false)
+  const replay=scans?await scanReplay(width,height):courtReplay(width,height)
+  const gi=new QuasiRayRenderer(renderer,replay.scene,replay.camera,{
+    lighting:'dynamic',quality:'ultra',autoExposure:false,...replay.settings
   })
   const start=performance.now()
   display([label+' · 1920 × 1080','Preparing WebGPU pipelines…'])
@@ -35,51 +75,75 @@ async function run(){
   const device=renderer.backend.device
   const queue=new FrameQueue()
   const total=360,warmup=30,times=[]
-  let dropped=0,broken=false,frame=0,ready=0
+  const timer=gi.engine?.profiler,spans=new Array(total),passes=new Map(),submits=[]
+  let dropped=0,broken=false,frame=0,ready=0,drained=0
+  const idle=[]
   const reject=e=>{broken=true;fail(e)}
   const stats=()=>{
     const s=gi.getStats()
-    const {displayW,displayH,traceW,traceH}=s.resolution
+    const {displayW,displayH,renderW,renderH,traceW,traceH}=s.resolution
     return [label+' · '+s.activeTier+' · '+displayW+' × '+displayH,
-      'Trace '+traceW+' × '+traceH+' · '+s.worldLighting]
+      'Render '+renderW+' × '+renderH+' · Trace '+traceW+' × '+traceH+' · '+s.worldLighting,
+      s.triangles.toLocaleString()+' triangles · '+s.instanceCount+' instances']
   }
-  function finish(end){
+  function finish(){
     const first=times[0]
     const intervals=times.slice(1).map((t,i)=>t-times[i]).sort((a,b)=>a-b)
     const quant=p=>intervals[Math.ceil(intervals.length*p)-1].toFixed(2)
-    const fps=1000*total/(end-first)
+    const fps=1000*total/(drained-first)
+    const emptyFps=1000*(idle.length-1)/(idle.at(-1)-idle[0])
+    if(timer)timer.onFrame=timer.onPass=undefined
+    const {measuredSpanMs:gpu,completionMs,passMs}=gpuTimings(spans,passes)
+    const gpuLine=gpu?[
+      'GPU work · '+gpu.n+' samples · median '+gpu.median+' · p95 '+gpu.p95+' · max '+gpu.max+' ms',
+      gpu.late+' GPU spans above 16.67 ms · '+(completionMs?completionMs.late+' / '+completionMs.n+' late completions · '+completionMs.lateWithGap+' with work in budget':'no adjacent intervals'),
+      ...passMs.slice(0,5).map(p=>p.name+' · '+p.median+' / '+p.p95+' ms'),
+    ]:['GPU timestamps unavailable']
+    submits.sort((a,b)=>a-b)
     display([...stats(),total+' frames · '+fps.toFixed(1)+' FPS including final GPU drain',
+      'Browser with rendering paused · '+emptyFps.toFixed(1)+' callbacks/s over '+(idle.length-1)+' intervals',
       'Frame intervals in ms · median '+quant(.5)+' · p95 '+quant(.95)+' · p99 '+quant(.99),
       'Longest '+quant(1)+' ms · '+intervals.filter(t=>t>40).length+' over 40 ms · '+dropped+' queue skips',
+      'CPU submit · p95 '+submits[Math.ceil(submits.length*.95)-1].toFixed(2)+' · max '+submits.at(-1).toFixed(2)+' ms',
+      ...gpuLine,
       'Time to first frame '+ready.toFixed(1)+' s · '+device.adapterInfo?.vendor])
   }
-  const stop=visibleFrames(()=>{
+  const stop=visibleFrames(time=>{
     if(broken)return false
+    // Measure the browser's own animation cadence in this same visible tab.
+    // Start after the last queue fence and exclude idle callbacks from FPS.
+    if(frame===warmup+total){
+      if(!drained)return true
+      idle.push(time)
+      if(idle.length<=45)return true
+      finish()
+      return false
+    }
     if(queue.full){if(frame>=warmup)dropped++;return true}
     try{
       const now=performance.now()
       const i=frame-warmup
       if(i>=0){
         times.push(now)
-        if(!lights)move(i,total)
-        balls.advance(.5/60)
+        if(timer?.supported)captureFrame(timer,i,spans,passes)
+        replay.move(i,total)
         gi.notifyLightGliding()
-        if(i%90===0)display([...stats(),(lights?'Three bouncing lights':'Moving camera, glass, column and three lights')+' · '+i+' / '+total])
+        if(i%90===0)display([...stats(),replay.description+' · '+i+' / '+total])
       }
       gi.render()
+      if(i>=0)submits.push(performance.now()-now)
       const done=device.queue.onSubmittedWorkDone()
       queue.track(done,reject)
       if(frame===0)done.then(()=>{ready=(performance.now()-start)/1000},reject)
       frame++
       if(frame===warmup+total){
-        done.then(()=>finish(performance.now()),reject)
-        return false
+        done.then(()=>{drained=performance.now()},reject)
       }
       return true
     }catch(error){reject(error);return false}
   },()=>{
-    if(frame>warmup&&frame<warmup+total)reject(new Error('Tab hidden during measurement. Reload to restart.'))
+    if(frame>warmup)reject(new Error('Tab hidden during measurement. Reload to restart.'))
   })
-  window.addEventListener('pagehide',()=>{stop();gi.dispose();renderer.dispose();balls.dispose();space.dispose();world.dispose()},{once:true})
+  window.addEventListener('pagehide',()=>{stop();gi.dispose();renderer.dispose();replay.dispose()},{once:true})
 }
 run().catch(fail)

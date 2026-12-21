@@ -1,6 +1,33 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { localDrift, measureReplay } from '../tools/measure-replay.mjs'
+import { captureFrame, gpuTimings } from '../tools/gpu-timings.mjs'
+
+test('delayed GPU callbacks keep submission order and sum repeated passes per frame',()=>{
+  const spans=new Array(3),passes=new Map(),timer={}
+  const callbacks=spans.fill(null).map((_,i)=>{
+    captureFrame(timer,i,spans,passes)
+    return {...timer}
+  })
+  callbacks[2].onFrame(40000000n,49000000n)
+  callbacks[2].onPass('trace',4)
+  callbacks[0].onPass('trace',2)
+  callbacks[0].onPass('trace',1)
+  callbacks[0].onPass('empty',NaN)
+  callbacks[0].onFrame(0n,11000000n)
+  callbacks[1].onFrame(13000000n,26000000n)
+  const r=gpuTimings(spans,passes)
+  assert.equal(r.measuredSpanMs.max,13)
+  assert.equal(r.completionMs.max,23)
+  assert.equal(r.completionMs.lateWithGap,1)
+  assert.deepEqual(r.passMs,[{name:'trace',n:2,median:3,p95:4,p99:4,max:4}])
+})
+
+test('a browser without GPU timestamps reports no samples',()=>{
+  assert.deepEqual(gpuTimings(new Array(360),new Map()),{
+    measuredSpanMs:null,betweenSpansMs:null,passMs:[],completionMs:null
+  })
+})
 
 test('GPU cadence counts gaps separately and never bridges a missing readback',async()=>{
   const profiler={supported:true}
