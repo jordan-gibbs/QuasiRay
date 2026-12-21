@@ -294,6 +294,7 @@ export class HybridGaussianPtEngine {
   private linkCount=0;
   private visibilityPipeline?: GPUComputePipeline;
   private additionalPipeline?:GPUComputePipeline;
+  private additionalFilter?:GPUComputePipeline;
   private finiteGuide?: ScenePipeline;
   private finiteReceiver?: ScenePipeline;
   private readonly quadLights:boolean;
@@ -1233,6 +1234,8 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
       this.weave ? undefined : this.prepareMaterialPasses(true),
       slots ? device.createComputePipelineAsync({label:'Additional emitters',layout:'auto',
         compute:{module:glassModule,entryPoint:this.quadLights?'additionalQuad':'additionalVisibility'}}).then(p=>{this.additionalPipeline=p;}) : Promise.resolve(),
+      slots ? device.createComputePipelineAsync({label:'Additional receiver',layout:'auto',
+        compute:{module:glassModule,entryPoint:'additionalReceiver'}}).then(p=>{this.additionalFilter=p;}) : Promise.resolve(),
       worldLighting && this.world.directional ? device.createComputePipelineAsync({
        label:'Directional reflection integration',layout:'auto',compute:{module:surfelModule,entryPoint:'filterReflection'}
       }).then(p=>{this.reflectionLinks=p}) : Promise.resolve(),
@@ -2657,6 +2660,17 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
             (lightData[b+4]>0 || lightData[b+5]>0 || lightData[b+6]>0)){finiteVisibility=true;break;}
       }
     }
+    // Bits 16–20 of lightMotion.x select soft visibility in slots 3–7.
+    // In glass scenes the finite disk pass already reconstructs point lights.
+    let additionalMask=0;
+    if(separate){
+      for(let i=3;i<numLights;i++){
+        const b=i*8, type=lightData[b+3];
+        if(type===0 && finiteVisibility)continue;
+        if(type!==-1 && lightData[b+7]<=0)continue;
+        if(lightData[b+4]>0 || lightData[b+5]>0 || lightData[b+6]>0)additionalMask|=1<<(i-3);
+      }
+    }
     const useReflectionLinks=this.world.active && this.world.directional && !!this.reflectionLinks &&
       this.linkCount>0 && this.linkCount<=this.device.limits.maxComputeWorkgroupsPerDimension &&
       (broadSky || pathGuide) && !skyGuide && !particlesActive && multiBounce>.001;
@@ -2739,7 +2753,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
       this.opticalValid=!!capture;
       new Uint32Array(ab, 4272, 4).set([
         (this.diskFilter && (!geometryMoved || mixedEdit) && !particlesActive ? unchangedShadows : 0) | (separate?256:0) | (groupLobes?1024:0) | (useReflectionLinks?0x80000000:0) | (finiteVisibility?2048:0) |
-          (opticalMode<<12) | (opticalMode===2 && fixedSun?16384:0),
+          (additionalMask<<16) | (opticalMode<<12) | (opticalMode===2 && fixedSun?16384:0),
         lightChanged !== 0 && !propOnly && sourceMotion ? 1 : 0,
         this.diskFilter && lightChanged === 2 && !propOnly ? 1 : 0, this.recoveringDisks | (causticsActive?256:0) | (stableGlass?512:0) | (causticMask===0?1024:0) | (refineGlass?2048:0),
       ]);
@@ -3822,7 +3836,10 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     if (useSplitLighting) {
       if(separate && this.additionalPipeline){
         const pipeline=this.additionalPipeline;
-        const bg=this.getBg('additional_'+gCur,()=>this.device.createBindGroup({
+        // Glass and temporal filtering have consumed opaque visibility.
+        // Reconstruct before the finite disk guide borrows it again.
+        const reconstruct=additionalMask!==0;
+        const bg=this.getBg('additional_'+gCur+'_'+Number(reconstruct),()=>this.device.createBindGroup({
           layout:pipeline.getBindGroupLayout(0),entries:[
             {binding:0,resource:{buffer:this.traceUniformBuf}},
             {binding:1,resource:this.getView(curWorldPosTex)},
@@ -3832,7 +3849,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
             {binding:9,resource:{buffer:this.bvhNodesBuf!}},
             {binding:10,resource:{buffer:this.triGeomBuf!}},
             {binding:11,resource:{buffer:this.triShadeBuf!}},
-            {binding:15,resource:this.getView(this.rawEmiNeeTex!)},
+            {binding:15,resource:this.getView(reconstruct?this.rawDirectTex!:this.rawEmiNeeTex!)},
             {binding:21,resource:this.getView(curGeomNormTex)},
             {binding:23,resource:{buffer:this.surfaceMaterialsBuf!}}
           ]}));
@@ -3843,6 +3860,23 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
         const block=this.quadLights?4:8;
         pass.dispatchWorkgroups(Math.ceil(this.traceW/block),Math.ceil(this.traceH/block));
         pass.end();
+        if(reconstruct){
+          const receiver=this.additionalFilter!;
+          const inputs=this.getBg('additionalReceiver_'+gCur,()=>this.device.createBindGroup({
+            layout:receiver.getBindGroupLayout(0),entries:[
+              {binding:0,resource:{buffer:this.traceUniformBuf}},
+              {binding:1,resource:this.getView(curWorldPosTex)},
+              {binding:7,resource:this.getView(this.rawDirectTex!)},
+              {binding:15,resource:this.getView(this.rawEmiNeeTex!)},
+              {binding:21,resource:this.getView(curGeomNormTex)}
+            ]}));
+          const resolve=enc.beginComputePass({label:'Additional receiver',
+            timestampWrites:this.profiler.timestampWritesFor('5b. Additional receiver')});
+          resolve.setPipeline(receiver);
+          resolve.setBindGroup(0,inputs);
+          resolve.dispatchWorkgroups(Math.ceil(this.traceW/8),Math.ceil(this.traceH/8));
+          resolve.end();
+        }
       }
       // Borrow the full-size scattering target before it is used. The small
       // set of native shadow corrections stays out of the temporal history.
