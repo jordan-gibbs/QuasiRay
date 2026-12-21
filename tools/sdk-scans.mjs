@@ -20,6 +20,7 @@ const groups=process.argv.includes('--groups')
 const settle=process.argv.includes('--settle')
 const motion=groups||settle||process.argv.includes('--motion')
 const pace=process.argv.includes('--pace')
+const pollBackoff=process.argv.includes('--poll-backoff')
 const timed=Number(process.env.REPLAY_FRAMES??90)
 const output='artifacts/scans'+(rigid?'-rigid':'')+(groups?'-groups':motion?'-motion':'')+(settle?'-settle':'')+(baseline?'-reference':'')
 const width=motion?1920:640,height=motion?1080:432,tileW=groups?640:300,tileH=groups?360:motion?169:202
@@ -139,7 +140,7 @@ async function run(){
         assert.deepEqual([renderW,renderH,traceW,traceH],[1920,1080,640,360])
         assert(info.instanceCount>=1+paths.length+Number(groups)+Number(stress) && info.triangles>24)
         if(rigid)assert(info.worldLighting.startsWith('world'),'Lost transport on '+path)
-        const measured=await measureReplay(gpu,gi,{frames:timed,profile:true,pace},i=>{
+        const measured=await measureReplay(gpu,gi,{frames:timed,profile:true,pace,pollBackoff},i=>{
           const t=(i+1)/timed
           if(move)return move(camera,t)
           const angle=t*Math.PI

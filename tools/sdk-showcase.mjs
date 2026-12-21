@@ -66,6 +66,7 @@ const mixed=process.argv.includes('--mixed'),lights=process.argv.includes('--lig
 assert(Number(daylight)+Number(mixed)+Number(lights)<=1,'Choose only one replay mode')
 const single=mixed||lights
 const pace=process.argv.includes('--pace')
+const pollBackoff=process.argv.includes('--poll-backoff')
 const profile=process.argv.includes('--profile')
 const frames=Number(process.env.REPLAY_FRAMES??(single?360:180))
 assert(Number.isSafeInteger(frames)&&frames>=30&&frames<=1800)
@@ -146,7 +147,7 @@ async function run(){
           }
           // Single-leg modes share the browser's opening trio and 30 warmup frames.
           for(let i=0;i<(single?24:20);i++)await gpu.renderFrame(gi)
-          const measured=await measureReplay(gpu,gi,{frames,profile,pace},i=>{
+          const measured=await measureReplay(gpu,gi,{frames,profile,pace,pollBackoff},i=>{
             if(move)move(i,frames)
             if(pose==='orbit'){
               const angle=.42*(.5-.5*Math.cos(Math.PI*i/(frames-1)))

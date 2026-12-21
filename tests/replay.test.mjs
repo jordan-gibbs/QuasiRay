@@ -117,3 +117,24 @@ test('a flicker at the screen edge is measured using only pixels inside the fram
   assert.deepEqual(localDrift(a,b,17,17),{mean:.8824,p99:0,maxBlock:255,over12:1,x:16,y:16})
   assert.deepEqual(localDrift(b,b,17,17),{mean:0,p99:0,maxBlock:0,over12:0,x:0,y:0})
 })
+
+test('polling control preserves pose order, outstanding work and the final fence',async t=>{
+  if(typeof Atomics.pause!=='function')return t.skip('Requires Node 24')
+  let rendered=0,drained=0
+  const gi={notifyLightGliding(){},render(){rendered++}}
+  const queue={onSubmittedWorkDone(){
+    const submitted=rendered
+    return new Promise(resolve=>setImmediate(()=>{drained=submitted;resolve()}))
+  }}
+  const gpu={device:{queue},errors:[]}
+  const options={frames:30,pollBackoff:true}
+  const result=await measureReplay(gpu,gi,options,i=>{
+    assert.equal(i,rendered)
+    assert.ok(rendered-drained<=1)
+  })
+  assert.equal(drained,30)
+  assert.ok(result.backoffTicks>0)
+  assert.equal(result.pollBackoffUs,100)
+  await assert.rejects(measureReplay(gpu,gi,{...options,pace:true},()=>{}),/Choose either/)
+  assert.equal(rendered,30)
+})

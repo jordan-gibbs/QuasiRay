@@ -66,8 +66,30 @@ export function localOvershoot(start,frame,end,width,height) {
     frame[i]-Math.max(start[i],end[i]),Math.min(start[i],end[i])-frame[i]))
 }
 
-export async function measureReplay(gpu,gi,{frames,profile,pace},pose){
+// Optional control for Dawn's Node event pump. Some builds post a fresh
+// immediate for every unsuccessful poll. On a busy queue this can dominate
+// allocation and GC. A short CPU pause once per event-loop turn lets the
+// current poll retire. All waits and the last GPU fence are still timed.
+// This is a CPU-intensive diagnostic, strictly outside the browser and SDK.
+const pollIntervalMs=.1
+function startPollBackoff(){
+  assert(typeof Atomics.pause==='function','Polling control needs Atomics.pause (Node 24)')
+  let count=0
+  function step(){
+    const start=performance.now()
+    do{Atomics.pause()}while(performance.now()-start<pollIntervalMs)
+    count++
+    next=setImmediate(step)
+    next.unref()
+  }
+  let next=setImmediate(step)
+  next.unref()
+  return {stop:()=>clearImmediate(next),ticks:()=>count}
+}
+
+export async function measureReplay(gpu,gi,{frames,profile,pace,pollBackoff=false},pose){
   assert(Number.isSafeInteger(frames)&&frames>=30&&frames<=1800)
+  assert(!(pollBackoff&&pace),'Choose either --poll-backoff or --pace')
   const ms=[],stalls=[],spans=new Array(frames)
   const timer=profile?gi.engine.profiler:null
   if(timer)assert(timer.supported,'Profiling requires GPU timestamp queries')
@@ -76,8 +98,9 @@ export async function measureReplay(gpu,gi,{frames,profile,pace},pose){
     for(const e of entries)collections.push([e.startTime,e.startTime+e.duration])
   }
   const observer=profile?new PerformanceObserver(list=>collect(list.getEntries())):null
-  observer?.observe({entryTypes:['gc']})
+  const backoff=pollBackoff?startPollBackoff():null
   try{
+    observer?.observe({entryTypes:['gc']})
     let last=null,rest=1
     for(let i=0;i<frames;i++){
       const begin=performance.now()
@@ -111,8 +134,10 @@ export async function measureReplay(gpu,gi,{frames,profile,pace},pose){
     }
     if(observer)collect(observer.takeRecords())
     return {stalls,...summary(ms),
+      ...(backoff?{pollBackoffUs:pollIntervalMs*1000,backoffTicks:backoff.ticks()}:{}),
       ...(profile?timingReport(ms,spans,stalls,passes,starts,collections):{})}
   }finally{
+    backoff?.stop()
     if(timer)timer.onFrame=timer.onPass=undefined
     observer?.disconnect()
   }
