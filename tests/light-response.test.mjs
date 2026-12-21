@@ -1,6 +1,6 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {phase,compareHeld,compareSweep,receiverPattern} from '../tools/light-response.mjs'
+import {phase,compareHeld,compareSweep,receiverPattern,contactBand} from '../tools/light-response.mjs'
 
 const areas=[[2,3],[5,7]]
 const rgb=(a,b)=>Float32Array.of(a,a,a,b,b,b)
@@ -55,4 +55,23 @@ test('receiver pattern measures alternating error at the trace spacing and respe
   errors[0]=NaN
   assert.deepEqual(measure(),{step:d,count:8,rms:2,over1:8})
   assert.throws(()=>receiverPattern(errors,w,h,0),RangeError)
+})
+
+test('contact band uses Euclidean distance, clips rows and omits the rim and nonreceivers',()=>{
+  const mask=Uint8Array.from([
+    2,1,1,1,1,1,
+    1,0,1,1,1,1,
+    1,1,1,1,1,1,
+    1,1,1,1,2,2
+  ])
+  const initial=mask.slice()
+  assert.deepEqual([...contactBand(mask,6,4,2)],[
+    0,1,1,0,0,0,
+    1,0,0,0,1,1,
+    1,0,0,1,1,1,
+    0,0,1,1,0,0
+  ])
+  assert.deepEqual(mask,initial)
+  assert.throws(()=>contactBand(mask,6,4,0),RangeError)
+  assert.throws(()=>contactBand(mask,6,3,1),RangeError)
 })

@@ -14,7 +14,7 @@ import sharp from 'sharp'
 import {pathToFileURL} from 'node:url'
 import {scenes} from './load-showcase.mjs'
 import {gpuTarget} from './gpu-target.mjs'
-import {receiverPattern} from './light-response.mjs'
+import {receiverPattern,contactBand} from './light-response.mjs'
 const s=await scenes(),w=960,h=540
 const poses=[6,18,27,35,51,70]
 const name=process.argv[2]||'open',generate=process.argv.includes('--generate')
@@ -173,6 +173,10 @@ async function score(index,mode) {
  // Compare the *change* in illumination between poses as well. Constant
  // material or exposure errors are otherwise liable to hide lag.
  const floor=contact?await groundMask():null
+ // At 540p the first two pixels are already scored in rim. Extend
+ // out to about 16 pixels, keeping the outer transition separate.
+ const band=contact?contactBand(floor,w,h,14):null
+ let nBand=0,sumBand=0,squareBand=0,biasBand=0,sharedBand=0,errorBand=0
  const residual=contact?new Float32Array(w*h).fill(NaN):null
  let nGround=0,sumGround=0,errorGround=0,sharedGround=0,nRim=0,sumRim=0
  if(previous?.mode!==mode)previous=undefined
@@ -190,10 +194,17 @@ async function score(index,mode) {
     m+=Math.abs(d);q+=d*d;n++;bias[c]+=d
     if(floor?.[p]===1){sumGround+=Math.abs(d);nGround++;signed+=d}
     if(floor?.[p]===2){sumRim+=Math.abs(d);nRim++}
+    if(band?.[p]){sumBand+=Math.abs(d);squareBand+=d*d;biasBand+=d;nBand++}
     if(shared){
       const observed=rgb[a]-previous.rgb[a],target=ref[b]-previous.ref[b]
       change+=Math.abs(observed-target);signal+=Math.abs(target);count++
-      if(floor?.[p]===1&&previous.floor[p]===1){errorGround+=Math.abs(observed-target);sharedGround++}
+      if(floor?.[p]===1&&previous.floor[p]===1){
+        const error=Math.abs(observed-target)
+        errorGround+=error;sharedGround++
+        // Use the union to capture both arrival and departure. The
+        // receiver must be visible and outside the rim in both poses.
+        if(band[p]||previous.band[p]){errorBand+=error;sharedBand++}
+      }
       dot+=observed*target;power+=target*target
     }
     if(y<h*.36){nWall++;mWall+=Math.abs(d)}
@@ -210,12 +221,15 @@ async function score(index,mode) {
  if(contact){
    assert(nGround>1000&&nRim>0&&(!previous||sharedGround>1000))
    rows.at(-1).rim={pixels:nRim/3,mae:sumRim/nRim}
+   assert(nBand>0&&(!previous||sharedBand>0))
+   rows.at(-1).band={pixels:nBand/3,mae:sumBand/nBand,rms:Math.sqrt(squareBand/nBand),bias:biasBand/nBand}
+   if(previous)motion.bandChange=errorBand/sharedBand
    const pattern=receiverPattern(residual,w,h,gi.engine.scaleDiv)
    assert(pattern.count>0)
    rows.at(-1).floor={pixels:nGround/3,mae:sumGround/nGround,pattern}
    if(previous)motion.floorChange=errorGround/sharedGround
  }
- previous={mode,rgb,ref,ballsMask,floor}
+ previous={mode,rgb,ref,ballsMask,floor,band}
 }
 try{
  await gi.init()
@@ -238,7 +252,8 @@ try{
   const avg=k=>+(transitions.reduce((sum,v)=>sum+v[k],0)/transitions.length).toFixed(4)
   console.log(JSON.stringify({name,rigid,automatic,studio,areaKey:!!panel,compare,mode,mae:get(r=>r.mae),upper:get(r=>r.upper),
     rms:get(r=>r.rmse),slope:get(r=>r.slope),bias:[0,1,2].map(i=>get(r=>r.bias[i])),
-    ...(contact?{ground:get(r=>r.floor.mae),floorPattern:get(r=>r.floor.pattern.rms),rim:get(r=>r.rim.mae),groundChange:avg('floorChange')}:{}),
+    ...(contact?{ground:get(r=>r.floor.mae),floorPattern:get(r=>r.floor.pattern.rms),rim:get(r=>r.rim.mae),groundChange:avg('floorChange'),
+      band:get(r=>r.band.mae),bandRms:get(r=>r.band.rms),bandBias:get(r=>r.band.bias),bandChange:avg('bandChange')}:{}),
     change:avg('change'),signal:avg('signal'),response:avg('response')}))
  }
 }finally{gi.dispose();renderer.dispose();balls?.dispose();space?.dispose();world.dispose();gpu.dispose()}

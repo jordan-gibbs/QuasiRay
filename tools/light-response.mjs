@@ -79,3 +79,22 @@ export function receiverPattern(errors,width,height,step){
   }
   return {step,count,rms:count?Math.sqrt(sum/count):null,over1}
 }
+
+// Mask values in the Cycles replay are 0 for excluded pixels, 1 for
+// interior floor and 2 for the two-pixel rim next to another object.
+// Measure the transition beyond that rim without counting the rim itself.
+export function contactBand(mask,width,height,radius){
+  if(!Number.isInteger(width)||width<1||!Number.isInteger(height)||height<1||
+     !Number.isInteger(radius)||radius<1||mask.length!==width*height)throw new RangeError('Invalid contact grid')
+  const band=new Uint8Array(mask.length)
+  for(let p=0;p<mask.length;p++){
+    if(mask[p]!==2)continue
+    const x=p%width,y=Math.floor(p/width)
+    for(let row=Math.max(0,y-radius);row<=Math.min(height-1,y+radius);row++){
+      const dx=Math.floor(Math.sqrt(radius*radius-(row-y)**2))
+      band.fill(1,row*width+Math.max(0,x-dx),row*width+Math.min(width,x+dx+1))
+    }
+  }
+  for(let p=0;p<band.length;p++)if(mask[p]!==1)band[p]=0
+  return band
+}
