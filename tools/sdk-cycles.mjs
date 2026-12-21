@@ -1,0 +1,161 @@
+// Optional independent Cycles comparison. Generate six denoised references
+// once, then repeat any number of live and static SDK runs against them.
+// The same transforms feed both engines. No frame sequences are saved.
+import * as T from 'three/webgpu'
+import {transportRoom,roomView,roomLights} from './transport-room.mjs'
+import {spawn} from 'node:child_process'
+import {once} from 'node:events'
+import fs from 'node:fs'
+import {resolve} from 'node:path'
+import {createHash} from 'node:crypto'
+import {createInterface} from 'node:readline'
+import assert from 'node:assert/strict'
+import sharp from 'sharp'
+import {pathToFileURL} from 'node:url'
+import {scenes} from './load-showcase.mjs'
+import {gpuTarget} from './gpu-target.mjs'
+const s=await scenes(),w=960,h=540
+const poses=[6,18,27,35,51,70]
+const name=process.argv[2]||'open',generate=process.argv.includes('--generate')
+const rigid=process.argv.includes('--rigid')
+const sdk=process.env.QUASIRAY_REFERENCE
+const compare=process.env.REPLAY_LABEL||(sdk?'reference':'candidate')
+assert(/^[a-zA-Z0-9_-]+$/.test(compare)&&['open','wide','gallery','room'].includes(name))
+const room=name==='room'
+const world=room?transportRoom():s.makeCourt(),space=room?null:new s.Space(world),balls=room?roomLights(world,s.ballRadius):new s.LightBalls(space)
+const {angle,elevation,power}=s.courtLooks.dusk
+s.lightCourt(world,'dusk',angle,elevation,power)
+const cam=new T.PerspectiveCamera(40,w/h,.035,100),target=new T.Vector3()
+s.fitView(cam,w/h);s.openingView(cam,target)
+if(room){roomView(cam,target);balls.reset()}else s.seedCourt(balls,cam,target)
+if(name==='wide'){cam.position.set(2.18,1.94,6.72);cam.lookAt(.6,2.19,-3.5)}
+if(name==='gallery'){cam.position.set(-1.3,1.42,5.18);cam.lookAt(1.05,1.18,.17)}
+cam.updateMatrixWorld(true);world.scene.updateMatrixWorld(true)
+const hdri=s.skyMap()
+const out='artifacts/cycles/'+name
+fs.mkdirSync(out,{recursive:true})
+const pack=a=>Buffer.from(a.buffer,a.byteOffset,a.byteLength).toString('base64')
+const surfaces=[],states=[],path=[]
+world.scene.traverseVisible(o=>{
+ if(!o.isMesh)return
+ const g=o.geometry,m=o.material
+ assert(!Array.isArray(m)&&!m.map&&!m.metalness)
+ const P=g.attributes.position.array,N=g.attributes.normal.array,F=g.index?Uint32Array.from(g.index.array):Uint32Array.from({length:P.length/3},(_,i)=>i)
+ surfaces.push({P:pack(P),N:pack(N),F:pack(F),base:m.color.toArray(),rough:m.roughness,model:o.matrixWorld.toArray(),
+ trans:m.transmission||0,ior:m.ior,dye:m.attenuationColor?.toArray(),absorption:m.attenuationDistance})
+})
+const start=balls.balls.map(b=>b.lamp.position.clone())
+for(let frame=0;frame<=poses.at(-1);frame++){
+ balls.advance(.5/60)
+ path.push(balls.balls.map(b=>b.lamp.position.clone()))
+ if(poses.includes(frame))states.push({frame,cam:cam.matrixWorld.toArray(),fov:cam.fov,vp:cam.projectionMatrix.clone().multiply(cam.matrixWorldInverse).toArray(),
+  lamps:balls.balls.map(({lamp:l})=>({pos:l.position.toArray(),power:l.intensity,radius:l.userData.shadowRadius,color:l.color.toArray()}))})
+}
+const light=world.sun
+const info={width:w,height:h,reference:128,states,surfaces,sky:pack(hdri.rgba16f),exposure:s.duskExposure,
+ sun:{dir:light.position.clone().normalize().toArray(),color:light.color.toArray(),power:light.intensity,radius:light.userData.shadowRadius}}
+const script='tools/cycles-reference.py'
+const digest=createHash('sha256').update(JSON.stringify(info)).update(fs.readFileSync(script)).digest('hex')
+const checksum=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex')
+const hashes=()=>poses.map(frame=>checksum(out+'/cycles-'+frame+'.png'))
+const manifest=out+'/reference.json'
+if(generate){
+ const device=process.env.CYCLES_DEVICE||'CPU'
+ const dump=JSON.stringify({...info,output:resolve(out),device})
+ const child=spawn(process.env.BLENDER_EXE||'blender',['--background','--factory-startup','--disable-autoexec','--python-exit-code','4','--python',script],{windowsHide:true,stdio:['pipe','pipe','pipe']})
+ const done=once(child,'close')
+ const lines=[]
+ child.stdin.on('error',e=>console.error(e.message))
+ let count=0
+ for(const stream of [child.stdout,child.stderr])createInterface({input:stream}).on('line',l=>{
+   if(l.startsWith('FRAME')){count++;console.log(l)}else{lines.push(l.slice(-360));if(lines.length>14)lines.shift()}
+ })
+ child.stdin.end(dump+'\n')
+ if((await done)[0]!==0||count!==poses.length){console.error(lines.join('\n'));process.exit(1)}
+ fs.writeFileSync(manifest,JSON.stringify({digest,device,images:hashes(),samples:info.reference},null,2))
+ process.exit(0)
+}
+assert(fs.existsSync(manifest),'Generate the Cycles reference for '+name+' first with --generate')
+const reference=JSON.parse(fs.readFileSync(manifest,'utf8'))
+assert.equal(reference.digest,digest,'Scene or reference renderer changed. Run --generate again.')
+assert.deepEqual(reference.images,hashes(),'Reference images changed. Run --generate again.')
+const entry=sdk||'dist-sdk/index.js'
+const {QuasiRayRenderer}=await import(pathToFileURL(entry).href)
+const gpu=await gpuTarget(w,h),renderer=gpu.newRenderer()
+function set(p){p.forEach((pos,i)=>{balls.balls[i].lamp.position.copy(pos);balls.balls[i].lamp.updateMatrixWorld(true)})}
+set(start)
+const gi=new QuasiRayRenderer(renderer,world.scene,cam,{lighting:'dynamic',quality:'ultra',autoExposure:false,hdri,hdriExposure:s.duskExposure,dynamicObjects:[...world.objects.values(),...(rigid?[world.shell]:[])]})
+const draw=async n=>{for(let i=0;i<n;i++)await gpu.renderFrame(gi)}
+const rows=[]
+let previous
+const prefix=rigid?'mobile-':'fixed-'
+async function score(index,mode) {
+ const rgb=await gpu.pixels()
+ if(gpu.bgra)for(let i=0;i<rgb.length;i+=4){const v=rgb[i];rgb[i]=rgb[i+2];rgb[i+2]=v}
+ const ref=await sharp(out+'/cycles-'+index+'.png').removeAlpha().raw().toBuffer()
+ if(process.argv.includes('--preview') && (index===35||index===70)){
+   await sharp(rgb,{raw:{width:w,height:h,channels:4}}).removeAlpha().png()
+     .toFile(out+'/'+prefix+compare+'-'+mode+index+'.png')
+ }
+ assert.equal(ref.length,w*h*3)
+ // A Cycles point light is invisible on camera rays. Exclude the emitter
+ // and a conservative boundary from both engines, including edge scores.
+ const ballsMask=path[index].map(p=>{
+  const uv=p.clone().project(cam)
+  const r=1.4*s.ballRadius*cam.projectionMatrix.elements[5]*h/(-2*p.clone().applyMatrix4(cam.matrixWorldInverse).z)+4
+  return [(uv.x+1)*w*.5,(1-uv.y)*h*.5,r*r]
+ })
+ // Compare the *change* in illumination between poses as well. Constant
+ // material or exposure errors are otherwise liable to hide lag.
+ if(previous?.mode!==mode)previous=undefined
+ const clear=(x,y,mask)=>!mask.some(([cx,cy,r])=>(x-cx)**2+(y-cy)**2<r)
+ let n=0,m=0,q=0,bias=[0,0,0],nWall=0,mWall=0,nSlope=0,edge=0
+ let change=0,signal=0,count=0,dot=0,power=0
+ for(let y=2;y<h-2;y++)for(let x=2;x<w-2;x++){
+  if(!clear(x,y,ballsMask))continue
+  const shared=previous&&clear(x,y,previous.ballsMask)
+  const p=x+y*w
+  for(let c=0;c<3;c++){
+    const a=p*4+c,b=p*3+c
+    const d=rgb[a]-ref[b]
+    m+=Math.abs(d);q+=d*d;n++;bias[c]+=d
+    if(shared){
+      const observed=rgb[a]-previous.rgb[a],target=ref[b]-previous.ref[b]
+      change+=Math.abs(observed-target);signal+=Math.abs(target);count++
+      dot+=observed*target;power+=target*target
+    }
+    if(y<h*.36){nWall++;mWall+=Math.abs(d)}
+    for(const off of [1,w]){
+      const diff=(rgb[a+4*off]-rgb[a-4*off]-ref[b+3*off]+ref[b-3*off])*.5
+      edge+=diff*diff;nSlope++
+    }
+  }
+ }
+ assert(n>0&&nWall>0)
+ const motion=count?{change:change/count,signal:signal/count,response:dot/Math.max(1,power)}:null
+ rows.push({index,mode,mae:m/n,rmse:Math.sqrt(q/n),upper:mWall/nWall,bias:bias.map(v=>v*3/n),slope:Math.sqrt(edge/nSlope),motion})
+ previous={mode,rgb,ref,ballsMask}
+}
+try{
+ await gi.init()
+ gi.notifyLightChanged();gi.resetHistory();await draw(39)
+ for(let i=0;i<path.length;i++){
+  set(path[i]);gi.notifyLightGliding();await draw(1)
+  if(poses.includes(i))await score(i,'live')
+ }
+ for(const i of poses){
+  set(path[i]);gi.notifyLightChanged();gi.resetHistory();await draw(64);await score(i,'held')
+ }
+ assert.deepEqual(gpu.errors,[])
+ fs.writeFileSync(out+'/'+prefix+compare+'.json',JSON.stringify({name,rigid,adapter:gpu.adapter,sdk:checksum(entry),reference,rows},null,2))
+ for(const mode of ['live','held']){
+  const matches=rows.filter(r=>r.mode===mode)
+  const get=fn=>+(matches.reduce((sum,r)=>sum+fn(r),0)/matches.length).toFixed(3)
+  const transitions=matches.slice(1).map(r=>r.motion)
+  const avg=k=>+(transitions.reduce((sum,v)=>sum+v[k],0)/transitions.length).toFixed(4)
+  console.log(JSON.stringify({name,rigid,compare,mode,mae:get(r=>r.mae),upper:get(r=>r.upper),
+    rms:get(r=>r.rmse),slope:get(r=>r.slope),bias:[0,1,2].map(i=>get(r=>r.bias[i])),
+    change:avg('change'),signal:avg('signal'),response:avg('response')}))
+ }
+}finally{gi.dispose();renderer.dispose();balls.dispose();space?.dispose();world.dispose();gpu.dispose()}
+process.exit(0)

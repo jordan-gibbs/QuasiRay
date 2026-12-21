@@ -74,6 +74,32 @@ The JSON reports are in `artifacts/walls/`. Add `--preview` to keep the peak, fo
 
 The hero and social card use a separate still capture. Run `node tools/sdk-cover.mjs` after building the SDK to reproduce them in `artifacts/cover/`. It renders the same court with a different camera and lighting, using nine subpixel projections at native ray resolution. Do not use this still to judge interactive frame rate.
 
+### Measuring flicker and delay
+
+On a continuous light edit the renderer compares indirect light at matching surface samples in the current and previous lighting fields. Several nearby samples that change in the same direction can shift the pixel's color history immediately. The predictor caps the influence of any single path and reduces its weight when the samples disagree. A newly exposed rigid surface starts with its local lighting estimate. As it gathers reliable observations, those observations take over.
+
+This prediction applies to diffuse bounce light where the same surface remains visible. Direct shadow visibility, reflections, refraction and abrupt light switches keep separate update rules. A fast moving light can still outrun the prediction.
+
+Use `node tools/sdk-walls.mjs --dusk --checkpoints` to compare a 72-frame moving sequence with nine independently held light poses. Add `--room` for a separate colored interior, `--rigid` to put the entire shell in a movable root, or `--daylight` to exercise sun motion. Choose `WALL_ID` to retain separate runs.
+
+The renderer finishes the continuous sequence before any hold. Each checkpoint renders 64 stationary frames. The report gives the mean and 99th percentile of absolute RGB error in display levels, the change from held frame 48 to 64, and the live offset with the smallest error. A positive offset means a later frame matched the requested lighting better. An offset of zero alone cannot exclude lag. The response magnitude, edge contrasts and visual playback matter too.
+
+Use `--sweep --matched-samples` to repeat the hold at every position with the same starting sample index. Only the diagnostic holds reset that internal counter. The live sequence retains ordinary sampling. The sweep subtracts the stationary estimate at each pose before measuring frame-to-frame deviations from a linear change. `reference` measures the stationary sequence itself and `control` measures the residual change from frame 48 to 64. A large control score makes small differences inconclusive. The sweep keeps patch means in memory, with no full frame sequence on disk.
+
+### Comparing with Blender Cycles
+
+The optional [Cycles replay](../tools/sdk-cycles.mjs) uses Blender 4.5 in background mode. Install the tool dependencies and build the SDK first. Set `BLENDER_EXE` if Blender is outside the search path. `CYCLES_DEVICE` defaults to `CPU` and can select a configured Cycles backend such as `OPTIX`.
+
+```sh
+node tools/sdk-cycles.mjs open --generate
+node tools/sdk-cycles.mjs open --preview
+node tools/sdk-cycles.mjs open --rigid
+```
+
+Choose `open`, `wide`, `gallery` or `room` for the view. The generator writes six 960 × 540 PNGs and a manifest under `artifacts/cycles/` per view. Each reference uses 128 samples, up to 18 bounces and Open Image Denoise. The helper verifies camera projection and uses a temporary EXR for one render at a time. The comparison checks the scene, reference script and PNG hashes before use. Set `QUASIRAY_REFERENCE` to select another built SDK and `REPLAY_LABEL` to keep distinct score files.
+
+The SDK uses Ultra, fixed exposure, no bloom and no vignette. Both images use the same preview tone curve. Point lamps are invisible to primary camera rays in Cycles, so the score omits a padded projection of each luminous sphere in both images. Reflections and refractions remain in the comparison. The motion scores measure changes between consecutive selected poses on pixels present in both masks. `change` is absolute error in those RGB changes, `signal` is the corresponding Cycles change and `response` measures the projection of the SDK change onto the reference change. A value close to one indicates similar amplitude along that direction. `slope` measures the RMS difference in central image gradients. These diagnostics do not measure presentation speed.
+
 ## Reading the results
 
 `afterStop` is the mean absolute change per RGB channel on a 0–255 scale between the last moving frame and the seventh held frame. It includes residual lighting changes and changes in temporal reconstruction. A frozen, blurry or inaccurate frame can also score well. Inspect the images and the isolated light response alongside the metric. These checks do not measure distance to a Cycles reference or guarantee performance on another GPU.

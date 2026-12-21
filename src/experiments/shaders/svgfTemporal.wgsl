@@ -272,6 +272,9 @@ fn relightingDelta(p:vec3f,n:vec3f,key:f32)->vec4f {
   var delta=vec3f(0.0);
   var weight=0.0;
   var reliability=0.0;
+  var energy=0.;
+  var mass2=0.;
+  let motionEstimate=(params.cfg.y&262144u)!=0u;
   for(var i=0u;i<count;i++){
     var index=start+i;
     if(useGrid){
@@ -287,15 +290,35 @@ fn relightingDelta(p:vec3f,n:vec3f,key:f32)->vec4f {
     let prev=priorField[index];
     let w=1.0-d2/r2;
     let w2=w*w;
+    var change=cur.indirectSu.xyz-prev.indirectSu.xyz;
+    if(motionEstimate) {
+      if(cur.emissiveId.w== -1. || prev.emissiveId.w== -1.){continue;}
+      // Bound the influence of a single newly visible path before
+      // interpolation. Hard switches keep the unrestricted difference.
+      let budget=.0015+.016*(length(cur.indirectSu.xyz)+length(prev.indirectSu.xyz));
+      change*=min(1.,budget*inverseSqrt(max(1.e-12,dot(change,change))));
+      energy+=w2*dot(change,change);
+      mass2+=w2*w2;
+    }
     weight+=w2;
     reliability+=w2*max(0.,min(cur.emissiveId.w,prev.emissiveId.w));
-    delta+=w2*(cur.indirectSu.xyz-prev.indirectSu.xyz);
+    delta+=w2*change;
   }
   if(weight<0.10){return vec4f(0.0);}
   // A difference is better conditioned than an absolute prediction here.
   // The two solves use the exact same anchors, normal and quadrature.
   let confidence=select(smoothstep(0.1,0.9,weight)*smoothstep(0.1,0.65,reliability/weight),
     smoothstep(0.1,0.28,weight)*smoothstep(0.02,0.25,reliability/weight),qr_transportTrial);
+  if(motionEstimate) {
+    // Compare the squared mean RGB change with its second moment.
+    // A single dominant tap cannot establish agreement by itself.
+    // mass2 / weight² is the inverse effective sample count.
+    let signal=dot(delta,delta);
+    let scatter=max(0.,energy*weight-signal);
+    let correlated=signal/max(1.e-10,signal+scatter);
+    let consensus=smoothstep(.10,.60,correlated)*smoothstep(.0,.55,1.-mass2/(weight*weight));
+    return vec4f(delta*(params.world.y/(params.world.z*weight)),confidence*(.25+.75*consensus));
+  }
   return vec4f(delta*(params.world.y/(params.world.z*weight)),confidence);
 }
 
@@ -1103,9 +1126,11 @@ if(cosineSample && !knownField && !isGlassOrMirror && reedW>.001){
       roughness > 0.18 && dot(geomNorm,worldNorm) > 0.965) {
     let prior = worldSeed(worldPos,geomNorm,localEvidence,u32(max(owner,geom.w)));
     let initialWeight = select(prior.w * 0.75 * (1.0 - smoothstep(0.0,8.0,oldLength)) * (1.0-fitWeight) * (1.0-length(seam)),1.0,qr_field && prior.w>0.0);
-    // The rigid solve follows the surface. Keep it available when the
-    // camera stops so the incident field keeps the same estimator.
-    let fieldAge=select(oldLength,0.,owner>0.);
+    // The local grid is a sparse proposal. Once a rigid surface has
+    // accumulated several supported observations, favor those rays even
+    // if light motion shortened the diffuse history. A newly visible
+    // point still starts with its full receiver estimate.
+    let fieldAge=max(oldLength,select(0.,min(8.,sampleAge*2.5),owner>0.));
     let amount=prior.w*(1.-smoothstep(0.,8.,fieldAge))*.92;
     let estimate=max(0.,luma(prior.xyz));
       let observation=max(0.,indNeighLumMean);
@@ -1255,15 +1280,13 @@ curIndirect*=1.+freshWeight*sgGate*clamp(sgY1,-.076,.076);
        let error=length(pending-indMean);
        let agreement=1.-smoothstep(1.5,3.5,error/scale);
        follows=agreement*transport.w*(1.-smoothstep(.02,.5,motionPx));
-       // The same links can change visibility in a group. Feed the full
-       // predicted change to the fast luminance moments, but limit its
-       // immediate RGB contribution to avoid isolated flashes. The trend
-       // recovers changes that continue over several frames.
+       // Move the color immediately when the local change is coherent.
+       // The faster moment recovers persistent shifts beyond the RGB cap.
        let slope=length(transport.xyz);
-       let cap=.001+.013*length(prevI);
+       let cap=.0011+.018*length(prevI);
        let velocity=clamp(prevM.x-luma(prevI),-cap,cap);
        let trendShare=prevI*(velocity/max(.008,luma(prevI)));
-       let next=max(vec3f(0.),prevI+follows*(.25*(pending-prevI)*min(1.,cap/max(.00001,slope))+.14*trendShare));
+       let next=max(vec3f(0.),prevI+follows*((pending-prevI)*min(1.,cap/max(.00001,slope))+.10*trendShare));
        let d=luma(pending-prevI)*follows;
        // Change only the mean. A deterministic shift adds no variance.
        prevM=vec4f(prevM.x+d,prevM.y+d*(2.*prevM.x+d),prevM.zw);

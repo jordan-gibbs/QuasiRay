@@ -1,0 +1,44 @@
+import {test} from 'node:test'
+import assert from 'node:assert/strict'
+import {phase,compareHeld,compareSweep} from '../tools/light-response.mjs'
+
+const areas=[[2,3],[5,7]]
+const rgb=(a,b)=>Float32Array.of(a,a,a,b,b,b)
+const ramp=Array.from({length:36},(_,i)=>rgb(i,255-i*2))
+const checkpointFrames=[6,12,18,24]
+function checkpoints(samples){
+  return checkpointFrames.map(frame=>({frame,target:samples[frame],control:samples[frame]}))
+}
+
+test('linear intensity changes cancel while a colored flash stays localized',()=>{
+  assert.equal(phase(ramp,areas).max,0)
+  const burst=ramp.map(p=>p.slice())
+  burst[17][5]+=4
+  burst[17][3]-=3
+  const score=phase(burst,areas)
+  assert.equal(score.frame,17)
+  assert.deepEqual(score.xy,[5,7])
+  assert.equal(score.over2,1)
+  assert.equal(score.max,4)
+})
+
+test('a three-frame lag is measurable even when the live signal is perfectly smooth',()=>{
+  const behind=ramp.map((_,i)=>ramp[Math.max(0,i-3)])
+  const scores=compareHeld(behind,checkpoints(ramp))
+  assert.equal(scores.bestOffset,3)
+  assert.equal(scores.bestError,0)
+  assert.equal(scores.mean,4.5)
+  assert.equal(compareHeld(ramp,checkpoints(ramp)).bestOffset,0)
+  const flat=ramp.map(()=>ramp[0])
+  assert.equal(compareHeld(flat,checkpoints(flat)).bestOffset,0)
+})
+
+test('a genuine moving boundary cancels against co-located light poses',()=>{
+  const frames=ramp.map((_,i)=>rgb(i<13?20:110,7))
+  const holds=frames.map(target=>({target,control:target}))
+  const scores=compareSweep(frames,holds,areas)
+  assert.equal(scores.reference.max,45)
+  assert.equal(scores.residual.max,0)
+  const blurred=frames.map((p,i)=>i===13?rgb(65,7):p)
+  assert.equal(compareSweep(blurred,holds,areas).residual.max,45)
+})
