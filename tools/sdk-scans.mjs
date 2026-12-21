@@ -6,12 +6,21 @@ import { dirname, join, resolve, sep } from 'node:path'
 import sharp from 'sharp'
 import * as T from 'three/webgpu'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
-import { QuasiRayRenderer } from '../dist-sdk/index.js'
+import {pathToFileURL} from 'node:url'
+import {createHash} from 'node:crypto'
+import {measureReplay} from './measure-replay.mjs'
 import { gpuTarget } from './gpu-target.mjs'
 
+const baseline=process.env.QUASIRAY_REFERENCE
+const {QuasiRayRenderer}=await import(baseline?pathToFileURL(baseline).href:'../dist-sdk/index.js')
+
 const rigid=process.argv.includes('--rigid')
-const output=rigid?'artifacts/scans-rigid':'artifacts/scans'
-const width=640,height=432,tileW=300,tileH=202
+const groups=process.argv.includes('--groups')
+const motion=groups||process.argv.includes('--motion')
+const pace=process.argv.includes('--pace')
+const timed=Number(process.env.REPLAY_FRAMES??90)
+const output='artifacts/scans'+(rigid?'-rigid':'')+(groups?'-groups':motion?'-motion':'')+(baseline?'-reference':'')
+const width=motion?1920:640,height=motion?1080:432,tileW=groups?640:300,tileH=groups?360:motion?169:202
 const root=resolve('public/assets')
 const disk=process.argv.includes('--sheet')
 sharp.cache(false)
@@ -56,7 +65,7 @@ async function model(path) {
   return scene
 }
 
-function fixture(subject) {
+function stand(subject) {
   const box=new T.Box3().setFromObject(subject)
   assert(!box.isEmpty())
   const center=box.getCenter(new T.Vector3())
@@ -70,6 +79,11 @@ function fixture(subject) {
   pivot.add(holder)
   pivot.scale.setScalar(k)
   pivot.userData.dynamicGI=true
+  return {pivot,y:size.y*k*.48}
+}
+
+function fixture(subject) {
+  const {pivot,y}=stand(subject)
   const scene=new T.Scene()
   const base=new T.Mesh(new T.BoxGeometry(14,.06,14),new T.MeshStandardMaterial({color:0xbdb6ab,roughness:.58}))
   base.position.y=-.03
@@ -81,10 +95,9 @@ function fixture(subject) {
   if(rigid)base.userData.dynamicGI=wall.userData.dynamicGI=true
   scene.add(base,wall,pivot,key)
   const camera=new T.PerspectiveCamera(36,width/height,.04,32)
-  const y=size.y*k*.48
   camera.position.set(1.35,y+1.02,3.38)
   camera.lookAt(0,y,0)
-  return {scene,key,camera,pivot,dispose(){
+  return {scene,key,camera,pivot,y,dispose(){
     const resources=new Set()
     scene.traverse(m=>{
       if(!m.isMesh)return
@@ -99,6 +112,67 @@ function fixture(subject) {
   }}
 }
 
+// Interleave sorted paths so related assets are distributed across rigs.
+// Each subject moves independently. The added dielectric and two visible
+// sources exercise ray paths through and between the original materials.
+function groupMotion(f,subjects,stress){
+  const pivots=[f.pivot,...subjects.map(subject=>stand(subject).pivot)]
+  for(const pivot of pivots){
+    pivot.scale.multiplyScalar(.65)
+    f.scene.add(pivot)
+  }
+  const r=.56
+  const lens=new T.Mesh(new T.SphereGeometry(r,80,48),
+    new T.MeshPhysicalMaterial({transmission:1,roughness:.01,ior:1.49,thickness:1.12}))
+  lens.userData.dynamicGI=true
+  const lights=[0x68caff,0xff6686].map(color=>{
+    const point=new T.PointLight(color,2.8)
+    Object.assign(point.userData,{visibleSphere:true,radius:.12,shadowRadius:.12})
+    return point
+  })
+  f.scene.add(lens,...lights)
+  f.key.intensity=stress?2:6
+  let gem,sun
+  if(stress){
+    // The rear lens crosses the view through the sphere. Its support height
+    // stays fixed as it rotates about the vertical axis.
+    gem=new T.Mesh(new T.IcosahedronGeometry(.39),lens.material.clone())
+    gem.geometry.computeBoundingBox()
+    gem.position.set(0,-gem.geometry.boundingBox.min.y,-.09)
+    gem.userData.dynamicGI=true
+    gem.material.ior=1.68
+    gem.material.attenuationColor.setHex(0x46ddbd)
+    gem.material.attenuationDistance=.5
+    sun=new T.DirectionalLight(0xffecce,1.2)
+    sun.userData.shadowRadius=.012
+    f.scene.add(gem,sun)
+  }
+  const move=(camera,t)=>{
+    const a=t*Math.PI
+    camera.position.set(1.3*Math.cos(a),1.76,4.65)
+    camera.lookAt(0,.61,0)
+    f.key.position.x=-2.7*Math.cos(a)
+    f.key.lookAt(0,.5,0)
+    lens.position.set(.24*Math.sin(2*a),r,.96)
+    if(stress){
+      gem.position.x=.56*Math.cos(a*2)
+      gem.rotation.y=1.3*a
+      sun.position.set(Math.cos(a),.84,.6)
+    }
+    pivots.forEach((p,j)=>{
+      const x=j<3?(j-1)*1.62:(j-3.5)*3.24
+      p.position.set(x+.09*Math.sin(2*a+j),0,(j<3?(stress?-1.22:-.94):.87)+.12*Math.cos(2*a-j))
+      p.rotation.y=(j%2?1:-1)*(a*.45+j*.7)
+    })
+    lights.forEach((lamp,i)=>{
+      const phase=a*2+i*Math.PI
+      lamp.position.set(1.9*Math.cos(phase),1.54+.18*Math.cos(phase*2),.64+1.32*Math.sin(phase))
+    })
+  }
+  move(f.camera,0)
+  return move
+}
+
 function delta(a,b) {
   let sum=0,n=0
   for(let y=80;y<height-80;y++)for(let x=144;x<width-144;x++){
@@ -111,7 +185,11 @@ function delta(a,b) {
 async function run(){
   const files=(await readdir(root,{recursive:true})).filter(f=>f.endsWith('.gltf')).sort()
   assert(files.length>=25)
-  const gpu=await gpuTarget(width,height,{timestamps:false})
+  const batches=groups?Math.ceil(files.length/5):files.length
+  const cols=groups?2:5
+  const loads=batches+(groups?1:0)
+  const density=[]
+  const gpu=await gpuTarget(width,height,{timestamps:motion})
   globalThis.self.URL=URL
   const renderer=gpu.newRenderer()
   const rows=[],tiles=[]
@@ -126,12 +204,28 @@ async function run(){
     return raw
   }
   try {
-    for(const [index,path] of files.entries()){
-      const f=fixture(await model(path))
+    for(let index=0;index<loads;index++){
+      const stress=index===batches
+      const paths=stress?density.sort((a,b)=>b.triangles-a.triangles).slice(0,5).map(x=>x.path)
+        :files.filter((_,i)=>i%batches===index)
+      const path=paths.join(' + ')
+      const models=await Promise.all(paths.map(model))
+      if(groups && !stress){
+        models.forEach((subject,i)=>{
+          let triangles=0
+          subject.traverse(m=>{
+            if(m.isMesh)triangles+=(m.geometry.index??m.geometry.attributes.position).count/3
+          })
+          density.push({path:paths[i],triangles})
+        })
+      }
+      const f=fixture(models[0])
+      const move=groups?groupMotion(f,models.slice(1),stress):null
       if(!gi){
         camera=f.camera
         gi=new QuasiRayRenderer(renderer,f.scene,camera,{
-          lighting:'dynamic',quality:'high',hdri:'studio',hdriExposure:.2,autoExposure:false,proxyBudget:4096,
+          lighting:'dynamic',quality:motion?'ultra':'high',hdri:'studio',hdriExposure:.2,autoExposure:false,
+          ...(motion?{}:{proxyBudget:4096}),
         })
         await gi.init()
       }else{
@@ -142,6 +236,42 @@ async function run(){
       }
       previous=f
       gi.notifyLightChanged()
+      if(motion){
+        const first=await frames(30)
+        const info=gi.getStats()
+        const {renderW,renderH,traceW,traceH}=info.resolution
+        assert.equal(info.activeTier,'ultra')
+        assert.deepEqual([renderW,renderH,traceW,traceH],[1920,1080,640,360])
+        assert(info.instanceCount>=1+paths.length+Number(groups)+Number(stress) && info.triangles>24)
+        if(rigid)assert(info.worldLighting.startsWith('world'),'Lost transport on '+path)
+        const measured=await measureReplay(gpu,gi,{frames:timed,profile:true,pace},i=>{
+          const t=(i+1)/timed
+          if(move)return move(camera,t)
+          const angle=t*Math.PI
+          f.key.position.x=-1.9*Math.cos(angle)
+          f.key.lookAt(0,.5,0)
+          f.pivot.position.x=.26*Math.sin(angle*2)
+          f.pivot.rotation.y=1.3*t
+          camera.position.x=1.35*Math.cos(angle)
+          camera.lookAt(0,f.y,0)
+        })
+        count+=timed
+        const moving=await frames(0)
+        const held=await frames(12)
+        const digest=bytes=>createHash('sha256').update(bytes).digest('hex').slice(0,16)
+        const row={path:path.split(sep).join('/'),triangles:info.triangles,lighting:info.worldLighting,
+          instances:info.instanceCount,stress,grid:[renderW,renderH,traceW,traceH],frames:timed,pace,first:digest(first),moving:digest(moving),
+          held:digest(held),move:delta(first,moving),stop:delta(moving,held),...measured}
+        assert(row.move>0 && row.first!==row.moving,'No response on '+path)
+        assert(row.measuredSpanMs?.n>0,'No GPU samples on '+path)
+        rows.push(row)
+        console.log(row.path,row.fps,row.measuredSpanMs.median,row.measuredSpanMs.p95,row.stop)
+        if(disk){
+          const image=await sharp(moving,{raw:{width,height,channels:4}}).resize(tileW,tileH,{fit:'contain'}).webp({quality:90}).toBuffer()
+          tiles.push({input:image,left:tileW*(index%cols),top:tileH*Math.floor(index/cols)})
+        }
+        continue
+      }
       const first=await frames(10)
       const control=await frames(6)
       for(let i=1;i<=12;i++){
@@ -165,7 +295,7 @@ async function run(){
       rows.push(row)
       if(disk){
         const image=await sharp(control,{raw:{width,height,channels:4}}).resize(tileW,tileH).webp({quality:90}).toBuffer()
-        tiles.push({input:image,left:tileW*(index%5),top:tileH*Math.floor(index/5)})
+        tiles.push({input:image,left:tileW*(index%cols),top:tileH*Math.floor(index/cols)})
       }
     }
     assert.deepEqual(gpu.errors,[])
@@ -177,10 +307,13 @@ async function run(){
   }
   if(disk){
     await mkdir('artifacts',{recursive:true})
-    await sharp({create:{width:tileW*5,height:tileH*Math.ceil(files.length/5),channels:3,background:'black'}})
+    await sharp({create:{width:tileW*cols,height:tileH*Math.ceil(loads/cols),channels:3,background:'black'}})
       .composite(tiles).webp({quality:93}).toFile(output+'.webp')
+  }
+  if(disk||motion){
+    await mkdir('artifacts',{recursive:true})
     await writeFile(output+'.json',JSON.stringify({adapter:gpu.adapter,frames:count,rows},null,2)+'\n')
   }
-  console.log('Passed',rows.length,'glTF assets in',count,'frames')
+  console.log('Passed',rows.length,groups?'groups of glTF assets in':'glTF assets in',count,'frames')
 }
 run().then(()=>process.exit(0),e=>{console.error(e);process.exit(1)})

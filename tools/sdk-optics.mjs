@@ -4,18 +4,24 @@ import {createCanvas,ImageData} from '@napi-rs/canvas'
 import {mkdirSync,writeFileSync} from 'node:fs'
 import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
+import {pathToFileURL} from 'node:url'
 import {QuasiRayRenderer} from '../dist-sdk/index.js'
 import {gpuTarget} from './gpu-target.mjs'
 import {fixture} from './lighting-fixtures.mjs'
 import {opticalShape,shapes} from './optical-shapes.mjs'
 
 const width=559,height=351 // Partial workgroups, different camera and render aspects.
+// A separate package can catch a traversal change shared by both paths.
+const reference=process.env.QUASIRAY_REFERENCE
+const controlRenderer=reference?(await import(pathToFileURL(reference).href)).QuasiRayRenderer:QuasiRayRenderer
 const varied=process.argv.includes('--shapes')
+const edits=62,frames=edits+(process.argv.includes('--motion')?32:0)
 const cases=varied?shapes:['two-lenses','amber-glass','plaster','clear-glass','moving-glass']
 
 const sheet=process.argv.includes('--sheet') && createCanvas(width*2,height*Math.ceil(cases.length/2))
 
 async function replay(gpu,renderer,forceFresh) {
+  const Renderer=forceFresh?controlRenderer:QuasiRayRenderer
   const hashes=[]
   let gi,previous,camera,replayed=0
   try {
@@ -23,7 +29,7 @@ async function replay(gpu,renderer,forceFresh) {
       const f=varied?opticalShape(name):fixture(name)
       if(!gi){
         camera=f.camera
-        gi=new QuasiRayRenderer(renderer,f.scene,camera,{
+        gi=new Renderer(renderer,f.scene,camera,{
           quality:'ultra',lighting:'dynamic',autoExposure:false,hdri:'studio',proxyBudget:4096
         })
         await gi.init()
@@ -38,7 +44,7 @@ async function replay(gpu,renderer,forceFresh) {
       gi.settings.hdriExposure=.27
       const engine=gi.engine
       const radius=f.source.userData.shadowRadius
-      for(let frame=0;frame<62;frame++){
+      for(let frame=0;frame<frames;frame++){
         f.emitters[0]?.position.set(Math.sin(frame*.17)*1.34,1.4+.32*Math.cos(frame*.3),1.12)
         // Cross the disk width threshold with the camera and surfaces fixed.
         // A radius edit invalidates visibility but leaves glass hits intact.
@@ -65,15 +71,21 @@ async function replay(gpu,renderer,forceFresh) {
         if(frame===57 || frame===60){
           for(const lamp of f.emitters)lamp.visible=frame===60
         }
+        if(frame>=edits){
+          // Move and rotate the object under a moving sun, emitters and
+          // camera. The SDK keeps one camera across scene replacements.
+          f.pose((frame-edits+1)/(frames-edits))
+          if(camera!==f.camera)camera.copy(f.camera)
+        }
         gi.notifyLightGliding()
-        // Force an ordinary BVH walk for the reference, with identical WGSL.
+        // Force a fresh BVH walk regardless of the control's cache budget.
         if(forceFresh)engine.opticalValid=false
         await gpu.renderFrame(gi)
         const flags=new Uint32Array(engine.scratchTraceAb,4272,1)[0]
         const replay=(flags&8192)!==0
         const label=name+' frame '+frame
         if(replay)replayed++
-        if(forceFresh || name==='plaster' || [0,20,23,27,28,29,30,34,38,41,45,56].includes(frame)){
+        if(forceFresh || frame>=edits || name==='plaster' || [0,20,23,27,28,29,30,34,38,41,45,56].includes(frame)){
           assert(!replay,'Stale surface path on '+label)
         }else if([4,5,6,8,11,61].includes(frame)){
           assert(replay,'No path reuse on '+label)
@@ -106,12 +118,12 @@ async function run(){
     assert(test.replayed>0)
     assert.equal(test.hashes.length,control.hashes.length)
     test.hashes.forEach((hash,i)=>assert.equal(hash,control.hashes[i],
-      'Optical replay mismatch on '+cases[Math.floor(i/62)]+' frame '+i%62))
+      'Optical replay mismatch on '+cases[Math.floor(i/frames)]+' frame '+i%frames))
     if(sheet){
       mkdirSync('artifacts',{recursive:true})
       writeFileSync('artifacts/optical-'+(varied?'shapes':'fixtures')+'.webp',sheet.toBuffer('image/webp',96))
     }
-    console.log('Matched',test.hashes.length,'frames including',test.replayed,'with optical reuse')
+    console.log('Matched',test.hashes.length,'frames including',test.replayed,'with optical reuse',reference?'against '+reference:'against fresh rays')
   }finally{renderer.dispose();gpu.dispose()}
 }
 run().then(()=>process.exit(0),err=>{console.error(err);process.exit(1)})

@@ -172,19 +172,22 @@ fn traceOpticalHit(p:vec3f,d:vec3f,t:f32,media:GlassMedia)->HitInfo{
   criticalCosine2=0.;
   return hit;
 }
-fn walkOpticalBeam(origin:vec3f, first: HitInfo, incident: vec3<f32>, start: GlassMedia,
+fn walkOpticalBeam(origin:vec3f, incident: vec3<f32>, start: GlassMedia,
              cone: f32, px: vec2<u32>, frame: u32, salt: u32, limit: u32,
              primary: bool, optical: bool, sheetSite: i32,
              branch: ptr<function, InternalReflection>) -> GlassPath {
   var ray = incident;
   var media = start;
   var weight = vec3<f32>(1.0);
-  var h = first;
+  var h:HitInfo;
   var segment=origin;
   var i = 0u;
   // A buried boundary changes membership only. Bound the extra queries
   // separately so it does not consume a real refraction bounce.
   for (var step = 0u; step < limit + 4u && i < limit; step++) {
+    // The initial segment has a different origin bias but uses the same
+    // traversal as every subsequent interface. Keep one call site in WGSL.
+    h=traceOpticalHit(segment,ray,select(.00005,.0001,step==0u),media);
     if (!h.hit) { return GlassPath(segment, limit - i - 1u, h, ray, weight); }
     weight *= exp(-media.inner.xyz * h.t);
     if (max(weight.r, max(weight.g, weight.b)) < 0.0005) { break; }
@@ -276,7 +279,6 @@ fn walkOpticalBeam(origin:vec3f, first: HitInfo, incident: vec3<f32>, start: Gla
       newOrigin = h.pos + h.geomNormal * (side * 0.0002);
     }
     segment=newOrigin;
-    h = traceOpticalHit(newOrigin,ray,.00005,media);
   }
   // Absorbed and genuinely trapped paths contribute no residual radiance.
   // Front-surface and internal reflections are accounted for separately.
@@ -496,8 +498,7 @@ fn opticalDetail(c:vec2i,material:vec4f,wn:vec4f,wp:vec4f,am:vec4f)->vec3f{
       weight=transmit*ghost.weight*ghost.total;
       budget=ghost.remaining;
     }
-    let first=traceOpticalHit(origin,direction,.0001,media);
-    let path=walkOpticalBeam(origin,first,direction,media,wn.w,px,0u,100u,budget,branch==1u,true,-1,&ghost);
+    let path=walkOpticalBeam(origin,direction,media,wn.w,px,0u,100u,budget,branch==1u,true,-1,&ghost);
     if(branch==1u && farPlane.w>0.){
       result*=1.+nearMirror*transmit*transmit/max(.00001,front.F);
     }

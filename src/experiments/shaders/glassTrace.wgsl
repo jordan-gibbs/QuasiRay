@@ -152,6 +152,42 @@ fn traceOpticalSurface(orig:vec3f, dir:vec3f, tMin:f32, tMaxIn:f32, visibilityOn
       var nodeMeta = bitcast<u32>(params.instances[instIdx].aabbMinRoot.w);
 
       loop {
+        if ((nodeMeta >> 24u) == 0u) {
+          let node = bvhNodes[nodeMeta];
+          let d4 = intersectBvh4(rNegOrigInv, rInvDir, tMin, bestT, node);
+          let hitMax = min(bestT, 1e29);
+          let h0 = d4.x < hitMax;
+          let h1 = d4.y < hitMax;
+          let h2 = d4.z < hitMax;
+          let h3 = d4.w < hitMax;
+          let hitMask = select(0u, 1u, h0) | select(0u, 2u, h1) | select(0u, 4u, h2) | select(0u, 8u, h3);
+          if (hitMask == 0u) {
+            if (sp == 0) { break; }
+            sp = sp - 1;
+            nodeMeta = traversalStack[traversalIndex(sp)];
+          } else if ((hitMask & (hitMask - 1u)) == 0u) {
+            nodeMeta = select(
+              select(node.childMeta.z, node.childMeta.w, h3),
+              select(node.childMeta.x, node.childMeta.y, h1),
+              h0 || h1
+            );
+          } else {
+            var d0 = select(1e30, d4.x, h0); var m0 = node.childMeta.x;
+            var d1 = select(1e30, d4.y, h1); var m1 = node.childMeta.y;
+            var d2 = select(1e30, d4.z, h2); var m2 = node.childMeta.z;
+            var d3 = select(1e30, d4.w, h3); var m3 = node.childMeta.w;
+            if (d0 > d1) { let td = d0; d0 = d1; d1 = td; let tm = m0; m0 = m1; m1 = tm; }
+            if (d2 > d3) { let td = d2; d2 = d3; d3 = td; let tm = m2; m2 = m3; m3 = tm; }
+            if (d0 > d2) { let td = d0; d0 = d2; d2 = td; let tm = m0; m0 = m2; m2 = tm; }
+            if (d1 > d3) { let td = d1; d1 = d3; d3 = td; let tm = m1; m1 = m3; m3 = tm; }
+            if (d1 > d2) { let td = d1; d1 = d2; d2 = td; let tm = m1; m1 = m2; m2 = tm; }
+            if (d3 < 1e29 && sp < 32) { traversalStack[traversalIndex(sp)] = m3; sp = sp + 1; }
+            if (d2 < 1e29 && sp < 32) { traversalStack[traversalIndex(sp)] = m2; sp = sp + 1; }
+            if (d1 < 1e29 && sp < 32) { traversalStack[traversalIndex(sp)] = m1; sp = sp + 1; }
+            nodeMeta = m0;
+          }
+        }
+        // Consume the selected leaf immediately, including after a stack pop.
         let triCount = nodeMeta >> 24u;
         if (triCount > 0u) {
           let firstTri = nodeMeta & 0x00ffffffu;
@@ -242,40 +278,7 @@ fn traceOpticalSurface(orig:vec3f, dir:vec3f, tMin:f32, tMaxIn:f32, visibilityOn
           if (sp == 0) { break; }
           sp = sp - 1;
           nodeMeta = traversalStack[traversalIndex(sp)];
-        } else {
-          let node = bvhNodes[nodeMeta];
-          let d4 = intersectBvh4(rNegOrigInv, rInvDir, tMin, bestT, node);
-          let hitMax = min(bestT, 1e29);
-          let h0 = d4.x < hitMax;
-          let h1 = d4.y < hitMax;
-          let h2 = d4.z < hitMax;
-          let h3 = d4.w < hitMax;
-          let hitMask = select(0u, 1u, h0) | select(0u, 2u, h1) | select(0u, 4u, h2) | select(0u, 8u, h3);
-          if (hitMask == 0u) {
-            if (sp == 0) { break; }
-            sp = sp - 1;
-            nodeMeta = traversalStack[traversalIndex(sp)];
-          } else if ((hitMask & (hitMask - 1u)) == 0u) {
-            nodeMeta = select(
-              select(node.childMeta.z, node.childMeta.w, h3),
-              select(node.childMeta.x, node.childMeta.y, h1),
-              h0 || h1
-            );
-          } else {
-            var d0 = select(1e30, d4.x, h0); var m0 = node.childMeta.x;
-            var d1 = select(1e30, d4.y, h1); var m1 = node.childMeta.y;
-            var d2 = select(1e30, d4.z, h2); var m2 = node.childMeta.z;
-            var d3 = select(1e30, d4.w, h3); var m3 = node.childMeta.w;
-            if (d0 > d1) { let td = d0; d0 = d1; d1 = td; let tm = m0; m0 = m1; m1 = tm; }
-            if (d2 > d3) { let td = d2; d2 = d3; d3 = td; let tm = m2; m2 = m3; m3 = tm; }
-            if (d0 > d2) { let td = d0; d0 = d2; d2 = td; let tm = m0; m0 = m2; m2 = tm; }
-            if (d1 > d3) { let td = d1; d1 = d3; d3 = td; let tm = m1; m1 = m3; m3 = tm; }
-            if (d1 > d2) { let td = d1; d1 = d2; d2 = td; let tm = m1; m1 = m2; m2 = tm; }
-            if (d3 < 1e29 && sp < 32) { traversalStack[traversalIndex(sp)] = m3; sp = sp + 1; }
-            if (d2 < 1e29 && sp < 32) { traversalStack[traversalIndex(sp)] = m2; sp = sp + 1; }
-            if (d1 < 1e29 && sp < 32) { traversalStack[traversalIndex(sp)] = m1; sp = sp + 1; }
-            nodeMeta = m0;
-          }
+
         }
       }
     }

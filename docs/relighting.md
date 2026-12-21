@@ -56,6 +56,18 @@ Run `npm run test:gpu` for a shorter check. After a build, `node tools/sdk-matri
 
 To compare a previous package, unpack its SDK archive under `artifacts/` so it uses the same installed Three.js. Set `QUASIRAY_REFERENCE` to its extracted `package/index.js` for a single invocation of `node tools/sdk-matrix.mjs --standard --report`. Unset it before testing the candidate.
 
+### Profiling moving scans at 1080p
+
+After building the SDK, run `node tools/sdk-scans.mjs --motion --sheet` for one asset at a time or `node tools/sdk-scans.mjs --groups --sheet` for scenes with multiple moving objects. Both use Ultra with 1920 × 1080 rendering and a 640 × 360 ray grid, the same texture size limit as the smaller check, and the [offscreen timer](../tools/measure-replay.mjs) used by the showcase. These modes require GPU timestamp queries.
+
+The grouped replay interleaves sorted asset paths. With the current 25 models, five scenes each have five independent moving subjects, a moving glass sphere, two moving colored emitters and a swinging softbox. The final scene repeats the five highest-triangle subjects with an additional faceted glass object and moving sun. These are synthetic arrangements of the bundled scans. They test interaction between materials and lights on one rig.
+
+The default is 30 warmup frames, 90 timed frames and 12 held frames per scene. Set `REPLAY_FRAMES` to change the timed length. The scripts write `artifacts/scans-motion.json` or `artifacts/scans-groups.json`. Set `QUASIRAY_REFERENCE` to an older SDK entry to generate a separate report ending in `-reference.json`. The optional sheet shows the last moving frame. Opening, moving and held image hashes are sampled outside the timer. Compare the same replay length and adapter.
+
+- `fps` includes CPU submission, fence waits, host stalls and final queue drain. `late` counts wall intervals over 1/60 s. The optional `--pace` control includes its sleep time.
+- `measuredSpanMs` summarizes intervals between the first and last GPU timestamps. Check its sample count against `frames` before comparing percentiles.
+- `stop` measures mean absolute RGB change in a central crop between the last moving frame and the twelfth held frame, on a 0–255 scale. A small mean can hide a localized artifact.
+
 ### Testing moving surfaces
 
 Run `npm run test:rigid` for the [paired replay](../tools/sdk-rigid.mjs) and the scan suite with a movable floor and wall. The replay runs six 768 × 512 Ultra scenes twice. First the room is fixed, then every mesh can move. A blocker, object, camera and lights move together. After stopping, the key changes power and color in one frame. Finally the entire movable scene translates together with the lights and camera, so relative positions should stay the same.
@@ -87,9 +99,11 @@ In dynamic mode, a fixed view with centered native samples can reuse glass inter
 
 The optical pass borrows the opaque sun history buffer. Each 8 × 8 tile with glass reserves five blocks for paths and endpoint visibility. Tiles that need a refined sun boundary can reserve a single block for the receiver, even if they also contain glass. A block holds one 16-byte record per pixel. The renderer rechecks the current shadow guide, light channel layout, sampling grid and caustic mode before reusing any boundary. It always evaluates moving local lights separately. A full buffer, a longer optical path or a moving view falls back to live traversal. Changing the projection, refitting a rigid object, rebuilding the scene or resetting history invalidates reuse. The separate caustic pass still responds to moving lights.
 
-After building the SDK, run `node tools/sdk-optics.mjs` for the frame-by-frame check. It uses the same shaders in both runs, forces fresh intersections and shadow rays in the control, and keeps only output hashes by default. The sequence changes the sun radius and switches between one light and multiple lights while the camera holds still. Run `node tools/sdk-optics.mjs --shapes --sheet` for four additional shapes under moving lights and a contact sheet in `artifacts/optical-shapes.webp`.
+After building the SDK, run `node tools/sdk-optics.mjs` for the frame-by-frame check. By default it uses the same shaders in both runs, forces fresh intersections and shadow rays in the control, and keeps only output hashes by default. The sequence changes the sun radius and switches between one light and multiple lights while the camera holds still. Run `node tools/sdk-optics.mjs --shapes --sheet` for four additional shapes under moving lights and a contact sheet in `artifacts/optical-shapes.webp`.
 
 At 1080p Ultra on the RTX 5070 Ti, median GPU time in the fixed-camera replay fell from 13.76 to 12.91 ms compared with `5bccd06`. The glass and shadow pass accounted for that change, from 2.43 to 1.57 ms. When the camera and objects moved together the cache was bypassed and the median stayed near 14.5 ms. Each run used 360 measured frames with `--profile`. Opening, moving and held image hashes matched between builds on both paths. GPU times exclude host stalls and browser presentation.
+
+Use `--motion` on either glass replay to add 32 simultaneous camera, object and light updates to every scene. To check the candidate against a compatible earlier build, set `QUASIRAY_REFERENCE` to the earlier SDK entry. The control forces fresh traversal in the earlier build while the candidate uses its normal reuse decisions. The replay checks every frame and identifies the scene and frame on a mismatch.
 
 ### Inspecting wall lighting and the cover
 

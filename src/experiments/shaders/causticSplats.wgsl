@@ -296,28 +296,19 @@ fn traceClosestHit(orig: vec3<f32>, dir: vec3<f32>, tMin: f32, tMaxIn: f32) -> H
       let triCount = nodeMeta >> 24u;
       if (triCount > 0u) {
         let firstTri = nodeMeta & 0x00ffffffu;
-        for (var i = 0u; i < triCount; i = i + 1u) {
-          let tid = firstTri + i;
-          let tg = triGeom[tid];
-          let pvec = cross(rDir, tg.e2.xyz);
-          let det = dot(tg.e1.xyz, pvec);
-          if (abs(det) < 1e-7) { continue; }
-          let invDet = 1.0 / det;
-          let tvec = rOrig - tg.v0.xyz;
-          let u = dot(tvec, pvec) * invDet;
-          if (u < 0.0 || u > 1.0) { continue; }
-          let qvec = cross(tvec, tg.e1.xyz);
-          let v = dot(rDir, qvec) * invDet;
-          if (v < 0.0 || u + v > 1.0) { continue; }
-          let t = dot(tg.e2.xyz, qvec) * invDet;
-          if (t > tMin && t < bestT) {
-            bestT = t;
-            bestTri = tid;
-            bestU = u;
-            bestV = v;
-            bestInst = instIdx;
-            didHit = true;
-          }
+        // The builder enforces one or two triangles per leaf. Test both
+        // against the same interval. Strict comparisons keep the first tie.
+        let last=firstTri+triCount-1u;
+        let a=intersectTriangle(rOrig,rDir,triGeom[firstTri],tMin,bestT,1e-7);
+        let b=intersectTriangle(rOrig,rDir,triGeom[last],tMin,bestT,1e-7);
+        if(a.hit | b.hit){
+          let second=b.hit & (!a.hit | (b.t<a.t));
+          bestT=select(a.t,b.t,second);
+          bestTri=select(firstTri,last,second);
+          bestU=select(a.u,b.u,second);
+          bestV=select(a.v,b.v,second);
+          bestInst=instIdx;
+          didHit=true;
         }
         if (sp == 0) { break; }
         sp = sp - 1;
