@@ -3,6 +3,7 @@
 import { PerspectiveCamera,Vector3,WebGPURenderer } from 'three/webgpu'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import { groupMotion,scanFixture } from './scan-rig.mjs'
+import { fixture } from './lighting-fixtures.mjs'
 import { browserIntervals,captureFrame,gpuTimings } from './gpu-timings.mjs'
 import { courtMotion } from './court-motion.mjs'
 import { QuasiRayRenderer } from '../src/sdk/index'
@@ -16,10 +17,28 @@ const columnOnly=!lights && options.has('column')
 const sky=options.has('daylight')?'daylight':'dusk'
 const look=courtLooks[sky]
 const scans=options.has('scans')
-const label=scans?'Five scans · Two lenses':sky+' · '+(rigid?'Movable shell':'Fixed shell')+
+const shadows=options.has('shadows')
+const label=scans?'Five scans · Two lenses':shadows?'Sun · Changing light count':sky+' · '+(rigid?'Movable shell':'Fixed shell')+
   (lights?' · Light motion only':columnOnly?' · Moving column and lights':'')
 const fail=e=>{output.textContent='Replay failed. '+e.message;console.error(e)}
 const display=lines=>{output.textContent=lines.join('\n')}
+
+// All courtyard views contain glass and use a different shadow pipeline.
+// Keep a network-free opaque test for first draw and light-count changes.
+function shadowReplay(width,height){
+  const {scene,camera,emitters,pose,dispose}=fixture('three-emitters')
+  camera.aspect=width/height
+  camera.updateProjectionMatrix()
+  const counts=[1,2,3,2,1,0]
+  const move=(i,total)=>{
+    const t=i/total
+    const count=counts[Math.floor(t*counts.length)]
+    emitters.forEach((lamp,j)=>{lamp.visible=j<count})
+    pose(.5-.5*Math.cos(t*2*Math.PI))
+  }
+  move(0,1)
+  return {scene,camera,settings:{skyIntensity:1},description:'Moving sun and 0–3 spheres',move,dispose}
+}
 
 function courtReplay(width,height){
   const world=makeCourt(),space=new Space(world),balls=new LightBalls(space)
@@ -68,7 +87,7 @@ async function run(){
   const width=1920,height=1080
   const renderer=new WebGPURenderer({canvas:document.querySelector('canvas'),antialias:false})
   renderer.setSize(width,height,false)
-  const replay=scans?await scanReplay(width,height):courtReplay(width,height)
+  const replay=scans?await scanReplay(width,height):shadows?shadowReplay(width,height):courtReplay(width,height)
   const gi=new QuasiRayRenderer(renderer,replay.scene,replay.camera,{
     lighting:'dynamic',quality:'ultra',autoExposure:false,...replay.settings
   })

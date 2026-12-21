@@ -1229,21 +1229,29 @@ fn opalShade(hit:HitInfo,numLights:u32,sunDir:vec3f,incident:vec3f,albedo:vec3f,
   return diffuse - f * keyDiffuse + glint * (1.0 - hit.metalness);
 }
 
-// Helper: trace a single analytical light's soft shadow visibility with Cycles 3.0 Chiang (2019) Shadow Terminator Offset!
-// Eliminates blocky triangular self-shadowing artifacts on coarse low-poly curved meshes near the shadow terminator.
-// Keep the receiver lift, portal test and shadow interval identical when
-// the contact pass assigns the four directional samples to separate lanes.
+// Both finite and distant lights use the same normal lift and BVH walk.
+// Keep the aperture test exclusive to the sun, and stop local rays at
+// the sampled emitter. An occluder behind it cannot shadow the receiver.
+fn lightProbe(L: Light, worldNorm: vec3f, geomNorm: vec3f, origin: vec3f,
+              lDir: vec3f, minNdl: f32, isSSS: bool, d: f32, d2: f32) -> f32 {
+  let ndl = dot(worldNorm, lDir);
+  if (!(ndl > minNdl)) { return 0.0; }
+  let solar = L.posType.w >= 0.5;
+  if (!qr_visibility) {
+    let flux = select(L.colorInt.xyz / max(d2, 0.08), L.colorInt.xyz, solar);
+    if (!(calcLuma(flux) * max(ndl, select(0.0, 0.22, isSSS)) > select(0.0035, 0.001, solar))) { return 0.0; }
+  }
+  let smoothLift = max(ndl - dot(geomNorm, lDir), 0.0);
+  let termOrig = origin + worldNorm * min(smoothLift * 0.005, 0.003);
+  if (solar && !canReachExterior(termOrig, lDir)) { return 0.0; }
+  let tStart = 0.0003 + min(smoothLift * 0.004, 0.003);
+  let tEnd = select(max(d - 0.001, tStart + 0.0001), 140.0, solar);
+  return shadowProbe(termOrig, lDir, tStart, tEnd);
+}
+
 fn directionalProbe(L: Light, worldNorm: vec3f, geomNorm: vec3f, origin: vec3f,
                     lDir: vec3f, minNdl: f32, isSSS: bool) -> f32 {
-  let ndl = dot(worldNorm, lDir);
-  if (ndl > minNdl && (qr_visibility || calcLuma(L.colorInt.xyz) * max(ndl, select(0.0, 0.22, isSSS)) > 0.001)) {
-    let smoothLift = max(ndl - dot(geomNorm, lDir), 0.0);
-    let termOrig = origin + worldNorm * min(smoothLift * 0.005, 0.003);
-    if (!canReachExterior(termOrig, lDir)) { return 0.0; }
-    let tStart = 0.0003 + min(smoothLift * 0.004, 0.003);
-    return shadowProbe(termOrig, lDir, tStart, 140.0);
-  }
-  return 0.0;
+  return lightProbe(L, worldNorm, geomNorm, origin, lDir, minNdl, isSSS, 0., 0.);
 }
 
 fn traceSingleLightShadowSample(
@@ -1258,34 +1266,22 @@ fn traceSingleLightShadowSample(
   let L = params.lights[li];
   let minNdl = select(0.001, -0.02, isSSS);
 
+  var lDir: vec3f;
+  var d = 0.;
+  var d2 = 0.;
   if (L.posType.w < 0.5) {
     var lPos = L.posType.xyz;
     if (L.posType.w < -0.5) { lPos = rectPosition(L, params.rects[li], uShadow); }
     let toL = sampleShadowVector(lPos - worldPos, L.colorInt.w, uShadow);
-    let d2 = dot(toL, toL);
-    let d = sqrt(max(d2, 1e-4));
-    let lDir = toL / d;
-    let ndl = dot(worldNorm, lDir);
-    if (ndl > minNdl) {
-      let lightFlux = L.colorInt.xyz / max(d2, 0.08);
-      if (qr_visibility || calcLuma(lightFlux) * max(ndl, select(0.0, 0.22, isSSS)) > 0.0035) {
-        let smoothLift = max(ndl - dot(geomNorm, lDir), 0.0);
-        // V29/V52.2 Tight scale-aware terminator offset (3mm max, tStart=0.0003 -> zero concave-corner ray skip!)
-        let termOrig = origin + worldNorm * min(smoothLift * 0.005, 0.003);
-        let tStart = 0.0003 + min(smoothLift * 0.004, 0.003);
-        return shadowProbe(termOrig, lDir, tStart, max(d - 0.001, tStart + 0.0001));
-      }
-    }
-    // V52.1 Back-facing surfaces are physically in self-shadow (0.0), NEVER 1.0 unshadowed (kills bevel/corner shadow leaks!)
-    return 0.0;
+    d2 = dot(toL, toL);
+    d = sqrt(max(d2, 1e-4));
+    lDir = toL / d;
   } else {
     let lenL = length(L.posType.xyz);
-    if (lenL > 1e-5) {
-      let lDir = normalize(sampleShadowVector(L.posType.xyz / lenL, L.colorInt.w, uShadow));
-      return directionalProbe(L, worldNorm, geomNorm, origin, lDir, minNdl, isSSS);
-    }
-    return 0.0;
+    if (!(lenL > 1e-5)) { return 0.0; }
+    lDir = normalize(sampleShadowVector(L.posType.xyz / lenL, L.colorInt.w, uShadow));
   }
+  return lightProbe(L, worldNorm, geomNorm, origin, lDir, minNdl, isSSS, d, d2);
 }
 
 fn traceSingleLightShadow(

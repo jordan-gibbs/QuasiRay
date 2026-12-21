@@ -1,4 +1,3 @@
-override larchTwo:bool=false;
 // Estimate visibility conditional on the projected part of a spherical
 // lamp above the local horizon. Return a ray vector and its multiplier.
 // The area integral remains in the light pass. Other receivers retain
@@ -216,39 +215,28 @@ fn contactWeight(c:vec2i,p:vec3f,gn:vec3f,span:f32,eye:vec3f,thin:ptr<function,b
 }
 
 fn nativeShadow(li:u32,p:vec3f,n:vec3f,gn:vec3f,o:vec3f,c:vec2i) -> f32 {
-  let light=params.lights[select(li,0u,larchTwo)];
+  let light=params.lights[li];
   // The compositor retains the original solution for grouped lights,
   // broad area-light receivers, transmissive paths and unsupported samples.
   if(light.posType.w< -0.5 || all(light.colorInt.xyz<=vec3f(0.0))){return -1.0;}
   let l=select(light.posType.xyz-p,light.posType.xyz,light.posType.w>=0.5);
-  let point=!larchTwo && li==1u && (params.transBounds.w>.5 || (params.transBounds.w<.5 && (params.counts2.z&0x2000u)!=0u && params.tuning.w>.5)) && params.counts.x==2u && params.counts.w==3u &&
-    params.lights[0].posType.w==1. && light.posType.w==0. && light.colorInt.w>0.;
-  let clipped=qr_arcPath && (point || (params.counts.x==1u && params.counts.w==3u && (params.counts2.z&0x2000u)!=0u && params.tuning.w>.5 && params.lights[0].posType.w==0. && params.lights[0].colorInt.w>0.));
-  if(dot(l,n)<=select(0.,-light.colorInt.w,clipped)){return -1.;}
-  // Estimate the visible disk in a single traversal. Leave grazing rays,
-  // aperture clipping and strongly perturbed normals to the sample path.
-
-  if(!larchTwo){
-  if(qr_arcPath && point){return -4.;}
-  if(qr_arcPath && (point || (params.counts.x==1u && params.counts.w==3u && (params.counts2.z&0x2000u)!=0u && params.tuning.w>.5 && params.lights[0].posType.w==0. && params.lights[0].colorInt.w>0.))){
-    let dense=array<vec2f,40>(vec2f(0.202867329,-0.0257687252),vec2f(-0.343926191,0.224478319),vec2f(0.230728045,-0.724524021),vec2f(0.522787988,0.569129825),vec2f(-0.856756747,-0.0454923995),vec2f(0.733342409,-0.189054638),vec2f(-0.143450543,0.781275034),vec2f(-0.340670764,-0.547581196),vec2f(0.282287329,0.247360796),vec2f(-0.0626726672,-0.274376929),vec2f(0.819224536,-0.0267086923),vec2f(-0.417961985,0.518090665),vec2f(-0.506357849,-0.671034098),vec2f(0.123016387,0.829946220),vec2f(-0.664789081,0.00976996589),vec2f(0.384195119,-0.644393384),vec2f(-0.130160734,0.357443392),vec2f(0.0983034372,-0.299138993),vec2f(0.301558346,0.768608093),vec2f(-0.553232193,-0.220007971),vec2f(0.710966468,-0.420430839),vec2f(-0.754922271,0.401790977),vec2f(-0.199676529,-0.831002712),vec2f(0.568095148,0.224442035),vec2f(-0.252986550,-0.0402076915),vec2f(0.404266417,-0.0327646919),vec2f(-0.588500321,0.578491867),vec2f(-0.113498040,-0.640946567),vec2f(0.697375655,0.475360036),vec2f(-0.750679910,-0.317243576),vec2f(0.581174791,-0.602998734),vec2f(0.0251154806,0.566335917),vec2f(-0.0574922562,0.0192538984),vec2f(0.294901639,0.551016748),vec2f(-0.583980680,-0.495011926),vec2f(0.482668966,-0.360942423),vec2f(-0.307305098,0.737589061),vec2f(0.0578415431,-0.783234656),vec2f(0.796457946,0.181258917),vec2f(-0.701311469,0.182079121));
+  // The sun and sphere share this pipeline with every other light rig.
+  // A clipped sphere in channel 1 joins the workgroup queue below (-4).
+  let disk=qr_arcPath && params.counts.w==3u && light.posType.w==0. && light.colorInt.w>0.;
+  let sky=(params.counts2.z&0x2000u)!=0u && params.tuning.w>.5;
+  let queued=disk && li==1u && params.counts.x==2u && params.lights[0].posType.w==1. &&
+    (params.transBounds.w>.5 || (params.transBounds.w<.5 && sky));
+  let single=disk && params.counts.x==1u && sky;
+  if(dot(l,n)<=select(0.,-light.colorInt.w,queued || single)){return -1.;}
+  if(queued){return -4.;}
+  if(single){
     let sparse=array<vec2f,15>(vec2f(0.614637792,0.226103976),vec2f(-0.478826165,0.397889316),vec2f(-0.112082295,-0.594136119),vec2f(0.000262532209,0.559236169),vec2f(-0.574191868,-0.371062279),vec2f(0.594997525,-0.292648345),vec2f(-0.662220001,0.178790838),vec2f(0.167793140,-0.596534431),vec2f(0.456057161,0.438282847),vec2f(-0.355789691,-0.558218181),vec2f(0.587625146,-0.0404286496),vec2f(-0.311536878,0.625822783),vec2f(0.423188925,-0.552641690),vec2f(0.220870510,0.653563440),vec2f(-0.564354777,-0.0763970539));
-    let small=array<vec2f,30>(vec2f(0.727895379,0.125471696),vec2f(-0.643364251,0.425379455),vec2f(-0.115230076,-0.0665712729),vec2f(0.160638973,0.711043954),vec2f(-0.514778912,-0.600296497),vec2f(0.366488695,-0.583451092),vec2f(0.0170284063,0.119067103),vec2f(-0.777084112,0.0108674159),vec2f(0.528131545,-0.483008593),vec2f(-0.225142449,0.727187693),vec2f(-0.260633945,-0.684907615),vec2f(0.679220676,0.351125270),vec2f(-0.408343464,0.160533920),vec2f(0.0364354327,-0.557669461),vec2f(0.388465136,0.294762194),vec2f(-0.713516653,-0.397395968),vec2f(0.722505808,-0.334352583),vec2f(-0.0808415115,0.823261738),vec2f(-0.389406055,-0.372034162),vec2f(0.419821739,-0.135297567),vec2f(-0.108675636,0.454536706),vec2f(0.249642447,-0.793765783),vec2f(0.593134284,0.575554311),vec2f(-0.732490480,0.240975350),vec2f(0.106376320,-0.145639971),vec2f(0.312517613,0.619931340),vec2f(-0.648579299,-0.177370191),vec2f(0.777803183,-0.0952544138),vec2f(-0.446577489,0.573955238),vec2f(-0.0513784476,-0.797646880));
-
-let phase=u32(c.x+2*c.y)%5u;
-
-    let low=true;
-    let fast=(params.transBounds.w<.5 && (params.counts2.z&0x2000u)!=0u && params.tuning.w>.5);
-    let taps=select(select(8u,3u,low),select(6u,3u,low),fast);
+    let phase=u32(c.x+2*c.y)%5u;
+    let taps=3u;
     let plane=buildTBN(l*inverseSqrt(max(1.e-8,dot(l,l))));
     var visibility=0.;
     for(var j=0u;j<taps;j++){
-      let idx=phase*taps+j;
-      var z=dense[idx];
-
-      if(taps==3u){z=sparse[min(idx,14u)];}
-      if(taps==6u){z=small[min(idx,29u)];}
-
+      let z=sparse[phase*taps+j];
       let aimed=projectedLamp(l,light.colorInt.w,n,plane[0]*z.x+plane[1]*z.y);
       let v=aimed.xyz;
       let dist=sqrt(max(1.e-4,dot(v,v)));
@@ -262,22 +250,11 @@ let phase=u32(c.x+2*c.y)%5u;
     }
     return visibility/f32(taps);
   }
-  }
-  if(qr_arcPath && params.counts.x==3u && light.posType.w==0. && light.colorInt.w>0.){
-    // Gaussian quadrature on squared radius (uniform in area). Opposed
-    // pairs cancel first-order lighting slopes. The central pixel plus
-    // its four axial neighbors cover each orientation exactly once.
-    let phase=f32((c.x+2*c.y)%5);
-    let offset=.1*phase+.0625;
-    let r=.2113248654;
-    var a=traceSingleLightShadowSample(li,p,n,gn,o,vec2f(r,offset),false);
-    a+=traceSingleLightShadowSample(li,p,n,gn,o,vec2f(r,offset+.5),false);
-    a+=traceSingleLightShadowSample(li,p,n,gn,o,vec2f(1.-r,offset+.25),false);
-    a+=traceSingleLightShadowSample(li,p,n,gn,o,vec2f(1.-r,offset+.75),false);
-    return a*.25;
-  }
-  if(qr_arcPath && light.colorInt.w>0.0){
-    let solar=larchTwo || light.posType.w>=0.5;
+  // Estimate the visible disk in a single traversal. Leave grazing rays,
+  // aperture clipping and strongly perturbed normals to the sample path.
+  let paired=qr_arcPath && params.counts.x==3u && light.posType.w==0. && light.colorInt.w>0.;
+  if(!paired && qr_arcPath && light.colorInt.w>0.0){
+    let solar=light.posType.w>=0.5;
     let len=max(length(l),1e-5);
     let d=l/len;
     let r=light.colorInt.w/select(len,1.0,solar);
@@ -331,13 +308,18 @@ let phase=u32(c.x+2*c.y)%5u;
   // The directional filter integrates over a wider screen footprint.
   // Inset the disk samples slightly to keep the same penumbra width.
   let radius2=select(0.5,0.448,qr_velocityPath && light.posType.w>=0.5);
-  let a=traceSingleLightShadowSample(li,p,n,gn,o,vec2f(radius2,0.0625),false);
+  // Gaussian quadrature on squared radius for the three-source disk.
+  // Use the same opposed-pair order for the fixed contact footprint.
+  let phase=select(.0625,.1*f32((c.x+2*c.y)%5)+.0625,paired);
+  let r0=select(radius2,.2113248654,paired);
+  let r1=select(radius2,1.-.2113248654,paired);
+  let a=traceSingleLightShadowSample(li,p,n,gn,o,vec2f(r0,phase),false);
   if(light.colorInt.w<=0.0){return a;}
   // A fully lit point-light guide still needs a real contact check.
-  if(qr_receiverRate && light.posType.w<0.5 && a==1.0 && contactEstimate(c)[li]>0.998){return a;}
-  let b=traceSingleLightShadowSample(li,p,n,gn,o,vec2f(radius2,0.5625),false);
-  let d=traceSingleLightShadowSample(li,p,n,gn,o,vec2f(radius2,0.3125),false);
-  let e=traceSingleLightShadowSample(li,p,n,gn,o,vec2f(radius2,0.8125),false);
+  if(!paired && qr_receiverRate && light.posType.w<0.5 && a==1.0 && contactEstimate(c)[li]>0.998){return a;}
+  let b=traceSingleLightShadowSample(li,p,n,gn,o,vec2f(r0,phase+.5),false);
+  let d=traceSingleLightShadowSample(li,p,n,gn,o,vec2f(r1,phase+.25),false);
+  let e=traceSingleLightShadowSample(li,p,n,gn,o,vec2f(r1,phase+.75),false);
   return 0.25*(a+b+d+e);
 }
 
@@ -482,27 +464,6 @@ fn mainContact(@builtin(global_invocation_id) physical:vec3u,@builtin(local_invo
       var v=vec3f(1.0);
       if(qr_fluxTrial){v=contactEstimate(c);}
 
-      if(larchTwo){
-        let check=vec2<bool>(weight==1.) | (vec2<bool>(weight>0.) &
-             (v.xy>vec2f(.002)) & (vec2<bool>(!qr_transportFast) | (v.xy<vec2f(.998))));
-        let odd=qr_halfDisk && weight==0. && ((c.x+c.y)&1)!=0;
-        if(check.x || (sun&1u)!=0u){
-          if(reef==0u && odd && qr_receiverPair && params.lights[0].colorInt.w>0. &&
-             interiorReceiver(c,p.xyz,dist/f32(params.dims.w))){
-             result.x=-2.;
-          }else if((omitLight&1u)==0u || reef!=0u){
-             result.x=contactQuery(0u,p.xyz,normal,gn,origin,c);
-          }
-        }
-        if(check.y || (sun&2u)!=0u){
-          let lamp=params.lights[1];
-          if(odd){result.y=-2.;}
-          else if((omitLight&(~horizon)&2u)==0u && any(lamp.colorInt.xyz>vec3f(0.)) &&
-              dot(lamp.posType.xyz-p.xyz,normal)> -lamp.colorInt.w){
-             result.y=-4.;
-          }
-        }
-      }else{
       for(var i=0u;i<count;i++){
         if((rectBits&(1u<<i))!=0u){
           result[i]=thinAreaVisibility(i,p.xyz,normal,gn,origin);
@@ -520,10 +481,8 @@ fn mainContact(@builtin(global_invocation_id) physical:vec3u,@builtin(local_invo
             continue;
           }
           if((omitLight&(~horizon)&(~reef)&(1u<<i))!=0u){continue;}
-        result[i]=contactQuery(i,p.xyz,normal,gn,origin,c);
+          result[i]=contactQuery(i,p.xyz,normal,gn,origin,c);
         }
-      }
-
       }
       if(result.y== -4.){
         lampTicket=atomicAdd(&lampSize,1u);

@@ -60,7 +60,7 @@ function checkPreparedMaterials(gi, allMaterials) {
     'causticTracePipeline','causticResolvePipeline']) {
     assert(engine[name].current, name+' missing for clear glass')
   }
-  for (const name of ['contactPipeline','larchPair','larchGuide','fitPipeline','mirrorPipeline','metalPipeline']) {
+  for (const name of ['contactPipeline','larchGuide','fitPipeline','mirrorPipeline','metalPipeline']) {
     assert.equal(!!engine[name].current, allMaterials, name+' preparation mismatch')
     assert(!engine[name].pending, name+' still compiling')
   }
@@ -257,6 +257,60 @@ async function exercise(gpu, lighting, delayed=false) {
   assert.deepEqual(gpu.errors,[])
 }
 
+// An outdoor sun can gain or lose a sphere on any draw. Count pipeline
+// requests, including synchronous ones that would stall the first edit.
+async function changeLightCount(gpu) {
+  const f=fixture('one-emitter')
+  const {scene,camera,emitters:[lamp]}=f
+  const second=new PointLight(0xff4488,4)
+  setLightSphere(second,.15)
+  second.position.set(-1,1.5,.75)
+  const renderer=gpu.newRenderer()
+  const gi=new QuasiRayRenderer(renderer,scene,camera,{
+    quality:'ultra',lighting:'dynamic',skyIntensity:1,autoExposure:false,proxyBudget:3072
+  })
+  const device=gpu.device
+  const requests=[]
+  const methods=['createComputePipeline','createComputePipelineAsync']
+  const originals=methods.map(key=>device[key])
+  try {
+    for(const [i,key] of methods.entries()){
+      device[key]=function(descriptor){
+        if(descriptor.compute.entryPoint==='mainContact')requests.push(key)
+        return originals[i].call(this,descriptor)
+      }
+    }
+    await gi.init()
+    assert.deepEqual(requests,['createComputePipelineAsync'])
+    const first=gi.engine.contactPipeline.current
+    assert(first)
+    let last
+    for(const n of [1,2,1,0,1]){
+      lamp.visible=n>=1
+      if(n===2)scene.add(second)
+      else scene.remove(second)
+      gi.notifyLightChanged()
+      await gpu.renderFrame(gi)
+      assert.equal(gi.lightDescriptors.length,n+1,'Expected the sun plus the visible lamps')
+      const pixels=await gpu.pixels()
+      if(last){
+        let delta=0
+        for(let i=0;i<pixels.length;i++)delta+=Math.abs(last[i]-pixels[i])
+        assert(delta/(3*pixels.length/4)>1,'Lamp count change did not reach the first frame')
+      }
+      last=pixels
+      assert.equal(gi.engine.contactPipeline.current,first)
+    }
+    assert.deepEqual(requests,['createComputePipelineAsync'],'Compiled another contact shader during a light edit')
+    assert.deepEqual(gpu.errors,[])
+  } finally {
+    for(const [i,key] of methods.entries())device[key]=originals[i]
+    gi.dispose()
+    renderer.dispose()
+    f.dispose()
+  }
+}
+
 async function failedLoad(gpu) {
   const renderer=gpu.newRenderer()
   const {scene,camera,dispose}=fixture('plaster')
@@ -276,6 +330,7 @@ async function failedLoad(gpu) {
 async function run() {
   const gpu = await gpuTarget(384,256,{timestamps:false})
   try {
+    await changeLightCount(gpu)
     for(const mode of ['standard','dynamic']) await exercise(gpu,mode)
     await exercise(gpu,'dynamic',true)
     await failedLoad(gpu)

@@ -293,7 +293,6 @@ export class HybridGaussianPtEngine {
   }
   private readonly opticalPass:boolean;
   private contactPipeline?: ScenePipeline;
-  private larchPair?: ScenePipeline;
   private larchGuide?: ScenePipeline;
   private larchTable?:GPUBuffer;
   private reflectionLinks?: GPUComputePipeline;
@@ -1210,7 +1209,6 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
       this.contactPipeline = new ScenePipeline(device, 'Native contact visibility', traceModule, 'mainContact');
       if (this.weave) {
         this.larchGuide = new ScenePipeline(device, 'Classify shadow receivers', traceModule, 'larchGuide');
-        this.larchPair = new ScenePipeline(device, 'Sun and sphere visibility', traceModule, 'mainContact', {larchTwo: 1});
       }
     }
     if (hull) this.fitPipeline = new ScenePipeline(device, 'Fit sun hulls', traceModule, 'fitHulls');
@@ -1502,7 +1500,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
       ...(glass ? [this.countGlass, this.traceWindows, this.windowPipeline, this.finiteGuide,
         this.finiteProject, this.finiteSample, this.finiteGather, this.finiteReceiver] : []),
       ...(allMaterials || this.hasRefractor ? [this.causticTracePipeline, this.causticResolvePipeline] : []),
-      ...(contacts ? [this.contactPipeline, this.larchGuide, this.larchPair, this.fitPipeline] : []),
+      ...(contacts ? [this.contactPipeline, this.larchGuide, this.fitPipeline] : []),
       reflect ? this.mirrorPipeline : undefined,
       allMaterials || this.hasGloss ? this.metalPipeline : undefined,
     ].map(pass => pass?.prepare()));
@@ -4026,10 +4024,6 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
       }
       // Borrow the full-size scattering target before it is used. The small
       // set of native shadow corrections stays out of the temporal history.
-      const lp=new Float32Array(this.scratchTraceAb);
-      const fastPair=this.larchPair && div===3 && numLights===2 && lp[31]===1 && lp[39]===0 && lp[43]>0 &&
-        (lp[27]>.5 || (lp[27]<.5 && (traceFlags&0x2000)!==0 && lp[19]>.5));
-      const contactPass=fastPair?this.larchPair:this.contactPipeline;
       if(finiteVisibility){
         // ReSTIR consumed rRead in pass 3 and wrote next frame's history
         // into rWrite. Reuse the old 48 bytes per cell for both queues.
@@ -4106,8 +4100,8 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
         pass.setBindGroup(0,group);
         pass.dispatchWorkgroups(Math.ceil(this.fullW/8),Math.ceil(this.fullH/8));
         pass.end();
-      }else if(contactPass && div>1){
-        const contact=contactPass.get();
+      }else if(this.contactPipeline && div>1){
+        const contact=this.contactPipeline.get();
         if(this.hull?.fit){
           const fit=enc.beginComputePass({label:'Sun hull fit',
             timestampWrites:this.profiler.timestampWritesFor('5h. Sun hull fit')});
@@ -4115,7 +4109,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
           fit.end();
         }
         if(this.solar?.clear)enc.clearBuffer(this.nativeVisibilityBuffer!);
-        const group=this.getBg((fastPair?'paired_':'contact_')+gCur+'_'+lastAtrousIdx,()=>this.device.createBindGroup({
+        const group=this.getBg('contact_'+gCur+'_'+lastAtrousIdx,()=>this.device.createBindGroup({
           layout:contact.getBindGroupLayout(0),
           entries:[
             ...(this.larchGuide?[{binding:34,resource:{buffer:this.larchTable!}}]:[]),
@@ -4410,7 +4404,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
               edges:this.edgeHistory?{
                 // Reuse the native visibility target only on the matching opaque path.
                 sun:this.weave?this.renderSssOutTex!:undefined,
-                useSun:guidedCoverage && !!contactPass && div>1 && lightData[3]===1 && lightData[7]>0
+                useSun:guidedCoverage && !!this.contactPipeline && div>1 && lightData[3]===1 && lightData[7]>0
                   ? (sunMoved?2:geometryMoved?1:0) : 0,
                 old:this.taaHistPair![taaRead],next:this.taaHistPair![taaWrite],
                 frame:this.frameIndex,reuse:guidedCoverage && !particlesActive && !hardReset && lightChanged===0 && this.lightingAge>0 && !geometryMoved &&
