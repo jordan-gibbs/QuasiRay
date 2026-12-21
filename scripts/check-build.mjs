@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFile, readdir, stat } from 'node:fs/promises';
+import sharp from 'sharp';
 import * as THREE from 'three/webgpu';
 import ts from 'typescript';
 import { QuasiRayRenderer, GaussianGIRenderer, setLightSphere, buildProceduralHdri, classifyGpuAdapter } from '../dist-sdk/index.js';
@@ -101,6 +103,23 @@ for (const token of ['id="load-progress"', 'href="#studio"', 'href="#daylight"',
 assert(kitchen.includes('id="showcase-canvas"'));
 assert(kitchen.includes('href="./"'));
 assert(demo.includes('quasiray-studio.webp'));
+const previewBase = process.env.SITE_ORIGIN ? new URL(process.env.SITE_ORIGIN).origin + '/' : './';
+for (const [page, file] of [[viewer, 'quasiray-social.png'], [kitchen, 'quasiray-kitchen.png']]) {
+  const data = await readFile('dist-demo/assets/' + file);
+  const version = createHash('sha256').update(data).digest('hex').slice(0, 12);
+  const url = previewBase + 'assets/' + file + '?v=' + version;
+  assert(page.includes('property="og:image" content="' + url + '"'), 'Wrong Open Graph image for ' + file);
+  assert(page.includes('name="twitter:image" content="' + url + '"'), 'Wrong card image for ' + file);
+  assert.match(page, /property="og:image:alt" content="[^"]+"/);
+  assert.match(page, /name="twitter:image:alt" content="[^"]+"/);
+  const { format, width, height } = await sharp(data).metadata();
+  assert.deepEqual([format, width, height], ['png', 1280, 640]);
+  assert(page.includes('property="og:image:width" content="' + width + '"'));
+  assert(page.includes('property="og:image:height" content="' + height + '"'));
+}
+const card = await readFile('docs/social-preview.png');
+assert(card.length < 1024 * 1024, 'Keep the repository preview under 1 MiB');
+assert(card.equals(await readFile('dist-demo/assets/quasiray-social.png')), 'Site and repository cards differ');
 for (const look of ['07-dusk-court', '09-studio-key', '10-daylight-court']) {
   assert(demo.some(file => file.startsWith(look) && file.endsWith('.webp')), 'Missing preview for ' + look);
 }

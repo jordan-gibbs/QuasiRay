@@ -11,7 +11,7 @@ const credits = await read('THIRD_PARTY.md');
 test('all scene assets are present using the exact on-disk case', async () => {
   const sources = (await paths('src')).filter(p => p.endsWith('.ts')).map(p => 'src/' + p);
   const references = new Set();
-  for (const source of [...sources, 'index.html', 'showcase.html']) {
+  for (const source of [...sources, 'index.html', 'showcase.html', 'examples/relighting/studio.html']) {
     for (const [, file] of (await read(source)).matchAll(/["']\/(assets\/[\w./-]+)["']/g)) {
       assert(assets.has(file), source + ' points to missing ' + file);
       references.add(file);

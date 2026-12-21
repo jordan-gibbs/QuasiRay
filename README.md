@@ -4,7 +4,7 @@
 
 QuasiRay is a real-time WebGPU renderer for Three.js. It traces rays against ordinary triangle meshes and uses **Gaussian splatting** to cache lighting on their surfaces. As you move the camera, the renderer reuses that light while updating reflections for the new view.
 
-[![QuasiRay — Ray tracing approximation in your browser. An apple, lime and pomegranate on a sunlit cutting board.](docs/hero.png)](https://quasiray.pages.dev/)
+[![QuasiRay. Ray tracing approximation in your browser. Pink and cyan orbs illuminate a glass sphere at dusk.](docs/hero.png)](https://quasiray.pages.dev/#dusk)
 
 [Live lighting demo](https://quasiray.pages.dev/) · [SDK guide](docs/sdk.md) · [Dynamic lighting](docs/relighting.md) · [How it works](docs/rendering.md) · [Scene notes](docs/scenes.md) · [Hosting](docs/hosting.md)
 
@@ -14,9 +14,15 @@ Open the [white studio](https://quasiray.pages.dev/) and click the board to drop
 
 Both scenes use the 0.2 alpha SDK's optional `lighting: 'dynamic'` mode.
 
-| [![Dusk Court with three lights around a glass sphere](docs/gallery/07-dusk-court.webp)](docs/gallery/07-dusk-court.webp) | [![Colored lights shining across the scanned fruit and wooden board](docs/gallery/08-fruit-studio.webp)](docs/gallery/08-fruit-studio.webp) |
+Each pair shows the same view with different lighting. Select an image to see it at full resolution.
+
+| White studio light | Three colored orbs |
 | --- | --- |
-| [Dusk Court](https://quasiray.pages.dev/#dusk) · Moving light sources and glass | [Fruit Studio](https://quasiray.pages.dev/#studio) · Relighting textured models |
+| [![Fruit and a wooden board under a white studio light](docs/gallery/09-studio-key.webp)](docs/gallery/09-studio-key.webp) | [![Three colored lights reflected in the apple and wood](docs/gallery/08-fruit-studio.webp)](docs/gallery/08-fruit-studio.webp) |
+
+| [Daylight](https://quasiray.pages.dev/#daylight) | [Dusk](https://quasiray.pages.dev/#dusk) |
+| --- | --- |
+| [![A glass sphere focuses sunlight on the courtyard floor](docs/gallery/10-daylight-court.webp)](docs/gallery/10-daylight-court.webp) | [![Amber, pink and cyan lights around the same glass sphere](docs/gallery/07-dusk-court.webp)](docs/gallery/07-dusk-court.webp) |
 
 ## How QuasiRay uses Gaussian splatting
 
@@ -75,13 +81,13 @@ The [SDK guide](docs/sdk.md) covers installation, lighting, moving objects, resi
 
 ## What the scenes test
 
-| [![Lounge lit by a window](docs/gallery/01-lounge.png)](docs/gallery/01-lounge.png) | [![Rangefinder camera with a polished lens](docs/gallery/02-rangefinder.png)](docs/gallery/02-rangefinder.png) |
+| [![Lounge lit by a window](docs/gallery/01-lounge.webp)](docs/gallery/01-lounge.webp) | [![Rangefinder camera with a polished lens](docs/gallery/02-rangefinder.webp)](docs/gallery/02-rangefinder.webp) |
 | --- | --- |
 | Daylight and indirect light in an enclosed room | Glass, brushed metal and fine markings |
-| [![Amber glass dragon against checkered cloth](docs/gallery/06-glass-dragon.png)](docs/gallery/06-glass-dragon.png) | [![White studio still life](docs/gallery/04-white-studio.png)](docs/gallery/04-white-studio.png) |
+| [![Amber glass dragon against checkered cloth](docs/gallery/06-glass-dragon.webp)](docs/gallery/06-glass-dragon.webp) | [![White studio still life](docs/gallery/04-white-studio.webp)](docs/gallery/04-white-studio.webp) |
 | Refraction and absorption in amber glass | Contact shadows and diffuse shading |
 
-The [scene notes](docs/scenes.md) cover these materials and the [bronze lion](docs/gallery/05-bronze-detail.png). See the [Stanford dragon credits](THIRD_PARTY.md#glass-dragon) for the model source and usage terms. The [rendering notes](docs/rendering.md) explain where the approximation breaks down and how to compare a change.
+The [scene notes](docs/scenes.md) cover these materials and the [bronze lion](docs/gallery/05-bronze-detail.webp). See the [Stanford dragon credits](THIRD_PARTY.md#glass-dragon) for the model source and usage terms. The [rendering notes](docs/rendering.md) explain where the approximation breaks down and how to compare a change.
 
 ## Builds
 

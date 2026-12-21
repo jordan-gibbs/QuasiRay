@@ -1,4 +1,5 @@
 // Build the interactive viewer and the original kitchen. Vite normally copies the entire lab asset library.
+import { createHash } from 'node:crypto';
 import { copyFile, mkdir, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, posix, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -42,22 +43,28 @@ const shareBase = site && !mount ? '/' : base;
 const kitchen = join(output, 'kitchen.html');
 await rename(join(output, 'showcase.html'), kitchen);
 await rename(join(output, 'examples/relighting/studio.html'), index);
-function metadata(source, path, image) {
-  const entry = source.replace(/(<meta property="og:image" content=")[^"]+/, '$1' + site + shareBase + image);
+async function metadata(source, path) {
+  // Vite prefixes the public URL with either a relative path or the configured mount.
+  const image = source.match(/<meta property="og:image" content="[^"]*\/(assets\/[\w-]+\.png)"/)?.[1];
+  if (!image) throw new Error('Missing share image for ' + (path || 'studio'));
+  const data = await readFile(join(root, 'public', image));
+  const version = createHash('sha256').update(data).digest('hex').slice(0, 12);
+  const url = site + shareBase + image + '?v=' + version;
+  const entry = source.replace(/(<meta (?:property="og:image"|name="twitter:image") content=")[^"]+/g, '$1' + url);
   return site ? entry.replace('</head>', '  <link rel="canonical" href="' + site + shareBase + path + '" />\n  </head>') : entry;
 }
 const studio = (await read(index))
   .replaceAll('../../assets/', base + 'assets/')
   .replace('href="../../showcase.html"', 'href="' + base + 'kitchen.html"');
-await writeFile(index, metadata(studio, '', 'assets/quasiray-studio.webp'));
+await writeFile(index, await metadata(studio, ''));
 const original = (await read(kitchen)).replace('href="./examples/relighting/studio.html"', 'href="' + base + '"');
-await writeFile(kitchen, metadata(original, 'kitchen', 'assets/quasiray-social.png'));
+await writeFile(kitchen, await metadata(original, 'kitchen'));
 await copyFile(join(root, 'docs/gallery/09-studio-key.webp'), join(output, 'assets/quasiray-studio.webp'));
 
 // The viewer maps the lab's glTF identifiers to one embedded GLB per scan.
 const manifest = JSON.parse(await read(join(root, 'src/showcaseFiles.json')));
 const files = new Set();
-for (const source of ['showcase.html', 'src/showcaseMain.ts']) {
+for (const source of ['showcase.html', 'examples/relighting/studio.html', 'src/showcaseMain.ts']) {
   const text = await read(join(root, source));
   for (const match of text.matchAll(/["']\/(assets\/[\w./-]+)["']/g)) files.add(match[1]);
 }

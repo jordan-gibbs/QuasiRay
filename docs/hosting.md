@@ -20,6 +20,8 @@ Upload **the contents of `dist-demo/`**, with `index.html` at the root. On a Git
 
 For the live site, set `SITE_ORIGIN=https://quasiray.pages.dev` when building at the root. This sets the canonical link and the absolute social preview URL. For other deployments, use your own HTTPS origin or leave it unset for a portable build.
 
+The studio and both courtyard links share one preview because they use the same HTML page. The kitchen has its own card. The build adds a content hash to each image URL so changing a card gives link previews a fresh URL.
+
 For [Cloudflare Pages direct upload](https://developers.cloudflare.com/pages/get-started/direct-upload/), run `npm run zip:demo` and upload `artifacts/quasiray-demo.zip`. The builder checks the [25 MiB per-file limit](https://developers.cloudflare.com/pages/platform/limits/) and the dashboard file count. The zip command verifies each file after extraction.
 
 ## Inside an existing site
