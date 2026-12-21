@@ -1105,11 +1105,51 @@ fn beamGather(c:vec2i,m:vec4f,original:vec3f)->vec3f{
   }
   return angular;
 }
+// One ray per native glossy pixel. Pair adjacent samples on either side
+// of the center so each texel in the 13x13 footprint contributes once.
+// The singleton center row/column has half the mass of a bilinear pair.
+fn glossFootprint(c:vec2i,m:vec4f)->vec3f{
+  let size=vec2i(textureDimensions(prevWorldPosTex));
+  let inv=1./vec2f(size);
+  let key=textureLoad(geomNormTex,c,0).w;
+  let wn=textureLoad(worldNormTex,c,0);
+  let origin=textureLoad(worldPosTex,c,0).xyz;
+  let pixel=max(.00001,(-m.a-2.)*inv.y);
+  let alpha=max(.003,wn.w*wn.w);
+  let slope=.26/(alpha*alpha);
+  var sum=vec4f(0.);
+  for(var y=-3;y<=3;y++){
+    for(var x=-3;x<=3;x++){
+      let pair=vec2i(x,y);
+      let lo=2*pair-vec2i(pair>vec2i(0));
+      let upper=lo+vec2i(pair!=vec2i(0));
+      let offset=.5*vec2f(lo+upper);
+      let uv=(vec2f(c)+.5+offset)*inv;
+      let sample=textureSampleLevel(prevWorldPosTex,envSampler,uv,0.);
+      let tap=c+lo+vec2i(pair<vec2i(0));
+      let nn=textureLoad(worldNormTex,tap,0);
+      let delta=textureLoad(worldPosTex,tap,0).xyz-origin;
+      let visible=all(c+lo>=vec2i(0)) && all(c+upper<size) &&
+        abs(sample.w-m.w)<.008+pixel*22. && abs(nn.w-wn.w)<.095 &&
+        textureLoad(geomNormTex,tap,0).w==key &&
+        abs(dot(delta,nn.xyz+wn.xyz))<=pixel*2.2;
+      let dn=wn.xyz-nn.xyz;
+      let w=1./(1.+dot(dn,dn)*slope+.014*dot(offset,offset));
+      let mass=select(1.,.5,x==0)*select(1.,.5,y==0);
+      let weight=mass*w*w/(1.+.095*dot(sample.rgb,vec3f(.2126,.7152,.0722)));
+      sum+=select(vec4f(0.),vec4f(sample.rgb,1.)*weight,visible);
+    }
+  }
+  // Keep a valid local reflection on isolated slivers and silhouettes.
+  let center=mix(.55,0.,smoothstep(.045,.85,sum.w));
+  return (sum.rgb+m.rgb*center)/(sum.w+center);
+}
 fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
       let m=textureLoad(prevWorldPosTex,c,0);
       // The negative depth tag identifies a curved metal sample. It cannot
       // mix with a mirror (-1), an unretraced pixel (0) or a different layer.
       if(qr_filament && m.a < -2.0){
+        if((u32(params.reflections.w)&2048u)!=0u){return glossFootprint(c,m);}
         if((u32(params.reflections.w)&1024u)!=0u){
           let filtered=beamGather(c,m,v);
           if(filtered.x>=0.){return filtered;}
@@ -2715,9 +2755,14 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
       !particlesActive && !this.hasSssMaterials && (!this.hasTransmissive || (this.opticalSweep && !lensJitter)) && (!this.emissiveCount || fixedEmitters);
 
     const skyPolish=broadSky && this.weave && this.world.directional && multiBounce>.001;
-    const localPolish=(pathGuide || skyPolish) && !particlesActive && this.hasLocalPolish;const fineGloss=localPolish || (skyGuide && this.hasGloss);
-    const refineMirrors=this.mirrorPipeline && div>1 && (this.hasMirror || fineGloss);
+    const localPolish=(pathGuide || skyPolish) && !particlesActive && this.hasLocalPolish;
+    const fineGloss=localPolish || (skyGuide && this.hasGloss);
     const useSplitLighting = this.gameResolveActive || useTemporalSr || reqUpscaleMode === 'off';
+    // Keep the guided sky and local-light filters when available. For
+    // other lighting, gather one ray per native polished metal pixel.
+    const nativeMetal=!!(this.mirrorPipeline && this.opticalPass && div>1 && useSplitLighting &&
+      this.nativeFootprints && !particlesActive && this.hasLocalPolish && !localPolish && !skyGuide);
+    const refineMirrors=this.mirrorPipeline && div>1 && (this.hasMirror || fineGloss || nativeMetal);
     const separate=!!this.additionalPipeline && numLights>3 && useSplitLighting;
     // Count visible polished interfaces on the GPU before tracing their
     // native rays. A union of glass bounds includes empty space, hidden
@@ -2789,7 +2834,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
         // A zero sky fraction is only meaningful after a world solve.
         const hasSkyGuide=this.world.active && !this.interiorAperture && this.hasHdriEnv &&
           giGain>.01 && multiBounce>.001 && !particlesActive && !this.emissiveCount;
-        new Float32Array(ab,96,4).set([live?1/multiBounce:0,hasSkyGuide?(this.weave && broadSky && this.hasTransmissive && Math.abs(multiBounce-1)<.001?2:1):0,skyGuide?1:0,pathGuide && !particlesActive?1:0]);
+        new Float32Array(ab,96,4).set([live?1/multiBounce:0,hasSkyGuide?(this.weave && broadSky && this.hasTransmissive && Math.abs(multiBounce-1)<.001?2:1):0,skyGuide?1:nativeMetal?-1:0,pathGuide && !particlesActive?1:0]);
       }
       new Float32Array(ab, 368, MAX_ATLAS_TEXTURES * 4).set(this.atlasRects);
       new Float32Array(ab, 1392, MAX_TLAS_INSTANCES * TLAS_INSTANCE_FLOATS).set(this.instanceUniformData);
@@ -3089,7 +3134,8 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
       ]);
       new Float32Array(ab, 576, 64).set(axes);
       new Float32Array(ab, 832, 4).set([viewMotion, this.reflectionMotion, filterEnv ? 1 : 0,
-        unchangedShadows | (guidedCoverage?512:0) | (separate?128:0) | (cameraMoved?8:0) | (this.inspection?.directOnly?16:0) | (localPolish?1024:0) | (fineGloss?256:0) | (refineMirrors?32:0) | (this.mirrorPipeline && geometryMoved?64:0)]);
+        unchangedShadows | (guidedCoverage?512:0) | (separate?128:0) | (cameraMoved?8:0) | (this.inspection?.directOnly?16:0) |
+        (nativeMetal?2048:0) | (localPolish?1024:0) | (fineGloss?256:0) | (refineMirrors?32:0) | (this.mirrorPipeline && geometryMoved?64:0)]);
       this.device.queue.writeBuffer(this.taaUniformBuf, 0, ab);
     }
 

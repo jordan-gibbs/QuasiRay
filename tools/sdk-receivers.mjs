@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import {QuasiRayRenderer} from '../dist-sdk/index.js'
-import {DataUtils,Group,Mesh,MeshStandardMaterial,PlaneGeometry,Scene} from 'three/webgpu'
+import {DataUtils,Group,Mesh,MeshStandardMaterial,PlaneGeometry,Scene,SphereGeometry} from 'three/webgpu'
 import {gpuTarget} from './gpu-target.mjs'
 import {fixture} from './lighting-fixtures.mjs'
 
@@ -241,6 +241,52 @@ async function checkLayers(gpu,gi,camera){
   }
 }
 
+async function checkGloss(gpu,gi,camera){
+  const scene=new Scene()
+  const sphere=new Mesh(new SphereGeometry(.72,96,64),
+    new MeshStandardMaterial({metalness:1,roughness:.22,color:0xf7c185}))
+  scene.add(sphere)
+  camera.position.set(0,0,3)
+  camera.lookAt(0,0,0)
+  camera.fov=45
+  camera.near=.035
+  camera.far=100
+  camera.aspect=width/height
+  camera.updateProjectionMatrix()
+  try{
+    gi.setScene(scene)
+    await gi.prepareScene()
+    // Stay inside the silhouette. No light, sky or geometry changes while
+    // sampling, so variation here is reconstruction noise or settling.
+    const crop=async()=>{
+      await gpu.renderFrame(gi)
+      const bytes=await gpu.pixels()
+      const out=new Uint8Array(140*140*3)
+      let i=0
+      for(let y=-70;y<70;y++){
+        for(let x=-70;x<70;x++){
+          const offset=4*((height/2+y)*width+width/2+x)
+          for(let channel=0;channel<3;channel++)out[i++]=bytes[offset+channel]
+        }
+      }
+      return out
+    }
+    const delta=(a,b)=>a.reduce((sum,v,i)=>sum+Math.abs(v-b[i]),0)/a.length
+    const first=await crop()
+    let drift=0
+    for(let i=0;i<16;i++)drift=Math.max(drift,delta(first,await crop()))
+    assert(drift<.25,'Stationary glossy reflection changed after the first frame by '+drift)
+    // A black frame or stale history would pass the stability check.
+    camera.position.x=.15
+    const response=delta(first,await crop())
+    assert(response>5,'Glossy reflection failed to respond to the camera move')
+    console.log('Passed first-frame glossy reflection check, drift',drift.toFixed(3),'motion',response.toFixed(2))
+  }finally{
+    sphere.geometry.dispose()
+    sphere.material.dispose()
+  }
+}
+
 async function run(){
   const gpu=await gpuTarget(width,height,{timestamps:false,minimumLimits:true})
   const renderer=gpu.newRenderer(),sample=probe(gpu.device)
@@ -314,6 +360,7 @@ async function run(){
     }
     console.log('Passed 12 stacked receiver probes including motion, shared transforms, scattering and photon reuse')
     await checkLayers(gpu,gi,camera)
+    await checkGloss(gpu,gi,camera)
     assert.equal(gpu.errors.length,0)
   }finally{
     sample.dispose()

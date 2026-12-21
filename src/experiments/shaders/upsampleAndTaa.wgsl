@@ -1454,7 +1454,11 @@ var<private> dominantGlint:vec4f;
   // During split lighting only, the uncommitted TAA history surface
   // carries render-grid samples on optical discontinuities.
   let curvedMetal=qr_filament && (u32(params.reflections.w)&256u)!=0u && roughness>.055 && roughness<select(.30,.41,(u32(params.reflections.w)&1024u)!=0u);
-  if(split && (u32(params.reflections.w)&32u)!=0u && met>=select(.90,.35,curvedMetal && (u32(params.reflections.w)&1024u)!=0u) &&
+  if(split && (u32(params.reflections.w)&2048u)!=0u && met>.35 && roughness>.055 &&
+     roughness<.41 && abs(matExtra.r)<=.05 && matExtra.g<=.05){
+    let detail=loadMirrorDetail(c,specSample);
+    specSample=mix(detail,specSample,smoothstep(.35,.41,roughness));
+  }else if(split && (u32(params.reflections.w)&32u)!=0u && met>=select(.90,.35,curvedMetal && (u32(params.reflections.w)&1024u)!=0u) &&
      (roughness<=.055 || curvedMetal) && abs(matExtra.r)<=.05 && matExtra.g<=.05){
     let detail=loadMirrorDetail(c,specSample);
     specSample=select(detail,mix(specSample,detail,select(.78,.90,(u32(params.reflections.w)&1024u)!=0u)),curvedMetal);

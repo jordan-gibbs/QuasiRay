@@ -28,7 +28,7 @@ struct TraceParams {
   cameraPos:   vec4<f32>, // 48..63:  xyz = world cam pos, w = cellSize
   tuning:      vec4<f32>, // 64..79:  x = giGain, y = specGain, z = skyIntensity, w = hasHdriEnv (>0.5)
   skyColor:    vec4<f32>, // 80..95:  xyz = linear sky radiance, w = hdriExposure
-  transBounds: vec4<f32>, // 96..111: x = inverse bounce gain, y = shelter available, z = sky moment valid
+  transBounds: vec4<f32>, // 96..111: x = inverse bounce gain, y = shelter available, z = sky moment (1) or native metal (-1), w = local guide
   lights:      array<Light, 8>,         // 112..367  (256 bytes)
   atlasRects:  array<vec4<f32>, 64>,    // 368..1391 (1024 bytes)
   instances:        array<TlasInstance, 16>, // 1392..3951 (2560 bytes)
@@ -1713,7 +1713,8 @@ fn evalIndirectSpecular(
   px: vec2<u32>,
   frame: u32,
   numLights: u32,
-  numEmi: u32
+  numEmi: u32,
+  nativeMetal: bool
 ) -> vec4<f32> {
   // V43 Trace real BVH4 VNDF specular rays cleanly up to roughness 0.70 (satin/semi-rough wood tables, stoneware, apples!)
   // Matches upsampleAndTaa roughIblW = smoothstep(0.56, 0.70, effRoughness) so traced tabletop reflections are never thrown away!
@@ -1797,7 +1798,7 @@ fn evalIndirectSpecular(
       (!guided || (params.counts2.z&128u)!=0u);
     let eligible=!brushed && !keelSpot && !opalAxis && alderQuality>.54 && roughness>=.24 &&
        roughness<.4 && metalness<=.12 && (params.counts2.z&128u)!=0u && numLights<=2u;
-    let rayCount=select(select(keelOriginal,2u,keelSpot),1u,opalAxis);
+    let rayCount=select(select(keelOriginal,2u,keelSpot),1u,opalAxis || nativeMetal);
   let useCrispReflShade = roughness < 0.24;
   let allowSecondMetalBounce = roughness < 0.38 && (((params.counts2.z >> 3u) & 1u) != 0u);
   var white=vec3f(0.);
@@ -1811,7 +1812,27 @@ fn evalIndirectSpecular(
     var selectionScale = 1.0;
     var openSky = vec3f(0.0);
 
-    if(opalAxis){
+    if(nativeMetal){
+      // On a tight curve, adjacent normals already span the glossy lobe.
+      // Use the smaller one-sided derivative to ignore a silhouette, and
+      // narrow the ray distribution as that angular coverage increases.
+      let p=vec2i(px);
+      let x=vec2i(1,0);
+      let dx=min(distance(worldNorm,textureLoad(worldNormTex,p+x,0).xyz),
+                 distance(worldNorm,textureLoad(worldNormTex,p-x,0).xyz));
+      let dy=min(distance(worldNorm,textureLoad(worldNormTex,p+x.yx,0).xyz),
+                 distance(worldNorm,textureLoad(worldNormTex,p-x.yx,0).xyz));
+      let spread=1.-smoothstep(.26,.78,max(dx,dy)/max(.003,alpha));
+      axes=vec2f(alpha*spread);
+      // Distribute directions spatially, without a frame-dependent phase.
+      // Trim the grazing tail so a lone bright ray cannot flash through.
+      let q=vec2f(px&vec2u(63u));
+      let pair=fract((vec2f(dot(q,vec2f(22.,5.)),dot(q,vec2f(27.,42.)))+.5)/64.);
+      let map=birchMap(vLocal,axes,vec2f(.96*pair.x,pair.y),0.);
+      selectionScale=map.w;
+      hWorld=normalize(tbn*map.xyz);
+      rDir=reflect(-viewDir,hWorld);
+    }else if(opalAxis){
        hWorld=specNormal;
        rDir=reflect(-viewDir,specNormal);
     }else if (guided && (params.counts2.z&128u)==0u) {
@@ -2029,7 +2050,13 @@ fn evalIndirectSpecular(
         }
       } else {
         if (params.tuning.w > 0.5 || params.tuning.z > 0.001) {
-          specRad = evalEnvRadianceFIS(path.dir, sunDir, roughness);
+          if(nativeMetal && !firstHit.hit){
+            // Recover the remaining angular width from the sky mip chain.
+            let residual=sqrt(max(0.,alpha-axes.x));
+            specRad=evalEnvRadianceRough(path.dir,sunDir,max(residual,roughness*.42));
+          }else{
+            specRad = evalEnvRadianceFIS(path.dir, sunDir, roughness);
+          }
         }
       }
 
@@ -2195,7 +2222,7 @@ fn tracePhase(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocati
     conicShare = 0.;
     let spec4 = evalIndirectSpecular(
       origin, worldNorm, geomNorm, viewDir, ndv, roughness, metalness, f0, fresnelDemod,
-      matExtra.g, sunDir, px, frame, numLights, numEmi
+      matExtra.g, sunDir, px, frame, numLights, numEmi, false
     );
     if (correctionPacket.w != 0u && correctionRoom()) {
       candidateRes[correctionStart() + flatIdx] = correctionPacket;
