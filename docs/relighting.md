@@ -203,6 +203,8 @@ Run `node tools/sdk-walls.mjs --1080 --dusk --repeat` to play the same light pos
 
 Add `--floor` to sample upward-facing surfaces such as floors, steps and block tops in place of distant walls. Moving shadows on those surfaces can produce large changes even with perfect sampling. Use the repeat comparisons to tell those changes apart from sampling noise.
 
+Use `--staggered --floor --dusk --repeat` to stress overlapping shadows. This view looks diagonally across five staggered blocks in the enclosed room. The lamps are smaller, dimmer and move farther between frames. Check the worst excursion as well as counts and averages.
+
 ### Comparing with Blender Cycles
 
 The optional [Cycles replay](../tools/sdk-cycles.mjs) uses Blender 4.5 in background mode. Install the tool dependencies and build the SDK first. Set `BLENDER_EXE` if Blender is outside the search path. `CYCLES_DEVICE` defaults to `CPU` and can select a configured Cycles backend such as `OPTIX`.

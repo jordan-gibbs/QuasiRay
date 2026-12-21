@@ -16,9 +16,11 @@ const w=process.argv.includes('--1080')?1920:1280,h=w*9/16
 const tier=process.argv.includes('--high')?'high':'ultra'
 const steps=Number(process.env.REPLAY_FRAMES||72)
 assert(Number.isSafeInteger(steps)&&steps>=3&&steps<=900)
-const room=process.argv.includes('--room'),rigid=process.argv.includes('--rigid')
+const staggered=process.argv.includes('--staggered')
+const room=staggered||process.argv.includes('--room'),rigid=process.argv.includes('--rigid')
 const floor=process.argv.includes('--floor')
-const id=process.env.WALL_ID||(room?'room':process.argv.includes('--wide')?'wide':'opening')+(rigid?'-rigid':'')+(floor?'-floor':'')
+const view=staggered?'staggered':room?'room':process.argv.includes('--wide')?'wide':'opening'
+const id=process.env.WALL_ID||view+(rigid?'-rigid':'')+(floor?'-floor':'')
 assert(/^[a-z0-9_-]+$/i.test(id))
 const dir='artifacts/walls/'+id
 const s=await scenes()
@@ -69,11 +71,32 @@ async function run(){
   const gpu=await gpuTarget(w,h)
   const renderer=gpu.newRenderer(),camera=new T.PerspectiveCamera(40,w/h,.035,100),target=new T.Vector3()
   const world=room?transportRoom():s.makeCourt(),space=room?null:new s.Space(world)
-  const balls=room?roomLights(world,s.ballRadius):new s.LightBalls(space)
+  const radius=staggered ? .105 : s.ballRadius
+  const dt=(staggered ? .78 : .5)/60
+  const balls=room?roomLights(world,radius):new s.LightBalls(space)
+  if(staggered){
+    // Thin, overlapping blockers on the low lamps' path to the floor.
+    for(let j=0;j<5;j++){
+      const height=.28+.16*j
+      const block=new T.Mesh(new T.BoxGeometry(.24,height,.36),
+        new T.MeshStandardMaterial({color:j%2?0x2a645a:0xbb8a4c,roughness:.48}))
+      block.position.set(-.9+.47*j,height/2,-.48+.17*j)
+      block.rotation.y=.28*j
+      world.shell.add(block)
+    }
+  }
   const roots=[...world.objects.values()]
   if(rigid)roots.push(world.shell)
   s.fitView(camera,w/h)
   function reset(){
+    if(staggered){
+      camera.position.set(-2.8,1.38,4.9)
+      target.set(-.15,.68,-.34)
+      camera.lookAt(target);camera.updateMatrixWorld()
+      balls.reset()
+      for(const {lamp} of balls.balls)lamp.intensity*=.67
+      return
+    }
     if(room){roomView(camera,target);balls.reset();return}
     s.openingView(camera,target)
     s.seedCourt(balls,camera,target)
@@ -88,10 +111,10 @@ async function run(){
     for(const ball of balls.balls){
       const p=ball.lamp.position.clone().project(camera)
       const z=-ball.lamp.position.clone().applyMatrix4(camera.matrixWorldInverse).z
-      const r=1.3*s.ballRadius*camera.projectionMatrix.elements[5]*h/(2*z)
+      const r=1.3*radius*camera.projectionMatrix.elements[5]*h/(2*z)
       path.push([(p.x+1)*w/2,(1-p.y)*h/2,r+20])
     }
-    balls.advance(.5/60)
+    balls.advance(dt)
   }
   balls.clear()
   const visible=surfaces.filter(([x,y])=>path.every(([u,v,r])=>(x-u)**2+(y-v)**2>r*r))
@@ -136,7 +159,7 @@ async function run(){
       const stats=gi.getStats()
       let peak=-1,frames=[],previous
       for(let i=0;i<steps;i++){
-        if(look==='dusk')balls.advance(.5/60)
+        if(look==='dusk')balls.advance(dt)
         else sun(i+1)
         if(align||repeat)poses.push(pose(i))
         gi.notifyLightGliding()
@@ -149,7 +172,7 @@ async function run(){
         previous=pixels
       }
       const movement=live.at(-1).map((v,i)=>Math.abs(v-held.at(-1)[i]))
-      const metrics={look,wide,room,rigid,floor,w,h,tier,areas:areas.length,steps,grid:stats.resolution.traceW,
+      const metrics={look,wide,room,staggered,rigid,floor,w,h,tier,areas:areas.length,steps,grid:stats.resolution.traceW,
         response:fmt(movement.reduce((a,b)=>a+b)/movement.length),
         held:phase(held,areas),live:phase(live,areas)}
       save(frames[0],look+'-peak');save(frames[1],look+'-next')
