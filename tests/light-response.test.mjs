@@ -1,6 +1,6 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {phase,compareHeld,compareSweep} from '../tools/light-response.mjs'
+import {phase,compareHeld,compareSweep,receiverPattern} from '../tools/light-response.mjs'
 
 const areas=[[2,3],[5,7]]
 const rgb=(a,b)=>Float32Array.of(a,a,a,b,b,b)
@@ -41,4 +41,18 @@ test('a genuine moving boundary cancels against co-located light poses',()=>{
   assert.equal(scores.residual.max,0)
   const blurred=frames.map((p,i)=>i===13?rgb(65,7):p)
   assert.equal(compareSweep(blurred,holds,areas).residual.max,45)
+})
+
+test('receiver pattern measures alternating error at the trace spacing and respects excluded pixels',()=>{
+  const w=10,h=9,d=2
+  const errors=new Float32Array(w*h).fill(NaN)
+  const measure=()=>receiverPattern(errors,w,h,d)
+  assert.deepEqual(measure(),{step:d,count:0,rms:null,over1:0})
+  for(let y=0;y<h;y+=d)for(let x=0;x<w;x+=d)errors[x+y*w]=3*x-2*y+9
+  assert.deepEqual(measure(),{step:d,count:9,rms:0,over1:0})
+  for(let y=0;y<h;y+=d)for(let x=0;x<w;x+=d)errors[x+y*w]+=(x/d+y/d)%2?2:-2
+  assert.deepEqual(measure(),{step:d,count:9,rms:2,over1:9})
+  errors[0]=NaN
+  assert.deepEqual(measure(),{step:d,count:8,rms:2,over1:8})
+  assert.throws(()=>receiverPattern(errors,w,h,0),RangeError)
 })

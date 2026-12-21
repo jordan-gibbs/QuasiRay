@@ -14,6 +14,7 @@ import sharp from 'sharp'
 import {pathToFileURL} from 'node:url'
 import {scenes} from './load-showcase.mjs'
 import {gpuTarget} from './gpu-target.mjs'
+import {receiverPattern} from './light-response.mjs'
 const s=await scenes(),w=960,h=540
 const poses=[6,18,27,35,51,70]
 const name=process.argv[2]||'open',generate=process.argv.includes('--generate')
@@ -172,6 +173,7 @@ async function score(index,mode) {
  // Compare the *change* in illumination between poses as well. Constant
  // material or exposure errors are otherwise liable to hide lag.
  const floor=contact?await groundMask():null
+ const residual=contact?new Float32Array(w*h).fill(NaN):null
  let nGround=0,sumGround=0,errorGround=0,sharedGround=0,nRim=0,sumRim=0
  if(previous?.mode!==mode)previous=undefined
  const clear=(x,y,mask)=>!mask.some(([cx,cy,r])=>(x-cx)**2+(y-cy)**2<r)
@@ -181,11 +183,12 @@ async function score(index,mode) {
   if(!clear(x,y,ballsMask))continue
   const shared=previous&&clear(x,y,previous.ballsMask)
   const p=x+y*w
+  let signed=0
   for(let c=0;c<3;c++){
     const a=p*4+c,b=p*3+c
     const d=rgb[a]-ref[b]
     m+=Math.abs(d);q+=d*d;n++;bias[c]+=d
-    if(floor?.[p]===1){sumGround+=Math.abs(d);nGround++}
+    if(floor?.[p]===1){sumGround+=Math.abs(d);nGround++;signed+=d}
     if(floor?.[p]===2){sumRim+=Math.abs(d);nRim++}
     if(shared){
       const observed=rgb[a]-previous.rgb[a],target=ref[b]-previous.ref[b]
@@ -199,6 +202,7 @@ async function score(index,mode) {
       edge+=diff*diff;nSlope++
     }
   }
+  if(floor?.[p]===1)residual[p]=signed/3
  }
  assert(n>0&&nWall>0)
  const motion=count?{change:change/count,signal:signal/count,response:dot/Math.max(1,power)}:null
@@ -206,7 +210,9 @@ async function score(index,mode) {
  if(contact){
    assert(nGround>1000&&nRim>0&&(!previous||sharedGround>1000))
    rows.at(-1).rim={pixels:nRim/3,mae:sumRim/nRim}
-   rows.at(-1).floor={pixels:nGround/3,mae:sumGround/nGround}
+   const pattern=receiverPattern(residual,w,h,gi.engine.scaleDiv)
+   assert(pattern.count>0)
+   rows.at(-1).floor={pixels:nGround/3,mae:sumGround/nGround,pattern}
    if(previous)motion.floorChange=errorGround/sharedGround
  }
  previous={mode,rgb,ref,ballsMask,floor}
@@ -232,7 +238,7 @@ try{
   const avg=k=>+(transitions.reduce((sum,v)=>sum+v[k],0)/transitions.length).toFixed(4)
   console.log(JSON.stringify({name,rigid,automatic,studio,areaKey:!!panel,compare,mode,mae:get(r=>r.mae),upper:get(r=>r.upper),
     rms:get(r=>r.rmse),slope:get(r=>r.slope),bias:[0,1,2].map(i=>get(r=>r.bias[i])),
-    ...(contact?{ground:get(r=>r.floor.mae),rim:get(r=>r.rim.mae),groundChange:avg('floorChange')}:{}),
+    ...(contact?{ground:get(r=>r.floor.mae),floorPattern:get(r=>r.floor.pattern.rms),rim:get(r=>r.rim.mae),groundChange:avg('floorChange')}:{}),
     change:avg('change'),signal:avg('signal'),response:avg('response')}))
  }
 }finally{gi.dispose();renderer.dispose();balls?.dispose();space?.dispose();world.dispose();gpu.dispose()}

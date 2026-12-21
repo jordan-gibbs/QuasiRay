@@ -60,3 +60,22 @@ export function compareSweep(live,poses,areas){
     reference:phase(poses.map(p=>p.target),areas)
   }
 }
+
+// Use the receiver grid spacing in both directions. An alternating ±A
+// residual keeps amplitude A, while a constant offset or ramp cancels.
+// NaN marks excluded pixels. Require all nine taps on the same surface.
+export function receiverPattern(errors,width,height,step){
+  if(!Number.isInteger(step)||step<1||errors.length!==width*height)throw new RangeError('Invalid receiver grid')
+  const line=step*width
+  const horizontal=p=>(errors[p-step]+errors[p+step]-2*errors[p])*.25
+  let sum=0,count=0,over1=0
+  for(let y=step;y<height-step;y+=step)for(let x=step;x<width-step;x+=step){
+    const p=x+y*width
+    const v=(horizontal(p-line)+horizontal(p+line)-2*horizontal(p))*.25
+    if(!Number.isFinite(v))continue
+    sum+=v*v
+    count++
+    if(Math.abs(v)>1)over1++
+  }
+  return {step,count,rms:count?Math.sqrt(sum/count):null,over1}
+}

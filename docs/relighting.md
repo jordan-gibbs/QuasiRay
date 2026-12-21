@@ -54,6 +54,8 @@ Run `npm run test:scans` to repeat the check of all 25 source glTF models in [on
 
 Run `npm run test:gpu` for a shorter check. After a build, `node tools/sdk-matrix.mjs --sheet` saves an Ultra contact sheet. Add `--standard` for the standard path. `npm run test:showcase` saves ten WebP frames, including moving and held views. Run `node tools/sdk-showcase.mjs --preview --daylight` for a daylight orbit without orbs followed by the same courtyard with moving emitters. Use `REPLAY_FRAMES=360` for a longer replay. The optional `--pace` switch on `node tools/sdk-showcase.mjs` sleeps briefly while waiting for GPU completion to check sensitivity to Node's polling. Both timings include stalls and the final queue drain. Neither includes browser presentation.
 
+Run [the eight-light check](../tools/sdk-emitters.mjs) with `node tools/sdk-emitters.mjs` after building the SDK. It switches point lights between sharp and soft shadows beside two rectangular lights. Two visibilities share a single texture channel. The test verifies that filtering a soft shadow leaves every hard sample intact, even when the sources share storage.
+
 To compare a previous package, unpack its SDK archive under `artifacts/` so it uses the same installed Three.js. Set `QUASIRAY_REFERENCE` to its extracted `package/index.js` for a single invocation of `node tools/sdk-matrix.mjs --standard --report`. Unset it before testing the candidate.
 
 ### Profiling moving scans at 1080p
@@ -155,6 +157,8 @@ node tools/sdk-cycles.mjs open --rigid
 ```
 
 Choose `open`, `wide`, `gallery` or `room` for moving lights. Choose `contact` for three objects sliding, turning and lifting under a fixed sun. Choose `crossing` for the same motion under three moving colored lights at dusk. Both send the world matrices for each pose to Blender. After generation, add `--auto-motion` to the `contact` replay to test automatic detection of mesh motion without lighting notifications. The summary reports `ground` for mean absolute error on the visible floor and `groundChange` for error in lighting changes on ground pixels visible in both poses. The ground measurement excludes a two-pixel margin at object edges. `rim` reports the mean absolute RGB error on the floor in that margin where a neighboring sample belongs to a different rigid instance.
+
+For these floor tests, `floorPattern` measures alternating error between neighboring shadow samples. The replay takes the signed mean RGB difference from Cycles at the secondary grid spacing, applies `[1, -2, 1] / 4` horizontally and vertically, and reports the RMS in 8-bit levels. All nine samples must be visible floor pixels outside the masked edges and lamps. A checkerboard of ±2 levels scores 2. A smooth ramp scores zero. Read it alongside `groundChange` and `rim` to catch lag and loss of contact detail.
 
 Add `--studio-hdri` to both generation and replay to test a more concentrated light distribution. Both engines use the same 512 × 256 studio map at exposure 0.2. The sun, lamps and motion still come from the selected scene. The results go into a separate directory with a `-studio` suffix.
 
