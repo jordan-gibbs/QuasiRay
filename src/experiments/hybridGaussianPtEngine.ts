@@ -64,6 +64,7 @@ import reflectionBandWGSL from './shaders/reflectionBand.wgsl?raw';
 import lensVisibilityWGSL from './shaders/lensVisibility.wgsl?raw';
 import standardContactWGSL from './shaders/standardContact.wgsl?raw';
 import hybridTraceWGSL from './shaders/hybridTrace.wgsl?raw';
+import polishedMetalWGSL from './shaders/polishedMetal.wgsl?raw';
 import shadowBoundsWGSL from './shaders/shadowBounds.wgsl?raw';
 import sunHullWGSL from './shaders/sunHull.wgsl?raw';
 import {SunHull} from './sunHull';
@@ -280,7 +281,9 @@ export class HybridGaussianPtEngine {
   private metalPipeline?: ScenePipeline;
   private mirrorPipeline?: ScenePipeline;
   private hasMirror=false;
-  private hasGloss=false; private hasLocalPolish=false;
+  private hasGloss=false;
+  private hasLocalPolish=false;
+  private hasNativePolish=false;
   private readonly refineMetal:boolean;
   private readonly weave:boolean;
   // Only bias base-color gradients when the temporal sampler can combine
@@ -822,7 +825,7 @@ export class HybridGaussianPtEngine {
       }
     `:'fn usesGlossMean(p:vec2i,r:f32)->bool{return qr_freshLobe && r<0.55;}';
     const traceModule = makeModule('Hybrid1BounceTraceV15', [commonTrace, sampleScheduleWGSL,
-      stratifiedSampleWGSL, pairedDiskWGSL, scatteringWGSL, hybridTraceWGSL, mobileLookupWGSL, adaptiveCacheWGSL,
+      stratifiedSampleWGSL, pairedDiskWGSL, scatteringWGSL, polishedMetalWGSL, hybridTraceWGSL, mobileLookupWGSL, adaptiveCacheWGSL,
       lookupSource,hull?sunHullWGSL:noHull,contacts?(this.weave?contactVisibilityWGSL:standardContactWGSL)+'\n'+contactQuery:'',edgeSource,casterSourceWGSL,
       reflectedFieldWGSL,mirrors?mirrorDetailWGSL:'',
       contacts?(usesCone(experiment?.variant)?coneVisibilityWGSL:
@@ -1179,7 +1182,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     // reprojection binds rgba32float positions there. Even a runtime branch
     // guarded by 'split' makes WebGPU infer a filtering sampler for it.
     const assembleTaa = (mirror: string) => makeModule('HybridUpsampleTaaV10',
-      [bvhCommonWGSL, scatteringWGSL, finiteGlossWGSL, causticGridWGSL, upsampleTaaWGSL, moreLight,
+      [bvhCommonWGSL, scatteringWGSL, polishedMetalWGSL, finiteGlossWGSL, causticGridWGSL, upsampleTaaWGSL, moreLight,
        mirror, refineVisibility, casterSourceWGSL, contacts ? resolveSunWGSL : ''].join('\n'));
     const taaModule = assembleTaa(readMirror);
     const legacyModule = mirrors ? assembleTaa(noMirror) : taaModule;
@@ -1704,7 +1707,9 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     this.hasTransmissive = bvh.transmissiveTriCount > 0 ? 1 : 0;
     this.hasRefractor=bvh.hasRefractor??!!this.hasTransmissive;
     this.hasMirror=false;
-    this.hasGloss=false;this.hasLocalPolish=false;
+    this.hasGloss=false;
+    this.hasLocalPolish=false;
+    this.hasNativePolish=false;
     let foundSss = false;
     let fieldRects = 0;
     this.hasForwardAlpha=false;
@@ -1721,7 +1726,10 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
         : [(obj as THREE.Mesh).material as THREE.Material];
       for (const m of mats) {
         const metal=m as THREE.MeshStandardMaterial;
-        if(this.refineMetal && metal.metalness>.35 && (metal.roughness<.41 || metal.roughnessMap))this.hasLocalPolish=true;
+        if(this.refineMetal && metal.metalness>.35){
+          if(metal.roughness<.41 || metal.roughnessMap)this.hasLocalPolish=true;
+          if(metal.roughness<.58 || metal.roughnessMap)this.hasNativePolish=true;
+        }
         if(this.refineMetal && metal.metalness>=.89 && (metal.roughness<.30 || metal.roughnessMap)) this.hasGloss=true;
         if(metal.metalness>=0.89 && (metal.roughness<=.056 || metal.roughnessMap)) this.hasMirror=true;
         if(forwardAlpha(m)){
@@ -2761,7 +2769,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     // Keep the guided sky and local-light filters when available. For
     // other lighting, gather one ray per native polished metal pixel.
     const nativeMetal=!!(this.mirrorPipeline && this.opticalPass && div>1 && useSplitLighting &&
-      this.nativeFootprints && !particlesActive && this.hasLocalPolish && !localPolish && !skyGuide);
+      this.nativeFootprints && !particlesActive && this.hasNativePolish && !pathGuide && !skyPolish && !skyGuide);
     const refineMirrors=this.mirrorPipeline && div>1 && (this.hasMirror || fineGloss);
     const separate=!!this.additionalPipeline && numLights>3 && useSplitLighting;
     // Count visible polished interfaces on the GPU before tracing their

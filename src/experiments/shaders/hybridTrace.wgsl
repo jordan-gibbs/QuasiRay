@@ -1813,16 +1813,8 @@ fn evalIndirectSpecular(
     var openSky = vec3f(0.0);
 
     if(nativeMetal){
-      // On a tight curve, adjacent normals already span the glossy lobe.
-      // Use the smaller one-sided derivative to ignore a silhouette, and
-      // narrow the ray distribution as that angular coverage increases.
-      let p=vec2i(px);
-      let x=vec2i(1,0);
-      let dx=min(distance(worldNorm,textureLoad(worldNormTex,p+x,0).xyz),
-                 distance(worldNorm,textureLoad(worldNormTex,p-x,0).xyz));
-      let dy=min(distance(worldNorm,textureLoad(worldNormTex,p+x.yx,0).xyz),
-                 distance(worldNorm,textureLoad(worldNormTex,p-x.yx,0).xyz));
-      let spread=1.-smoothstep(.26,.78,max(dx,dy)/max(.003,alpha));
+      // Adjacent normals already span some of the reflection on a tight curve.
+      let spread=1.-smoothstep(.26,.78,glossSlope(vec2i(px),worldNorm,alpha));
       axes=vec2f(alpha*spread);
       // Distribute directions spatially, without a frame-dependent phase.
       // Trim the grazing tail so a lone bright ray cannot flash through.
@@ -2124,7 +2116,7 @@ fn tracePhase(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocati
     let c=vec2i(gid.xy);
     textureStore(rawSpecOut,c,vec4f(0.));
     let r=textureLoad(worldNormTex,c,0).w;
-    if(r<=.055 || r>=.41 || textureLoad(albedoMetTex,c,0).w<=.35){return;}
+    if(r<=.055 || r>=nativeMetalLimit || textureLoad(albedoMetTex,c,0).w<=.35){return;}
     let extra=textureLoad(matExtraTex,c,0);
     if(abs(extra.r)>.05 || extra.g>.05){return;}
   }else{

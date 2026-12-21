@@ -241,10 +241,10 @@ async function checkLayers(gpu,gi,camera){
   }
 }
 
-async function checkGloss(gpu,gi,camera){
+async function checkGloss(gpu,gi,camera,{roughness,radius,halfCrop,shift}){
   const scene=new Scene()
-  const sphere=new Mesh(new SphereGeometry(.72,96,64),
-    new MeshStandardMaterial({metalness:1,roughness:.22,color:0xf7c185}))
+  const sphere=new Mesh(new SphereGeometry(radius,96,64),
+    new MeshStandardMaterial({metalness:1,roughness,color:0xf7c185}))
   scene.add(sphere)
   camera.position.set(0,0,3)
   camera.lookAt(0,0,0)
@@ -261,10 +261,10 @@ async function checkGloss(gpu,gi,camera){
     const crop=async()=>{
       await gpu.renderFrame(gi)
       const bytes=await gpu.pixels()
-      const out=new Uint8Array(140*140*3)
+      const out=new Uint8Array((2*halfCrop)**2*3)
       let i=0
-      for(let y=-70;y<70;y++){
-        for(let x=-70;x<70;x++){
+      for(let y=-halfCrop;y<halfCrop;y++){
+        for(let x=-halfCrop;x<halfCrop;x++){
           const offset=4*((height/2+y)*width+width/2+x)
           for(let channel=0;channel<3;channel++)out[i++]=bytes[offset+channel]
         }
@@ -277,10 +277,10 @@ async function checkGloss(gpu,gi,camera){
     for(let i=0;i<16;i++)drift=Math.max(drift,delta(first,await crop()))
     assert(drift<.25,'Stationary glossy reflection changed after the first frame by '+drift)
     // A black frame or stale history would pass the stability check.
-    camera.position.x=.15
+    camera.position.x=shift
     const response=delta(first,await crop())
     assert(response>5,'Glossy reflection failed to respond to the camera move')
-    console.log('Passed first-frame glossy reflection check, drift',drift.toFixed(3),'motion',response.toFixed(2))
+    console.log('Passed first-frame glossy reflection check at roughness',roughness,'drift',drift.toFixed(3),'motion',response.toFixed(2))
   }finally{
     sphere.geometry.dispose()
     sphere.material.dispose()
@@ -360,7 +360,9 @@ async function run(){
     }
     console.log('Passed 12 stacked receiver probes including motion, shared transforms, scattering and photon reuse')
     await checkLayers(gpu,gi,camera)
-    await checkGloss(gpu,gi,camera)
+    await checkGloss(gpu,gi,camera,{roughness:.22,radius:.72,halfCrop:70,shift:.15})
+    // A small satin reflector covers a broad range of normals per pixel.
+    await checkGloss(gpu,gi,camera,{roughness:.43,radius:.135,halfCrop:8,shift:.045})
     assert.equal(gpu.errors.length,0)
   }finally{
     sample.dispose()

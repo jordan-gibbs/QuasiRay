@@ -1455,9 +1455,13 @@ var<private> dominantGlint:vec4f;
   // carries render-grid samples on optical discontinuities.
   let curvedMetal=qr_filament && (u32(params.reflections.w)&256u)!=0u && roughness>.055 && roughness<select(.30,.41,(u32(params.reflections.w)&1024u)!=0u);
   if(split && (u32(params.reflections.w)&2048u)!=0u && met>.35 && roughness>.055 &&
-     roughness<.41 && abs(matExtra.r)<=.05 && matExtra.g<=.05){
-    let detail=loadMirrorDetail(c,specSample);
-    specSample=mix(detail,specSample,smoothstep(.35,.41,roughness));
+     roughness<nativeMetalLimit && abs(matExtra.r)<=.05 && matExtra.g<=.05){
+    // Small curved surfaces reflect narrow highlights even with satin finishes.
+    // Wide, nearly planar lobes retain the smoother trace-grid estimator.
+    let fade=glossTraceWeight(c,roughness);
+    if(fade<1.){
+      specSample=mix(loadMirrorDetail(c,specSample),specSample,fade);
+    }
   }else if(split && (u32(params.reflections.w)&32u)!=0u && met>=select(.90,.35,curvedMetal && (u32(params.reflections.w)&1024u)!=0u) &&
      (roughness<=.055 || curvedMetal) && abs(matExtra.r)<=.05 && matExtra.g<=.05){
     let detail=loadMirrorDetail(c,specSample);
