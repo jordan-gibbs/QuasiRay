@@ -1694,6 +1694,17 @@ curIndirect*=1.+freshWeight*sgGate*clamp(sgY1,-.076,.076);
       let reliable=smoothstep(.28,.54,roughness)*persistence*(1.-smoothstep(.13,.48,delta));
       specResponse=mix(specResponse,min(specResponse,.11),reliable);
     }
+    // A lone rough reflection has zero measured variance. Clipping the
+    // previous value to that interval turns one bright path into a flash.
+    // During a light glide, require independent neighbors before trusting
+    // that clip on a well-matched surface. Release immediately on cuts.
+    if(qr_prismWeave && lightGlide && matched && !resetHistory && !isGlassOrMirror &&
+       roughness>.22 && nCnt<5. && motionPx<.4){
+      let sparse=(1.-smoothstep(1.,5.,nCnt))*(1.-smoothstep(.015,.4,motionPx))*
+        smoothstep(.22,.36,roughness);
+      clampedPrevS=mix(clampedPrevS,prevS,sparse);
+      specResponse=mix(specResponse,min(specResponse,minAlphaSpec),sparse);
+    }
     outSpec = mix(clampedPrevS, specObservation, specResponse);
 
     // V52 Preserve sign: negative physHitDist for mirrors, 0.0 for glass, positive smoothed physHitDist for glossy!
@@ -1800,6 +1811,12 @@ curIndirect*=1.+freshWeight*sgGate*clamp(sgY1,-.076,.076);
       }
       outDir=select(outDir,filtered,eligible);
     }
+  }
+  if(qr_prismWeave){
+    // Repeating the same pair adds no new visibility information. Feed
+    // the surface-aware spatial filter directly, even on the first draw.
+    let panels=(vec3u(params.cfg.y>>12u)&vec3u(1u,2u,4u))!=vec3u(0u);
+    outDir=select(outDir,curDirect,panels);
   }
   var dirVar = dirSpatialVar / max(effDirLen * 0.65, 1.0);
   if (params.cfg.z == 2u && dirSpatialVar > 0.002) {

@@ -1300,16 +1300,7 @@ fn traceSingleLightShadow(
   isSSS: bool,
   singleArea: bool
 ) -> f32 {
-  // Keep the timed R2 sequence but distribute neighboring samples over
-  // the rectangle. An odd determinant makes this mapping invertible
-  // modulo 2048. Low spatial modes were minimized for the separable
-  // wavelet footprint. No scene values enter the choice of generators.
-  let dim=li*2u+1u;
-  let stratified=qr_areaGuide && params.lights[li].posType.w< -0.5;
-  let phase=pixelR2Sample(select(px,vec2u(qrScreenSeed,li),stratified),frame,dim);
-  let uv=px.x*vec2u(1359u,1663u)+px.y*vec2u(362u,857u);
-  let point=vec2f(uv&vec2u(2047u))*(1./2048.);
-  let uShadow=select(phase,fract(point+phase),stratified);
+  let uShadow=shadowSequence(px,frame,li);
   // On an edit, decorrelate adjacent visibility samples in angle as well
   // as radius. Unchanged emitters keep their accumulated visibility.
   // Sweep reserves the extra tap for continuous motion. Warm-up and
@@ -1329,9 +1320,14 @@ fn traceSingleLightShadow(
   let changing=recovering || occluderChanged || (editing && (params.lightMotion.x & (1u<<li))==0u);
   let disk=qr_disk && changing && params.lights[li].colorInt.w>0. && params.lights[li].posType.w>= -.5;
   let dense=qr_highShadow && !center && !disk;
+  let panel=panelPair(li);
+  var density=vec4f(0.);
   var count=select(1u,16u,dense);
   var first=select(uShadow,vec2f(0.),center);
-  if(singleArea){
+  if(panel){
+    count=2u;
+    density=panelDensity(li,worldPos,worldNorm);
+  }else if(singleArea){
     first=pixelR2Sample(px,frame,1u);
     count=4u;
   }else if(disk && !center){
@@ -1350,7 +1346,9 @@ fn traceSingleLightShadow(
   var total=0.;
   for(var i=0u;i<count;i++){
     var tap=first;
-    if(singleArea){
+    if(panel){
+      tap=panelPoint(density,first,i==1u);
+    }else if(singleArea){
       let angle=first.x*TWO_PI;
       tap=vec2f((f32(i)+first.y)*.25,fract((angle+f32(i)*2.39996323)*(1./TWO_PI)));
     }else if(dense){
@@ -1366,7 +1364,7 @@ fn traceSingleLightShadow(
     let value=traceSingleLightShadowSample(li,worldPos,worldNorm,geomNorm,origin,tap,isSSS);
     // Keep both ternary outcomes in an exact half-float integer so an
     // opaque sample cannot hide a request for ordered glass transmission.
-    if(qr_visibilityPass && !singleArea && disk && i==1u && (total>1.5 || value>1.5)){
+    if(qr_visibilityPass && (panel || disk) && i==1u && (total>1.5 || value>1.5)){
       return 4.+3.*total+value;
     }
     total+=value;
@@ -1394,13 +1392,16 @@ fn evalAnalyticalShadowVisParity(
 
   let moving=(params.counts2.z&32u)!=0u;
   let singleArea=numLights==1u && moving && params.lights[0].posType.w< -.5 && (params.counts2.z&1u)==0u;
-  let count=select(min(numLights,2u),3u,isEven && numLights==3u);
+  // A rectangular third source needs the same two points on every
+  // frame, including cells skipped by the alternating disk sampler.
+  let third=numLights==3u && (isEven || panelPair(2u));
+  let count=select(min(numLights,2u),3u,third);
   var vis=vec3f(1.);
   for(var li=0u;li<count;li++){
     vis[li]=traceSingleLightShadow(casterBits,li,worldPos,worldNorm,geomNorm,origin,px,frame,isSSS,singleArea);
   }
   if(numLights==1u){return vec3f(vis.x);}
-  if(!isEven){return vec3f(vis.xy,select(1.,-1.,numLights>=3u));}
+  if(!isEven && !third){return vec3f(vis.xy,select(1.,-1.,numLights>=3u));}
   if(numLights<=3u){return vis;}
   var visB = 1.0;
   if (numLights >= 3u) {
@@ -2636,7 +2637,10 @@ fn tracePhase(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocati
 
         for (var ec = 0u; ec < numEnvCand; ec = ec + 1u) {
           var uEnv = pixelR2Sample(px, frame, 23u + ec * 2u);
-          if (qr_control || qr_combined) {
+          // The alias table flattens latitude and longitude into u.x.
+          // Give nearby checkerboard lanes distinct rows and columns.
+          // Keep the reservoir coin independent of both coordinates.
+          if (qr_control || qr_combined || qr_prismWeave) {
             uEnv = stratifiedSkySample(px,params.counts.z,23u + ec * 2u,qrScreenSeed,max(1u,u32(params.envCdfInfo.y+0.5)));
           }
           let uSel = randIndep(px, frame, 79u + ec);

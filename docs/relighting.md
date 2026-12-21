@@ -84,6 +84,8 @@ Add `--settle` to either motion test for a longer stop. For example, run `node t
 
 Run `node tools/sdk-scans.mjs --groups --glide` to look for flicker during slow movement. The camera, objects and lights advance together by 0.011% of the trajectory per draw, in three separate stretches. After 16 warm-up draws, each stretch uses 25 frames. For each interior frame, `mean` measures how far RGB channels go outside the interval between their two neighbors in time. `over12` counts pixel excursions above 12 levels across the 23 windows. `peak` locates the worst block and `travel` measures total image change between endpoints. Genuine moving highlights can also cause excursions. Compare the same trajectories and check that the image still responds. The `-glide.json` report contains no frames or timing results.
 
+Add `--reverse` to `--groups --glide` to cross three different stretches in the opposite direction at 0.027% per draw. Each uses 10 warm-up draws and 19 measured frames. Compare the `-glide-reverse.json` report against a baseline with the same flags. The two paths cover different positions and numbers of frames.
+
 An intermediate frame can briefly get brighter or darker than both endpoints. The held entries include `overshoot` to catch this. It measures how far each channel falls outside the range between the last moving frame and frame 36, using the same units and block sizes as `drift`. A gradual fade can have high drift and zero overshoot.
 
 With `--sheet`, the extra PNG shows the last moving frame and held frames 1, 4, 12 and 36 in that order. Each row follows the patch with the largest change from frame 36 across all four comparisons. The coordinates can move between runs if the worst region changes. No raw frame sequence is written.
@@ -184,6 +186,16 @@ The occupancy test tracks each signed projection and each grid separately. Its b
 The opaque tag preserves the motion slot when rounded. Static meshes use IDs 1 through 2048. Within a moving root, the tag distinguishes the low six bits of the mesh ID. Subsurface materials carry their mesh ID in a separate channel. Overlapping surfaces on one mesh, repeated IDs in a moving group and instances sharing a mesh can still share light. The standard renderer and untagged static surfaces use the nearest projection and depth.
 
 After building the SDK, run `node tools/sdk-receivers.mjs`. The test places opaque panels 4 mm apart under a glass lens. It reads the real raster tags, probes the photon field on both panels and checks continuity across a change of projection and both depth grids. It repeats with static panels, independent transforms, a shared transform and a subsurface material, including the first frame after each rebuild. It also checks reuse during camera motion and immediate updates after small light edits, object movement, budget changes and replacement of identical scene buffers.
+
+### Checking rectangular lights and tinted shadows
+
+For environment lighting, the dynamic renderer distributes samples across both axes of the HDRI lookup table. On a rough surface with few compatible reflection rays, a single sample can have zero measured variance. During a light glide, the filter reduces the influence of that estimate on a well-matched previous reflection. Fast camera motion, newly visible surfaces and abrupt light changes bypass this adjustment.
+
+Dynamic lighting takes two complementary samples for each rectangular light with its own visibility channel. A fixed pattern distributes samples over neighboring pixels. Both points follow the same approximate distribution of incident light, using projected irradiance at the four corners. This gives the brighter side of a tilted panel more weight. The direct shadow filter combines samples on the same surface within the current frame. Moving a light or blocker updates the ray intersections immediately. The grouped channel for additional lights still uses the shared estimator.
+
+A single panel can use all three color channels for tinted shadows. Multiple lights use scalar visibility per source. When a sample crosses glass, the renderer keeps the segment to the emitter for blocker tests and tracks the refracted direction for Fresnel losses and absorption. The distance correction assumes locally parallel interfaces. A curved lens can bend the actual path away from that segment. The separate caustic pass handles focused light.
+
+`node tools/sdk-receivers.mjs` also measures direct visibility before exposure and display history. It moves a panel in twelve 0.4 mm steps, jumps it to a new position and holds it still. It compares the shadow, penumbra and fully lit strips with an independent 48 × 24 integration, first in air and then through a tinted pane. Three coincident red, green and blue panels repeat the test in air to check that each shadow channel updates on every frame.
 
 ### Inspecting wall lighting and the cover
 

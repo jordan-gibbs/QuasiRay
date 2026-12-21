@@ -1,10 +1,10 @@
-// Three independent visibility channels at most. The first light alone is
-// replicated into RGB. A grouped blue channel must never be treated as an
-// area sample, and a transmitted RGB shadow has no spare scalar channels.
+// A single panel owns all three channels, including tinted transmission.
+// Each channel filters its own visibility using the same panel geometry.
+// A grouped blue channel must never be treated as one area sample.
 export function packAreaSources(out:Float32Array,lights:Float32Array,axes:Float32Array,
-    count:number,separate:boolean,transmission:boolean) {
+    count:number,separate:boolean) {
   out.fill(0)
-  if(transmission||count<1)return 0
+  if(count<1)return 0
   let mask=0
   const channels=count===1?3:count>3&&!separate?2:Math.min(3,count)
   for(let c=0;c<channels;c++){

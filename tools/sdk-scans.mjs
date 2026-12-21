@@ -20,12 +20,14 @@ const compare=process.argv.includes('--compare-motion')
 const rigid=process.argv.includes('--rigid')
 const groups=process.argv.includes('--groups')
 const glide=process.argv.includes('--glide')
+const reverse=process.argv.includes('--reverse')
+assert(!reverse||glide,'Use --reverse with --groups --glide')
 const settle=process.argv.includes('--settle')
 const motion=compare||groups||settle||process.argv.includes('--motion')
 const pace=process.argv.includes('--pace')
 const pollBackoff=process.argv.includes('--poll-backoff')
 const timed=Number(process.env.REPLAY_FRAMES??90)
-const output='artifacts/scans'+(rigid?'-rigid':'')+(groups?'-groups':motion?'-motion':'')+(glide?'-glide':settle?'-settle':'')+(baseline?'-reference':'')
+const output='artifacts/scans'+(rigid?'-rigid':'')+(groups?'-groups':motion?'-motion':'')+(glide?'-glide':settle?'-settle':'')+(reverse?'-reverse':'')+(baseline?'-reference':'')
 const width=motion?1920:640,height=motion?1080:432,tileW=groups?640:300,tileH=groups?360:motion?169:202
 const root=resolve('public/assets')
 const disk=process.argv.includes('--sheet')
@@ -95,10 +97,11 @@ function delta(a,b) {
 // Keep this serialized readback separate from all throughput measurements.
 async function glides(capture){
   const curves=[]
-  for(const end of [.33,.68,1]){
+  const ends=reverse?[.17,.51,.86]:[.33,.68,1]
+  const count=reverse?19:25,step=reverse?-.00027:.00011,warmup=reverse?10:16
+  for(const end of ends){
     let start,before,previous,peak,total=0,large=0
-    const count=25,step=.00011
-    for(let i=-16;i<count;i++){
+    for(let i=-warmup;i<count;i++){
       const current=await capture(end+(i-count+1)*step,i>=0)
       if(i<0)continue
       if(i===0)start=current

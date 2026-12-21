@@ -2932,7 +2932,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
         !hardReset && (!geometryMoved || mixedEdit) && !particlesActive ? unchangedShadows : 0;
       // Rectangles estimate uncertainty independently of the remaining lights.
       const areaMask=this.areaSources
-        ? packAreaSources(this.areaSources,lightData,axes,numLights,separate,!!this.hasTransmissive) : 0;
+        ? packAreaSources(this.areaSources,lightData,axes,numLights,separate) : 0;
       const rigidGrid = this.world.active && this.world.directional && this.mobileCount > 0;
       // Bits 20..23 are the count of translating objects in the shared
       // uniform tail. Discrete light cuts use the same bytes for bounds.

@@ -4,7 +4,8 @@
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import {QuasiRayRenderer} from '../dist-sdk/index.js'
-import {DataUtils,Group,Mesh,MeshStandardMaterial,PlaneGeometry,Scene,SphereGeometry} from 'three/webgpu'
+import {BoxGeometry,DataUtils,Group,Mesh,MeshPhysicalMaterial,MeshStandardMaterial,
+  PlaneGeometry,RectAreaLight,Scene,SphereGeometry} from 'three/webgpu'
 import {gpuTarget} from './gpu-target.mjs'
 import {fixture} from './lighting-fixtures.mjs'
 
@@ -287,6 +288,127 @@ async function checkGloss(gpu,gi,camera,{roughness,radius,halfCrop,shift}){
   }
 }
 
+// The blocker sits halfway between a white wall at z=0 and a light at z=2.
+// Its vertical edge divides the light at x=-receiver.x. The camera sees
+// only the wall in the sampled band. A tinted pane behind the edge makes
+// one ray of a straddling pair traverse glass while its partner is blocked.
+async function checkPanel(gpu,gi,camera,mode){
+  const withGlass=mode==='tinted pane'
+  const scene=new Scene()
+  const wall=new Mesh(new PlaneGeometry(6,5),new MeshStandardMaterial({roughness:.86}))
+  const blocker=new Mesh(new BoxGeometry(3,1,.002),wall.material)
+  blocker.position.set(-1.5,.85,1)
+  // Coincident red, green and blue lights have identical visibility. A
+  // checkerboard skip of the third light would change only that channel.
+  const colors=mode==='three panels'?[0xff0000,0x00ff00,0x0000ff]:[0xffffff]
+  const lamps=colors.map(c=>new RectAreaLight(c,6,1.2,.6))
+  const move=x=>lamps.forEach(lamp=>lamp.position.set(x,1.7,2))
+  move(0)
+  scene.add(wall,blocker,...lamps)
+  let pane
+  if(withGlass){
+    pane=new Mesh(new BoxGeometry(4,1.2,.04),new MeshPhysicalMaterial({
+      transmission:1,thickness:.04,roughness:.01,ior:1.48,attenuationDistance:.08
+    }))
+    pane.material.attenuationColor.setRGB(.12,.53,1)
+    pane.position.set(0,1.02,1.2)
+    scene.add(pane)
+  }
+  camera.position.set(0,0,3)
+  camera.lookAt(0,0,0)
+  camera.fov=45
+  camera.aspect=width/height
+  camera.updateProjectionMatrix()
+  const device=gpu.device
+  // Dynamic Ultra resolves the third wavelet into slot 0 on the 3x grid.
+  // Read visibility before any display history or exposure can hide noise.
+  const read=device.createBuffer({size:96*8*8,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST})
+  const sample=async()=>{
+    await gpu.renderFrame(gi)
+    const e=gi.engine
+    const enc=device.createCommandEncoder()
+    enc.copyTextureToBuffer({texture:e.atrousDirPair[0],origin:[37,60]},
+      {buffer:read,bytesPerRow:96*8},[96,8])
+    device.queue.submit([enc.finish()])
+    await read.mapAsync(GPUMapMode.READ)
+    const a=Float32Array.from(new Uint16Array(read.getMappedRange()),DataUtils.fromHalfFloat)
+    read.unmap()
+    return a
+  }
+  const delta=(a,b)=>a.reduce((sum,v,i)=>sum+(i%4===3?0:Math.abs(v-b[i])),0)/(96*8*3)
+  const band=(a,lo,hi,k)=>{
+    let sum=0
+    for(let y=0;y<8;y++)for(let x=lo;x<hi;x++)sum+=a[4*(y*96+x)+k]
+    return sum/((hi-lo)*8)
+  }
+  try{
+    gi.setScene(scene)
+    await gi.prepareScene()
+    const first=await sample()
+    // Compare the penumbra and both sides of it to independent quadrature.
+    // Integrate cos(receiver)*cos(emitter)/r^2, two Fresnel losses and the
+    // optical distance inside the pane. No engine sampling code is reused.
+    const scale=6*Math.tan(Math.PI/8)/height
+    const tint=[.12,.53,1]
+    const check=(a,offset)=>{
+      for(const [lo,hi] of [[0,5],[45,51],[91,96]]){
+        const expected=[0,0,0]
+        for(let y=60;y<68;y++)for(let x=lo+37;x<hi+37;x++){
+          const px=(3*x+.5-width/2)*scale,py=(height/2-3*y-.5)*scale
+          const rgb=[0,0,0]
+          let mass=0
+          for(let j=0;j<24;j++)for(let i=0;i<48;i++){
+            const dx=offset+1.2*((i+.5)/48-.5)-px,dy=1.7+.6*((j+.5)/24-.5)-py
+            const ci=2/Math.sqrt(4+dx*dx+dy*dy)
+            const w=ci**4
+            mass+=w
+            if(px+.5*dx<=0)continue
+            const n=1.48,ct=Math.sqrt(1-(1-ci*ci)/(n*n))
+            const f=.5*(((ci-n*ct)/(ci+n*ct))**2+((n*ci-ct)/(n*ci+ct))**2)
+            for(let k=0;k<3;k++)rgb[k]+=w*(withGlass?(1-f)**2*tint[k]**(.5/ct):1)
+          }
+          for(let k=0;k<3;k++)expected[k]+=rgb[k]/mass/((hi-lo)*8)
+        }
+        for(let k=0;k<3;k++){
+          const actual=band(a,lo,hi,k)
+          assert(Math.abs(actual-expected[k])<.04,
+            `Panel offset ${offset}, ${mode}, column ${lo}, channel ${k} gave ${actual}, expected ${expected[k]}`)
+        }
+      }
+    }
+    check(first,0)
+    let step=0
+    let last=first
+    let peak=0
+    for(let i=0;i<8;i++){last=await sample(); peak=Math.max(peak,delta(first,last))}
+    for(let i=0;i<12;i++){
+      move(.0004*(i+1))
+      gi.notifyLightGliding()
+      const next=await sample()
+      step=Math.max(step,delta(last,next))
+      last=next
+    }
+    move(.58)
+    gi.notifyLightGliding()
+    const end=await sample()
+    let drift=0
+    for(let i=0;i<12;i++)drift=Math.max(drift,delta(end,await sample()))
+    check(end,.58)
+    assert(Math.max(peak,drift)<.002,'Panel shadows changed while held')
+    assert(step<.006,'A small panel move caused a shadow jump of '+step)
+    assert(delta(first,end)>.1,'Panel failed to relight the receiver')
+    console.log('Passed panel shadow check',mode,
+      'largest step',step.toFixed(5),'held drift',Math.max(peak,drift).toFixed(5))
+  }finally{
+    read.destroy()
+    wall.geometry.dispose()
+    wall.material.dispose()
+    blocker.geometry.dispose()
+    pane?.geometry.dispose()
+    pane?.material.dispose()
+  }
+}
+
 async function run(){
   const gpu=await gpuTarget(width,height,{timestamps:false,minimumLimits:true})
   const renderer=gpu.newRenderer(),sample=probe(gpu.device)
@@ -363,6 +485,7 @@ async function run(){
     await checkGloss(gpu,gi,camera,{roughness:.22,radius:.72,halfCrop:70,shift:.15})
     // A small satin reflector covers a broad range of normals per pixel.
     await checkGloss(gpu,gi,camera,{roughness:.43,radius:.135,halfCrop:8,shift:.045})
+    for(const mode of ['single panel','tinted pane','three panels'])await checkPanel(gpu,gi,camera,mode)
     assert.equal(gpu.errors.length,0)
   }finally{
     sample.dispose()

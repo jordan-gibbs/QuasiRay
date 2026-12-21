@@ -555,16 +555,26 @@ fn segmentVisibility(origin:vec3f,light:GlassLightSample,n:vec3f,gn:vec3f,allowB
     let next = crossInterface(media, h);
     let eta = media.inner.w / select(next.inner.w, max(h.ior, 1.0), h.thinWall);
 
-    if(light.focused && !h.thinWall && !buriedExit(media,h)){
-      deflected=refract(deflected,h.normal,eta);
+    // Keep the blocker query on the straight segment to the emitter.
+    // Fresnel needs the actual angle inside each medium. Reusing the
+    // exterior angle at the far side of a flat pane can spuriously
+    // exceed the critical angle and black out its transmitted shadow.
+    let incident=deflected;
+    let buried=buriedExit(media,h);
+    if(!h.thinWall && !buried){
+      deflected=refract(incident,h.normal,eta);
       let turn=deflected-light.dir;
-      if(dot(deflected,deflected)<.01 || (next.inner.w==1. && dot(turn,turn)>1.e-8)){
+      if(dot(deflected,deflected)<.01 || (light.focused && next.inner.w==1. && dot(turn,turn)>1.e-8)){
         return vec4f(0.,0.,0.,1.);
       }
     }
-    let f = interfaceFresnel(abs(dot(h.normal, light.dir)), eta, h.thinWall);
-    vis *= exp(-media.inner.xyz * h.t);
-    if (!buriedExit(media, h)) {
+    // Match the thickness along the geometric normal. Exact for parallel
+    // panes, a local plane approximation for curved interfaces.
+    let projected=abs(dot(h.geomNormal,light.dir));
+    let distanceInMedium=h.t*(projected/max(.0001,abs(dot(h.geomNormal,incident))));
+    vis *= exp(-media.inner.xyz * distanceInMedium);
+    if (!buried) {
+      let f = interfaceFresnel(abs(dot(h.normal,incident)), eta, h.thinWall);
       vis *= glassTint(sampleHitAlbedo(h), h.thinWall) * ((1.0 - f) * h.transmission);
     }
     if (max(vis.r, max(vis.g, vis.b)) < 0.001) { return vec4<f32>(0.0); }
@@ -718,27 +728,26 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,@builtin(local_invocation_
       // A single sample retains the original direct result unless it
       // actually passed through glass. Both cases share one traversal.
       let paired=qr_visibilityPass && probe[li]>=4.;
+      let panel=panelPair(li);
       var sample=vec2f(0.);
+      var density=vec4f(0.);
       var pair=0u;
+      if(paired){pair=u32(probe[li])-4u;}
       // A distributed single ray also uses the disk map. Continue the
       // exact primary connection if that ray encountered glass.
-      if(paired || spreadDiskPair(li)){
-        if(paired){pair=u32(probe[li])-4u;}
+      if((paired && !panel) || spreadDiskPair(li)){
         sample=pairedDisk(px,shadowTick,li,qrScreenSeed);
       }else{
-        let dim=li*2u+1u;
-        let stratified=qr_areaGuide && params.lights[li].posType.w< -.5;
-        let phase=pixelR2Sample(select(px,vec2u(qrScreenSeed,li),stratified),shadowTick,dim);
-        let uv=px.x*vec2u(1359u,1663u)+px.y*vec2u(362u,857u);
-        let point=vec2f(uv&vec2u(2047u))*(1./2048.);
-        sample=select(phase,fract(point+phase),stratified);
+        sample=shadowSequence(px,shadowTick,li);
+        if(panel){density=panelDensity(li,worldPos,worldNorm);}
       }
       var sum=vec3f(0.);
       var replace=paired;
       for(var k=0u;k<select(1u,2u,paired);k++){
         let outcome=select(pair/3u,pair%3u,k==1u);
         if(paired && outcome!=2u){sum+=vec3f(f32(outcome));continue;}
-        let uv=select(sample,fract(sample+vec2f(0.,.5*f32(k))),paired);
+        var uv=select(sample,fract(sample+vec2f(0.,.5*f32(k))),paired);
+        if(panel){uv=panelPoint(density,sample,k==1u);}
         let vis=glassVisibility(origin,glassLightAt(li,worldPos,uv),worldNorm,gn);
         sum+=vis.rgb;
         replace=replace || vis.a>.5;
