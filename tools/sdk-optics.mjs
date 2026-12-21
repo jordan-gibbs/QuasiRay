@@ -1,0 +1,107 @@
+// Repeat the same app sequence with and without intersection reuse. The
+// renderer and GPU survive the scene changes. Retain only pixel digests.
+import {createCanvas,ImageData} from '@napi-rs/canvas'
+import {mkdirSync,writeFileSync} from 'node:fs'
+import assert from 'node:assert/strict'
+import {createHash} from 'node:crypto'
+import {QuasiRayRenderer} from '../dist-sdk/index.js'
+import {gpuTarget} from './gpu-target.mjs'
+import {fixture} from './lighting-fixtures.mjs'
+import {opticalShape,shapes} from './optical-shapes.mjs'
+
+const width=559,height=351 // Partial workgroups, different camera and render aspects.
+const varied=process.argv.includes('--shapes')
+const cases=varied?shapes:['two-lenses','amber-glass','plaster','clear-glass','moving-glass']
+
+const sheet=process.argv.includes('--sheet') && createCanvas(width*2,height*Math.ceil(cases.length/2))
+
+async function replay(gpu,renderer,forceFresh) {
+  const hashes=[]
+  let gi,previous,camera,replayed=0
+  try {
+    for(const name of cases){
+      const f=varied?opticalShape(name):fixture(name)
+      if(!gi){
+        camera=f.camera
+        gi=new QuasiRayRenderer(renderer,f.scene,camera,{
+          quality:'ultra',lighting:'dynamic',autoExposure:false,hdri:'studio',proxyBudget:4096
+        })
+        await gi.init()
+      }else{
+        camera.copy(f.camera)
+        gi.setScene(f.scene)
+        await gi.prepareScene()
+        previous.dispose()
+      }
+      previous=f
+      gi.settings.maxPathBounces=12
+      gi.settings.hdriExposure=.27
+      const engine=gi.engine
+      for(let frame=0;frame<62;frame++){
+        f.emitters[0]?.position.set(Math.sin(frame*.17)*1.34,1.4+.32*Math.cos(frame*.3),1.12)
+        if(frame>8 && frame<=17){
+          f.source.position.x+=.41
+          f.source.lookAt(0,0,0)
+        }
+        if(frame===20)camera.position.x+=.00001
+        if(frame===23)camera.position.x+=.163
+        // This first edit is below the SDK's rigid refit threshold.
+        if(frame===27)f.model.position.x+=.000003
+        if(frame===30)f.model.position.x+=.31
+        if(frame===34)f.model.visible=false
+        if(frame===38)f.model.visible=true
+        if(frame===41)gi.settings.maxPathBounces=4
+        if(frame===45)gi.settings.maxPathBounces=14
+        if(frame===48)f.source.intensity=0
+        if(frame===52)f.source.intensity=1.4
+        if(frame===56)gi.resetHistory()
+        gi.notifyLightGliding()
+        // Force an ordinary BVH walk for the reference, with identical WGSL.
+        if(forceFresh)engine.opticalValid=false
+        await gpu.renderFrame(gi)
+        const flags=new Uint32Array(engine.scratchTraceAb,4272,1)[0]
+        const replay=(flags&8192)!==0
+        const label=name+' frame '+frame
+        if(replay)replayed++
+        if(forceFresh || name==='plaster' || [0,20,23,27,28,29,30,34,38,41,45,56].includes(frame)){
+          assert(!replay,'Stale surface path on '+label)
+        }else if(frame===8 || frame===11 || frame===61){
+          assert(replay,'No path reuse on '+label)
+          assert.equal(!!(flags&16384),frame!==11,'Unexpected sun visibility reuse on '+label)
+        }
+        const pixels=await gpu.pixels()
+        hashes.push(createHash('sha256').update(pixels).digest('hex'))
+        if(sheet && !forceFresh && frame===8){
+          if(gpu.bgra)for(let j=0;j<pixels.length;j+=4)[pixels[j],pixels[j+2]]=[pixels[j+2],pixels[j]]
+          const tile=cases.indexOf(name)
+          const image=new ImageData(new Uint8ClampedArray(pixels),width,height)
+          sheet.getContext('2d').putImageData(image,(tile%2)*width,Math.floor(tile/2)*height)
+        }
+      }
+    }
+    assert.deepEqual(gpu.errors,[])
+    return {hashes,replayed}
+  }finally{
+    gi?.dispose()
+    previous?.dispose()
+  }
+}
+
+async function run(){
+  const gpu=await gpuTarget(width,height,{timestamps:false,minimumLimits:true})
+  const renderer=gpu.newRenderer()
+  try{
+    const control=await replay(gpu,renderer,true)
+    const test=await replay(gpu,renderer,false)
+    assert(test.replayed>0)
+    assert.equal(test.hashes.length,control.hashes.length)
+    test.hashes.forEach((hash,i)=>assert.equal(hash,control.hashes[i],
+      'Optical replay mismatch on '+cases[Math.floor(i/62)]+' frame '+i%62))
+    if(sheet){
+      mkdirSync('artifacts',{recursive:true})
+      writeFileSync('artifacts/optical-'+(varied?'shapes':'fixtures')+'.webp',sheet.toBuffer('image/webp',96))
+    }
+    console.log('Matched',test.hashes.length,'frames including',test.replayed,'with optical reuse')
+  }finally{renderer.dispose();gpu.dispose()}
+}
+run().then(()=>process.exit(0),err=>{console.error(err);process.exit(1)})

@@ -31,7 +31,7 @@
     "test:rigid": "npm run build:sdk && node tools/sdk-rigid.mjs --preview && node tools/sdk-scans.mjs --rigid --sheet",
     "test:scans": "npm run build:sdk && node tools/sdk-scans.mjs --sheet",
     "test:showcase": "npm run build:sdk && npm run prebuild:lab && node tools/sdk-showcase.mjs --preview",
-    "test:release": "npm run check && node tools/sdk-smoke.mjs && node tools/sdk-lifecycle.mjs && node tools/sdk-matrix.mjs --standard --report --sheet && node tools/sdk-matrix.mjs --report --sheet && node tools/sdk-showcase.mjs --preview && node tools/sdk-scans.mjs --sheet"
+    "test:release": "npm run check && node tools/sdk-smoke.mjs && node tools/sdk-lifecycle.mjs && node tools/sdk-optics.mjs && node tools/sdk-matrix.mjs --standard --report --sheet && node tools/sdk-matrix.mjs --report --sheet && node tools/sdk-showcase.mjs --preview && node tools/sdk-scans.mjs --sheet"
   },
   "dependencies": {
     "@pmndrs/upscaler": "^0.6.0",

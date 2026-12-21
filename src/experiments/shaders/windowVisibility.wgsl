@@ -22,13 +22,18 @@ fn lensDiskRadiance(transmitted:bool,path:GlassPath,sun:vec3f,internal:bool)->ve
     if(nl<=0. || dot(h.geomNormal,light.dir)<=0.){continue;}
     let lamp=params.lights[i];
     var visibility=-1.;
-    let radius=lamp.colorInt.w;
-    if(lamp.posType.w>=.5 && radius>0. && radius<.3 && nl>radius+.002 &&
-        dot(h.geomNormal,light.dir)>radius+.002 && params.aperturePadding[0].w<.5){
-      visibility=diskVisibility(p,light.dir,radius,.0001,light.maxT,true,i==0u);
-    }
-    if(visibility<0.){
-      visibility=binaryVisibility(p,light.dir,.0001,light.maxT);
+    if(i==0u && opticalSun[opticalBranch]!=0xffffffffu){
+      visibility=bitcast<f32>(opticalSun[opticalBranch]);
+    }else{
+      let radius=lamp.colorInt.w;
+      if(lamp.posType.w>=.5 && radius>0. && radius<.3 && nl>radius+.002 &&
+          dot(h.geomNormal,light.dir)>radius+.002 && params.aperturePadding[0].w<.5){
+        visibility=diskVisibility(p,light.dir,radius,.0001,light.maxT,true,i==0u);
+      }
+      if(visibility<0.){
+        visibility=binaryVisibility(p,light.dir,.0001,light.maxT);
+      }
+      if(i==0u && lamp.posType.w>=.5){opticalSun[opticalBranch]=bitcast<u32>(visibility);}
     }
     if(visibility>0.){
       outgoing+=visibility*light.flux*nl*(diffuse*INV_PI+evalDirectGGX(n,v,light.dir,f0,r));
@@ -94,11 +99,64 @@ fn lensFootprint(c:vec2i,wp:vec4f,n:vec3f,g:vec3f,mat:vec4f,key:f32,cosV:f32)->L
   return out;
 }
 
+// A directory entry for every 8x8 tile precedes a compact pool. Only
+// transmissive tiles reserve slots. The first six intersections and the
+// sun visibility of the three endpoints fit in seven vec4s per lane.
+// A full pool or a longer path always falls back to the normal BVH walk.
+struct OpticalPool {
+  tiles:atomic<u32>,
+  entries:array<vec4u>,
+};
+@group(0) @binding(25) var<storage,read_write> opticalPool:OpticalPool;
+var<workgroup> needsTile:atomic<u32>;
+var<workgroup> assignedTile:u32;
+var<private> opticalSlot:u32;
+var<private> opticalNext:u32;
+const opticalDepth=6u;
+const opticalStride=opticalDepth+1u;
+var<private> opticalSun:vec4u;
+var<private> opticalBranch:u32;
+
+fn prepareOptics(id:vec2u,lane:u32){
+  // The mode is uniform. All lanes, including padding, reach both
+  // barriers in capture mode. A replay never allocates or synchronizes.
+  let mode=(params.lightMotion.x>>12u)&3u;
+  if(mode==0u){return;}
+  let dims=(params.dims.zw+7u)/8u;
+  let tile=id.x/8u+(id.y/8u)*dims.x;
+  var slot=0u;
+  if(mode==1u){
+    if(all(id<params.dims.zw) && textureLoad(matExtraTex,vec2i(id),0).x>.05){
+      atomicStore(&needsTile,1u);
+    }
+    workgroupBarrier();
+    if(lane==0u){
+      if(atomicLoad(&needsTile)!=0u){
+        let first=dims.x*dims.y+atomicAdd(&opticalPool.tiles,1u)*64u*opticalStride;
+        if(first+64u*opticalStride<=arrayLength(&opticalPool.entries)){assignedTile=first;}
+      }
+      opticalPool.entries[tile]=vec4u(assignedTile);
+    }
+    workgroupBarrier();
+    slot=assignedTile;
+  }else{
+    slot=opticalPool.entries[tile].x;
+  }
+  opticalSlot=select(0u,slot+lane,slot!=0u);
+}
+
 fn traceOpticalHit(p:vec3f,d:vec3f,t:f32,media:GlassMedia)->HitInfo{
   let inverse=media.outer.w/media.inner.w;
   criticalCosine2=1.-inverse*inverse;
   exitId=media.ids&255u;
-  let hit=traceClosestHit(p,d,t,120.);
+  let canStore=opticalSlot>0u && opticalNext<opticalDepth;
+  let slot=opticalSlot+64u*opticalNext;
+  opticalNext++;
+  let replay=(params.lightMotion.x&8192u)!=0u;
+  opticalRecord=vec4u(0u);
+  if(canStore && replay){opticalRecord=opticalPool.entries[slot];}
+  let hit=traceOpticalSurface(p,d,t,120.,false);
+  if(canStore && !replay){opticalPool.entries[slot]=opticalRecord;}
   criticalCosine2=0.;
   return hit;
 }
@@ -394,6 +452,13 @@ fn opticalDetail(c:vec2i,material:vec4f,wn:vec4f,wp:vec4f,am:vec4f)->vec3f{
   nearPlane=vec4f(n,front.F);
   nearMirror=vec3f(0.);
   farPlane=vec4f(0.);
+  // Visibility survives intensity, color and local emitter edits. A
+  // direction or radius change starts all three sun connections afresh.
+  let sunSlot=opticalSlot+64u*opticalDepth;
+  opticalSun=vec4u(0xffffffffu);
+  if(opticalSlot>0u && (params.lightMotion.x&16384u)!=0u){
+    opticalSun=opticalPool.entries[sunSlot];
+  }
   var ghost:InternalReflection;
   for(var branch=0u;branch<3u;branch++){
     var media=airMedia();
@@ -429,12 +494,14 @@ fn opticalDetail(c:vec2i,material:vec4f,wn:vec4f,wp:vec4f,am:vec4f)->vec3f{
       let unresolved=all(path.weight<=vec3f(0.));
       spread=select(ambiguity*smoothstep(.025,.1,sqrt(width2)),1.,unresolved);
     }
+    opticalBranch=branch;
     let emitter=opticalEmitter(path,directBeam);
     result+=weight*path.weight*emitter.rgb;
     if(emitter.a<1.){
       result+=weight*(1.-emitter.a)*lensDiskRadiance(branch==1u,path,params.lights[0].posType.xyz,branch==2u);
     }
   }
+  if(opticalSlot>0u){opticalPool.entries[sunSlot]=opticalSun;}
   return clamp(result*params.tuning.y,vec3f(0.),vec3f(65000.));
 }
 
@@ -505,6 +572,7 @@ fn sunTransitions(c:vec2i)->u32 {
 @compute @workgroup_size(8,8)
 fn windowVisibility(@builtin(global_invocation_id) id:vec3u, @builtin(local_invocation_index) laneIndex:u32){
   traversalLane = laneIndex;
+  prepareOptics(id.xy,laneIndex);
   if(any(id.xy>=params.dims.zw)){return;}
   let c=vec2i(id.xy);
   var result=vec4f(-1.0,-1.0,-1.0,0.0);

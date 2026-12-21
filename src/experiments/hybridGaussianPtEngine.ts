@@ -245,7 +245,7 @@ export class HybridGaussianPtEngine {
   private surfelPipeline!: GPUComputePipeline;
   private readonly directField?: DirectField;
   private readonly solar?: SunHistory;
-  private solarBuffer?: GPUBuffer;
+  private nativeVisibilityBuffer?: GPUBuffer;
   private hull?: SunHull;
   private fitPipeline?: ScenePipeline;
   private causticTracePipeline: ScenePipeline;
@@ -298,6 +298,9 @@ export class HybridGaussianPtEngine {
   private readonly quadLights:boolean;
   private readonly sourceLanes:number;
   private windowPipeline?: ScenePipeline;
+  private opticalValid=false;
+  private opticalDepthKey=0;
+  private readonly opticalProjection=new THREE.Matrix4();
   private readonly layerCoverage:boolean;
   private readonly reconstructLayers:boolean;
   private readonly resolveEconomy:boolean;
@@ -1836,6 +1839,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
   /** v1.0 Zero-Rebuild (<0.15 ms) Multi-Object 16-Instance Dynamic TLAS Refit! */
   public refitDynamicScene(): void {
     if (!this.bvhData || this.bvhData.dynamicInstances.length === 0) return;
+    this.opticalValid=false;
     refitDynamicInstances(this.bvhData);
     for (const entry of this.bvhData.dynamicInstances) {
       this.world.moved(this.instanceUniformData, this.bvhData.instanceUniformData, entry.slot, entry.movedThisFrame);
@@ -1869,6 +1873,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
   }
 
   public resetHistory(): void {
+    this.opticalValid=false;
     this.solar?.invalidate();
     this.directField?.invalidate();
     this.gameFrames=0;
@@ -1917,10 +1922,14 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     this.displayH = displayH;
     this.fullW = renderW;
     this.fullH = renderH;
-    if(this.solar){
-      this.solarBuffer?.destroy();
-      const size=this.solar.resize(renderW,renderH,this.device.limits.maxStorageBufferBindingSize);
-      this.solarBuffer=this.device.createBuffer({label:'Sun visibility phases',size,
+    // The contact and through-glass kernels are mutually exclusive.
+    // Reuse the sun history allocation. Two vec4s suffice for an unpopulated
+    // optical pool on a target that exceeds the history budget.
+    this.opticalValid=false;
+    if(this.solar || this.windowPipeline){
+      this.nativeVisibilityBuffer?.destroy();
+      const size=this.solar?.resize(renderW,renderH,this.device.limits.maxStorageBufferBindingSize) ?? 0;
+      this.nativeVisibilityBuffer=this.device.createBuffer({label:'Sun or glass visibility',size:Math.max(32,size),
         usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST});
     }
     this.autoHalf = autoHalf;
@@ -2238,6 +2247,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
       const limit=k>=3?.00001:lightData[(i&~7)+3]>.5?.05:.3;
       if(Math.abs(lightData[i]-this.prevLightData[i])>limit || Math.abs(axes[i]-this.prevRectData[i])>.00001)consistent=false;
     }
+    const fixedSun=lightData[3]===1 && !sunMoved && this.prevLightCount>0 && !this.interiorAperture;
     const panelSweep=consistent && steadyAreaRig(lightData,this.prevLightData,numLights);
     const relaySweep=consistent && broadSky && this.hasTransmissive &&
         slowSunTurn(lightData,this.prevLightData,numLights);
@@ -2623,6 +2633,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     const refineMirrors=this.mirrorPipeline && div>1 && (this.hasMirror || fineGloss);
     const useSplitLighting = this.gameResolveActive || useTemporalSr || reqUpscaleMode === 'off';
     const separate=!!this.additionalPipeline && numLights>3 && useSplitLighting;
+    let opticalMode=0;
     let finiteVisibility=false;
     if(this.finiteGuide && this.finiteReceiver && this.weave && this.hasTransmissive &&
         useSplitLighting && numLights>=2 && (numLights<=3 || separate) && !particlesActive){
@@ -2720,8 +2731,23 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
       const extent=this.fullH*unjitteredProj.elements[5]*Math.sqrt(area);
       const refine=this.hasRefractor && this.weave && div>1 && useSplitLighting && !lensJitter ?
         Math.min(1,Math.max(0,(670-extent)/270)):0;
+      // Only centered native samples have deterministic primary glass paths.
+      // Test exact transforms, including edits below the motion thresholds.
+      const capture=refine>0 && this.nativeFootprints &&
+        !geometryMoved && !particlesActive && !hardReset && (this.nativeVisibilityBuffer?.size ?? 0)>32 &&
+        maxMatDiff===0 && this.prevCamPos.equals(camPos) && this.hasPrevViewProj &&
+        this.bvhData?.dynamicInstances.every(obj=>!obj.root.visible || obj.curModelMatrix.equals(obj.root.matrixWorld));
+      // glassBudget uses bits 8..12 and bit 4. An aperture also changes
+      // which visibility estimator is appropriate at the exit surface.
+      const depthKey=(traceFlags&0x1f10)|(this.interiorAperture?1:0);
+      const replay=this.opticalValid && depthKey===this.opticalDepthKey && this.opticalProjection.equals(jitteredProj);
+      opticalMode=capture ? (replay?2:1) : 0;
+      if(capture)this.opticalProjection.copy(jitteredProj);
+      this.opticalDepthKey=depthKey;
+      this.opticalValid=!!capture;
       new Uint32Array(ab, 4272, 4).set([
-        (this.diskFilter && (!geometryMoved || mixedEdit) && !particlesActive ? unchangedShadows : 0) | (separate?256:0) | (groupLobes?1024:0) | (useReflectionLinks?0x80000000:0) | (finiteVisibility?2048:0),
+        (this.diskFilter && (!geometryMoved || mixedEdit) && !particlesActive ? unchangedShadows : 0) | (separate?256:0) | (groupLobes?1024:0) | (useReflectionLinks?0x80000000:0) | (finiteVisibility?2048:0) |
+          (opticalMode<<12) | (opticalMode===2 && fixedSun?16384:0),
         lightChanged !== 0 && !propOnly && sourceMotion ? 1 : 0,
         this.diskFilter && lightChanged === 2 && !propOnly ? 1 : 0, this.recoveringDisks | (causticsActive?256:0) | (stableGlass?512:0) | (causticMask===0?1024:0) | (Math.round(refine*65535)<<16),
       ]);
@@ -3832,6 +3858,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
         pass.end();
       }
       if(this.windowPipeline && this.hasTransmissive && div>1){
+        if(opticalMode===1)enc.clearBuffer(this.nativeVisibilityBuffer!,0,4);
         const pipeline=this.windowPipeline.get();
         const group=this.getBg('window_'+gCur+'_'+lastAtrousIdx+'_'+gActiveIdx,()=>this.device.createBindGroup({
           layout:pipeline.getBindGroupLayout(0),
@@ -3843,6 +3870,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
             {binding:5,resource:this.getView(this.albedoAtlasTex!)},
             {binding:6,resource:this.atlasSampler},
             {binding:7,resource:this.getView(lastDirDst)},
+            {binding:25,resource:{buffer:this.nativeVisibilityBuffer!}},
             {binding:3,resource:this.getView(albedoMetGPU)},
             {binding:12,resource:{buffer:gOut}},
             {binding:13,resource:{buffer:this.hashMetaBuf!}},
@@ -3872,13 +3900,13 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
           this.hull.record(this.device,fit,this.fitPipeline!.get(),this.traceUniformBuf,this.bvhNodesBuf!,this.triGeomBuf!);
           fit.end();
         }
-        if(this.solar?.clear)enc.clearBuffer(this.solarBuffer!);
+        if(this.solar?.clear)enc.clearBuffer(this.nativeVisibilityBuffer!);
         const group=this.getBg((fastPair?'paired_':'contact_')+gCur+'_'+lastAtrousIdx,()=>this.device.createBindGroup({
           layout:contact.getBindGroupLayout(0),
           entries:[
             ...(this.larchGuide?[{binding:34,resource:{buffer:this.larchTable!}}]:[]),
             ...(this.hull?[{binding:32,resource:{buffer:this.hull.buffer}}]:[]),
-            ...(this.solarBuffer?[{binding:31,resource:{buffer:this.solarBuffer}}]:[]),
+            ...(this.solar?[{binding:31,resource:{buffer:this.nativeVisibilityBuffer!}}]:[]),
             {binding:0,resource:{buffer:this.traceUniformBuf}},
             {binding:1,resource:this.getView(curWorldPosTex)},
             {binding:2,resource:this.getView(worldNormGPU)},
@@ -4574,7 +4602,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     this.surfelUniformBuf.destroy();
     this.causticUniformBuf.destroy();
     this.hull?.dispose();
-    this.solarBuffer?.destroy();
+    this.nativeVisibilityBuffer?.destroy();
     this.traceUniformBuf.destroy();
     this.restirUniformBuf.destroy();
     this.temporalUniformBuf.destroy();
