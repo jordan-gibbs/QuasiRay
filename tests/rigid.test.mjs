@@ -1,5 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { packContactMotion } from '../src/experiments/contactMotion.ts'
 import { Matrix4, Vector3 } from 'three/webgpu'
 import { buildMobileGrid, buildMobileReceivers } from '../src/experiments/mobileReceivers.ts'
 
@@ -62,4 +63,41 @@ test('static prefix survives a mixed solve and glass-only bodies have no diffuse
   for(const [geometry,budget] of [[triangles([1]),64],[triangles(),0],[triangles(),1]]){
     assert.equal(buildMobileReceivers(geometry,new Float32Array(),new Uint32Array(),budget,true).count,0)
   }
+})
+
+function blocker(slot,options={}){
+  return {
+    slot,root:{visible:true},movedThisFrame:true,emissiveCount:0,hasTransmissive:false,
+    curModelMatrix:new Matrix4().makeTranslation(.125,0,0),prevModelMatrix:new Matrix4(),
+    localBoundsMin:new Vector3(-1,0,-1),localBoundsMax:new Vector3(1,2,1),...options
+  }
+}
+
+test('contact motion uses the previous center, including off-axis pivots and nonuniform scale',()=>{
+  const a=new Matrix4().makeRotationZ(.1).scale(new Vector3(2,3,1))
+  const b=new Matrix4().makeScale(2,3,1)
+  const out=new Float32Array(16*8).fill(-1)
+  const n=packContactMotion([blocker(2,{movedThisFrame:false}),blocker(4,{curModelMatrix:a,prevModelMatrix:b}),blocker(15)],out)
+  assert.equal(n,2)
+  assert(out.subarray(0,8).every(v=>v===-1))
+  const center=new Vector3(0,1,0).applyMatrix4(a)
+  assert(new Vector3().fromArray(out,8).distanceTo(center)<1e-6)
+  assert(new Vector3().fromArray(out,12).add(center).distanceTo(new Vector3(0,3,0))<1e-6)
+  assert.equal(out[11],4)
+  assert(Math.abs(out[15]-1/Math.sqrt(14))<1e-6)
+  assert.deepEqual(Array.from(out.subarray(16,23)),[.125,1,0,15,-.125,0,0])
+})
+
+test('contact motion skips teleports, hidden and optical objects, emitters and large rotations',()=>{
+  const out=new Float32Array(16*8)
+  const ignored=[
+    {curModelMatrix:new Matrix4()}, {root:{visible:false}},
+    {hasTransmissive:true}, {emissiveCount:1},
+    {curModelMatrix:new Matrix4().makeTranslation(12,0,0)},
+    {curModelMatrix:new Matrix4().makeRotationZ(Math.PI/2).setPosition(1,1.05,0)},
+    {curModelMatrix:new Matrix4().makeScale(1,.65,1).setPosition(0,.4,0)}
+  ]
+  assert.equal(packContactMotion(ignored.map((o,i)=>blocker(i+1,o)),out),0)
+  assert.equal(packContactMotion(Array.from({length:15},(_,i)=>blocker(i+1)),out),15)
+  assert.equal(out[15*8+3],15)
 })

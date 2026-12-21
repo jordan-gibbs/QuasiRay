@@ -78,3 +78,64 @@ export function roomLights(world,radius){
   }
   return {balls,reset,advance,clear,dispose:clear}
 }
+
+// Daylight transport under independent rigid motion. Keep the camera and sun
+// fixed so an error near a contact cannot be attributed to a moving light.
+export function contactStage(){
+  const scene=new T.Scene(),shell=new T.Group(),objects=new Map()
+  const sun=new T.DirectionalLight()
+  sun.userData.shadowRadius=.045
+  scene.add(sun,sun.target,shell)
+  const shape=(geo,color,roughness,x,y,z,dynamic=false)=>{
+    const mesh=new T.Mesh(geo,new T.MeshStandardMaterial({color,roughness}))
+    mesh.position.set(x,y,z)
+    if(dynamic){objects.set(objects.size+1,mesh);scene.add(mesh)}
+    else shell.add(mesh)
+    return mesh
+  }
+  shape(new T.BoxGeometry(18,.2,15),0xdbd5c8,.65,0,-.1,1)
+  shape(new T.BoxGeometry(15,7,.2),0xbabbb4,.62,0,3.5,-3.2)
+  for(let j=0;j<4;j++)shape(new RoundedBoxGeometry(2,.45,1.35,2,.025),
+    0xede8df,.43,1.85,.225+.45*j,-1.65-.20*j)
+  const cone=shape(new T.CylinderGeometry(.67,.91,1.66,80),0xd66634,.44,0,.83,0,true)
+  const panel=shape(new RoundedBoxGeometry(1.35,1.5,.71,3,.055),0x33689e,.32,0,.75,0,true)
+  const sphere=shape(new T.SphereGeometry(.46,64,36),0xf6f1d4,.26,0,.46,0,true)
+  function pose(frame){
+    const t=(frame+1)*2*Math.PI/72
+    cone.position.x=-1.78+1.19*Math.sin(t)
+    cone.position.z=.1+.15*Math.sin(2*t)
+    panel.position.x=1.85+.71*Math.cos(1.5*t)
+    panel.position.z=.24+.4*Math.sin(t)
+    panel.rotation.y=.24+.64*Math.sin(1.5*t)
+    sphere.position.set(.06+1.18*Math.cos(t),.46+.52*Math.max(0,Math.sin(t*2)),1.87)
+    scene.updateMatrixWorld(true)
+  }
+  pose(-1)
+  return {scene,shell,sun,objects,pose,dispose(){
+    scene.traverse(o=>{if(o.isMesh){o.geometry.dispose();o.material.dispose()}})
+    scene.clear()
+  }}
+}
+
+// A second pass through the same transforms under moving colored sources.
+// The high lights clear the tops of the props. The low light passes in
+// front of them and stays clear of the sphere at the top of its bounce.
+export function crossingLights(world,radius){
+  const balls=[0xffaf75,0x66b7ff,0xff6bb5].map((color,i)=>{
+    const lamp=new T.PointLight(color,[2.8,3.1,.95][i])
+    Object.assign(lamp.userData,{visibleSphere:true,radius,shadowRadius:radius})
+    world.scene.add(lamp)
+    return {lamp}
+  })
+  let t=0
+  function advance(dt){
+    t+=dt
+    const a=t*Math.PI*2
+    balls[0].lamp.position.set(-1.2+1.7*Math.sin(a),2.18+.22*Math.cos(2*a),.7+.52*Math.cos(a))
+    balls[1].lamp.position.set(1.66-1.4*Math.sin(a),2.04+.25*Math.sin(a),-.4+.6*Math.sin(1.8*a))
+    balls[2].lamp.position.set(-2.1*Math.cos(.8*a),.72+.33*Math.cos(2*a),2.85)
+    for(const {lamp} of balls)lamp.updateMatrixWorld(true)
+  }
+  advance(0)
+  return {balls,advance,dispose(){for(const {lamp} of balls)lamp.removeFromParent()}}
+}

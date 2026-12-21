@@ -66,6 +66,7 @@ import sunHullWGSL from './shaders/sunHull.wgsl?raw';
 import {SunHull} from './sunHull';
 import {packAreaSources} from './areaVisibility';
 import { SunHistory } from './sunHistory';
+import { packContactMotion } from './contactMotion';
 import sunHistoryWGSL from './shaders/sunHistory.wgsl?raw';
 import contactVisibilityWGSL from './shaders/contactVisibility.wgsl?raw';
 import coneVisibilityWGSL from './shaders/coneVisibility.wgsl?raw';
@@ -583,6 +584,7 @@ export class HybridGaussianPtEngine {
   private scratchTraceAb = new ArrayBuffer(4288+VISIT_BYTES+16);
   private scratchRestirAb = new ArrayBuffer(2752+VISIT_BYTES);
   private scratchTemporalAb = new ArrayBuffer(288+MAX_TLAS_INSTANCES*32);
+  private readonly temporalBoxes = new Float32Array(this.scratchTemporalAb,288);
   private scratchAtrousAb = new ArrayBuffer(96);
   private readonly areaSources?:Float32Array;
   private scratchVolAb = new ArrayBuffer(3088);
@@ -2794,7 +2796,12 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
       const areaMask=this.areaSources
         ? packAreaSources(this.areaSources,lightData,axes,numLights,separate,!!this.hasTransmissive) : 0;
       const rigidGrid = this.world.active && this.world.directional && this.mobileCount > 0;
-      const historyFlags = (rigidGrid?524288:0) | (forecast?262144:0) | traceHistoryReset | (carryMask << 1) | (this.world.active ? 16 : 0) |
+      // Bits 20..23 are the count of translating objects in the shared
+      // uniform tail. Discrete light cuts use the same bytes for bounds.
+      const contactCount = this.weave && geometryMoved && this.bvhData && this.world.active &&
+        !traceHistoryReset && !particlesActive && this.hasPrevViewProj
+        ? packContactMotion(this.bvhData.dynamicInstances,this.temporalBoxes) : 0;
+      const historyFlags = (contactCount<<20) | (rigidGrid?524288:0) | (forecast?262144:0) | traceHistoryReset | (carryMask << 1) | (this.world.active ? 16 : 0) |
         (canCorrect?32:0) | (propOnly?64:0) | (lightingCut && sourceMotion?128:0) |
         (this.recoveringDisks << 8) | (skyGuide ? 2048 : 0) | (areaMask << 12) | (broadEnvironment && hasAreaLight ? 131072 : 0) |
          (panelSweep && lightChanged===2 && sameEnvironment &&
@@ -2829,14 +2836,15 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
         giGain, multiBounce, tableMask,
       ]);
       if(canCorrect){
-        const boxes=new Float32Array(ab,288,MAX_TLAS_INSTANCES*8);
+        const boxes=this.temporalBoxes;
         boxes[0]=this.instanceCount;
         for(let slot=1;slot<this.instanceCount;slot++){
           const off=slot*TLAS_INSTANCE_FLOATS+32;
           for(let j=0;j<8;j++)boxes[slot*8+j]=this.instanceUniformData[off+j];
         }
       }
-      this.device.queue.writeBuffer(this.temporalUniformBuf,0,ab,0,canCorrect?ab.byteLength:224);
+      const uploadBytes=canCorrect?ab.byteLength:contactCount?288+(contactCount+1)*32:224;
+      this.device.queue.writeBuffer(this.temporalUniformBuf,0,ab,0,uploadBytes);
     }
 
     // A third filter pass on the small GI buffer reduces noise on large

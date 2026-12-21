@@ -17,7 +17,7 @@ struct TemporalParams {
   reflections:  vec4<f32>,   // 192..207: camera motion, recent motion, filter glossy reflections, recent orbit weight
   world:        vec4<f32>,   // 208..223: cell size or zero, GI gain, multi-bounce, hash mask
   slotRange:    array<vec4u,4>, // low 16 bits = first mobile receiver, high = count
-  boxes:        array<vec4f,32>, // bounds in min/max pairs, count in boxes[0].x
+  boxes:        array<vec4f,32>, // cuts use bounds pairs, motion uses center/slot and displacement/inverse radius
 };
 
 // Alias the transport uniform up to the last instance. No additional
@@ -59,6 +59,71 @@ struct Footprint {
 };
 @group(0) @binding(21) var<storage,read> footprints: array<Footprint>;
 @group(0) @binding(22) var<storage,read> priorField: array<Gaussian>;
+
+// Indirect shadowing close to a translating blocker travels with the
+// blocker even though the receiving floor has no motion vector. Estimate
+// this second motion on the receiver's tangent plane. It applies only to
+// diffuse lighting. Direct visibility still follows the current rays.
+fn contactHistory(p:vec3f, n:vec3f, key:f32, wpw:f32, count:u32, plane:f32, reach:f32)->vec4f {
+  var confidence=0.;
+  var conflict=0.;
+  var shift=vec3f(0.);
+  for(var k=1u; k<=count; k++){
+    let center=params.boxes[2u*k];
+    let drift=params.boxes[2u*k+1u];
+    // The surface of the moving object uses its ordinary rigid reprojection.
+    if(center.w==fract(wpw)*32.){return vec4f(0.);}
+    let box=rigid.objects[u32(center.w)];
+    let extent=.5*(box.aabbMaxActive.xyz-box.aabbMinRoot.xyz);
+    let outside=max(abs(p-center.xyz)-extent,vec3f(0.))*drift.w;
+    let gap2=dot(outside,outside);
+    if(gap2>=.325){continue;}
+    let height=dot(drift.xyz,n);
+    let tangent=drift.xyz-height*n;
+    let travel=length(tangent)*drift.w;
+    // Lifts change the contact rather than sliding it along the surface.
+    let weight=(1.-smoothstep(.08,.57,sqrt(gap2))) *
+        (1.-smoothstep(.01,.12,abs(height)*drift.w)) *
+        smoothstep(.001,.02,travel)*(1.-smoothstep(.3,.7,travel));
+    if(weight<=0.){continue;}
+    if(confidence>0.){
+      let disagreement=length(shift-tangent)/max(.00001,length(shift)+length(tangent));
+      conflict=max(conflict,min(confidence,weight)*smoothstep(.12,.5,disagreement));
+    }
+    if(weight>confidence){confidence=weight;shift=tangent;}
+  }
+  confidence*=1.-conflict;
+  if(confidence<.01){return vec4f(0.);}
+
+  let q=p+shift;
+  let clip=params.prevViewProj*vec4f(q,1.);
+  if(clip.w<=.001){return vec4f(0.);}
+  let uv=clip.xy/clip.w*vec2f(.5,-.5)+.5;
+  if(!historyOnScreen(uv)){return vec4f(0.);}
+  // Each GI lattice point samples the first native pixel of its cell.
+  // Convert via native coordinates even for partial cells on odd targets.
+  let tc=(uv*vec2f(params.dims.zw)-.5)/f32(params.cfg.x);
+  let base=vec2i(floor(tc));
+  let u=fract(tc);
+  var sum=vec3f(0.);
+  var total=0.;
+  for(var i=0;i<4;i++){
+    let o=vec2i(i&1,i>>1);
+    let t=base+o;
+    if(any(t<vec2i(0)) || any(t>=vec2i(params.dims.xy))){continue;}
+    let at=t*i32(params.cfg.x);
+    let old=textureLoad(prevWorldPosTex,at,0);
+    let g=textureLoad(prevGeomNormTex,at,0);
+    if(old.w<.5 || fract(wpw)!=fract(old.w) || !trackedSurface(key,g.w,wpw,old.w) || dot(g.xyz,n)<.975){continue;}
+    let delta=old.xyz-q;
+    if(abs(dot(delta,n))>plane || dot(delta,delta)>reach*reach){continue;}
+    let weights=select(1.-u,u,o==vec2i(1));
+    let m=weights.x*weights.y;
+    sum+=m*textureLoad(histIndirectTex,t,0).xyz;
+    total+=m;
+  }
+  return vec4f(sum/max(.0001,total),confidence*smoothstep(.05,.85,total));
+}
 
 fn luma(c: vec3<f32>) -> f32 {
   return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -1000,8 +1065,18 @@ if(cosineSample && !knownField && !isGlassOrMirror && reedW>.001){
   // slots and keep their existing immediate response.
   let movingSurface=(params.cfg.y&64u)!=0u && !resetHistory && geom.w>.5 &&
       fract(wp.w)*32.==geom.w && !isGlassOrMirror && motionPx>.01;
-  let newBounce=!movingSurface && qr_responseField && (castChange&96u)!=0u && rawIrrad.w>=0.0 && !isGlassOrMirror;
-  let localDrift=qr_fieldCarry && (castChange&64u)!=0u;
+  var carried=vec4f(0.);
+  let contacts=(params.cfg.y>>20u)&15u;
+  if(contacts!=0u && matched && !isGlassOrMirror && geom.w>=0. && rawIrrad.w>=0. &&
+     distance(predPrevWP,worldPos)<.0001 && dot(geomNorm,worldNorm)>.95){
+    carried=contactHistory(worldPos,geomNorm,geom.w,wp.w,contacts,planeThresh,footprint*6.);
+  }
+  // The field-change fallback compares a stationary world point with
+  // itself. Applying it after a supported displacement would account for
+  // the same moving blocker twice. Retain it on weak matches and reveals.
+  let samePoint=carried.w<=.5;
+  let newBounce=samePoint && !movingSurface && qr_responseField && (castChange&96u)!=0u && rawIrrad.w>=0.0 && !isGlassOrMirror;
+  let localDrift=samePoint && qr_fieldCarry && (castChange&64u)!=0u;
 
   // A moving shadow still gets the current visibility sample. Do not
   // treat all of its diffuse receivers as newly exposed on every frame.
@@ -1269,6 +1344,14 @@ curIndirect*=1.+freshWeight*sgGate*clamp(sgY1,-.076,.076);
     var prevI = histInd * invW;
     var prevS = histSpec * invW;
     var prevM = histMom * invW;
+    if(carried.w>0.){
+      // Shift both moments by the predicted change. This adds no sample
+      // and preserves the variance used to guide spatial reconstruction.
+      let before=luma(prevI);
+      prevI=mix(prevI,carried.xyz,carried.w);
+      let d=luma(prevI)-before;
+      prevM=vec4f(prevM.x+d,prevM.y+d*(2.*prevM.x+d),prevM.zw);
+    }
     var follows=0.;
     let steadyReceiver=(params.cfg.y&262144u)!=0u && movingSource && matched && !resetHistory &&
        !newBounce && !isGlassOrMirror && motionPx<.5 && geom.w==0. && roughness>.25;

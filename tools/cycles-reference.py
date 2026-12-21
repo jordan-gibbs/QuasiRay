@@ -60,10 +60,12 @@ def scene(config):
         mesh.materials.append(m)
         return obj,m.node_tree
 
+    surfaces=[]
     for part in config['surfaces']:
         def decode(key,dtype):
             return np.frombuffer(base64.b64decode(part[key]),dtype).reshape(-1,3).tolist()
         obj,tree=geometry('Surface',decode('P','<f4'),decode('F','<u4'))
+        surfaces.append(obj)
         obj.matrix_world=axis@mat(part['model'])
         obj.data.polygons.foreach_set('use_smooth',np.ones(len(obj.data.polygons),dtype=bool))
         obj.data.normals_split_custom_set_from_vertices(decode('N','<f4'))
@@ -131,6 +133,10 @@ def scene(config):
         return values.reshape(h,w,4)[::-1,:,:3]
 
     def compare(state):
+        if 'models' in state:
+            assert len(state['models'])==len(surfaces)
+            for obj,model in zip(surfaces,state['models']):
+                obj.matrix_world=axis@mat(model)
         cam.matrix_world=axis@mat(state['cam'])
         cam.data.lens=12/math.tan(math.radians(state['fov']/2))
         for o in points:o.data.energy=0

@@ -2,7 +2,7 @@
 // once, then repeat any number of live and static SDK runs against them.
 // The same transforms feed both engines. No frame sequences are saved.
 import * as T from 'three/webgpu'
-import {transportRoom,roomView,roomLights} from './transport-room.mjs'
+import {transportRoom,roomView,roomLights,contactStage,crossingLights} from './transport-room.mjs'
 import {spawn} from 'node:child_process'
 import {once} from 'node:events'
 import fs from 'node:fs'
@@ -20,14 +20,22 @@ const name=process.argv[2]||'open',generate=process.argv.includes('--generate')
 const rigid=process.argv.includes('--rigid')
 const sdk=process.env.QUASIRAY_REFERENCE
 const compare=process.env.REPLAY_LABEL||(sdk?'reference':'candidate')
-assert(/^[a-zA-Z0-9_-]+$/.test(compare)&&['open','wide','gallery','room'].includes(name))
-const room=name==='room'
-const world=room?transportRoom():s.makeCourt(),space=room?null:new s.Space(world),balls=room?roomLights(world,s.ballRadius):new s.LightBalls(space)
+assert(/^[a-zA-Z0-9_-]+$/.test(compare)&&['open','wide','gallery','room','contact','crossing'].includes(name))
+const room=name==='room',crossing=name==='crossing',contact=name==='contact'||crossing
+const automatic=process.argv.includes('--auto-motion')
+assert(!automatic||name==='contact','Automatic object motion requires the contact scene')
+const world=contact?contactStage():room?transportRoom():s.makeCourt()
+const space=room||contact?null:new s.Space(world)
+const balls=crossing?crossingLights(world,s.ballRadius):contact?null:
+  room?roomLights(world,s.ballRadius):new s.LightBalls(space)
+const exposure=name==='contact'?s.courtLooks.daylight.exposure:s.duskExposure
 const {angle,elevation,power}=s.courtLooks.dusk
-s.lightCourt(world,'dusk',angle,elevation,power)
+if(name==='contact')s.lightCourt(world,'daylight',298,52,65)
+else s.lightCourt(world,'dusk',angle,elevation,power)
 const cam=new T.PerspectiveCamera(40,w/h,.035,100),target=new T.Vector3()
 s.fitView(cam,w/h);s.openingView(cam,target)
-if(room){roomView(cam,target);balls.reset()}else s.seedCourt(balls,cam,target)
+if(contact){cam.position.set(.45,2.3,5.8);cam.lookAt(0,.64,.3)}
+else if(room){roomView(cam,target);balls.reset()}else s.seedCourt(balls,cam,target)
 if(name==='wide'){cam.position.set(2.18,1.94,6.72);cam.lookAt(.6,2.19,-3.5)}
 if(name==='gallery'){cam.position.set(-1.3,1.42,5.18);cam.lookAt(1.05,1.18,.17)}
 cam.updateMatrixWorld(true);world.scene.updateMatrixWorld(true)
@@ -35,24 +43,29 @@ const hdri=s.skyMap()
 const out='artifacts/cycles/'+name
 fs.mkdirSync(out,{recursive:true})
 const pack=a=>Buffer.from(a.buffer,a.byteOffset,a.byteLength).toString('base64')
-const surfaces=[],states=[],path=[]
+const surfaces=[],meshes=[],states=[],path=[]
 world.scene.traverseVisible(o=>{
  if(!o.isMesh)return
+ meshes.push(o)
  const g=o.geometry,m=o.material
  assert(!Array.isArray(m)&&!m.map&&!m.metalness)
  const P=g.attributes.position.array,N=g.attributes.normal.array,F=g.index?Uint32Array.from(g.index.array):Uint32Array.from({length:P.length/3},(_,i)=>i)
  surfaces.push({P:pack(P),N:pack(N),F:pack(F),base:m.color.toArray(),rough:m.roughness,model:o.matrixWorld.toArray(),
  trans:m.transmission||0,ior:m.ior,dye:m.attenuationColor?.toArray(),absorption:m.attenuationDistance})
 })
-const start=balls.balls.map(b=>b.lamp.position.clone())
+const sources=balls?.balls??[]
+const start=sources.map(b=>b.lamp.position.clone())
 for(let frame=0;frame<=poses.at(-1);frame++){
- balls.advance(.5/60)
- path.push(balls.balls.map(b=>b.lamp.position.clone()))
- if(poses.includes(frame))states.push({frame,cam:cam.matrixWorld.toArray(),fov:cam.fov,vp:cam.projectionMatrix.clone().multiply(cam.matrixWorldInverse).toArray(),
-  lamps:balls.balls.map(({lamp:l})=>({pos:l.position.toArray(),power:l.intensity,radius:l.userData.shadowRadius,color:l.color.toArray()}))})
+ balls?.advance(.5/60)
+ world.pose?.(frame)
+ path.push(sources.map(b=>b.lamp.position.clone()))
+ if(poses.includes(frame))states.push({frame,
+  ...(contact?{models:meshes.map(o=>o.matrixWorld.toArray())}:{}),cam:cam.matrixWorld.toArray(),fov:cam.fov,vp:cam.projectionMatrix.clone().multiply(cam.matrixWorldInverse).toArray(),
+  lamps:sources.map(({lamp:l})=>({pos:l.position.toArray(),power:l.intensity,radius:l.userData.shadowRadius,color:l.color.toArray()}))})
 }
+world.pose?.(-1)
 const light=world.sun
-const info={width:w,height:h,reference:128,states,surfaces,sky:pack(hdri.rgba16f),exposure:s.duskExposure,
+const info={width:w,height:h,reference:128,states,surfaces,sky:pack(hdri.rgba16f),exposure,
  sun:{dir:light.position.clone().normalize().toArray(),color:light.color.toArray(),power:light.intensity,radius:light.userData.shadowRadius}}
 const script='tools/cycles-reference.py'
 const digest=createHash('sha256').update(JSON.stringify(info)).update(fs.readFileSync(script)).digest('hex')
@@ -61,17 +74,21 @@ const hashes=()=>poses.map(frame=>checksum(out+'/cycles-'+frame+'.png'))
 const manifest=out+'/reference.json'
 if(generate){
  const device=process.env.CYCLES_DEVICE||'CPU'
+ const threads=Number(process.env.CYCLES_THREADS||0)
+ assert(Number.isSafeInteger(threads)&&threads>=0&&threads<=1024)
  const dump=JSON.stringify({...info,output:resolve(out),device})
- const child=spawn(process.env.BLENDER_EXE||'blender',['--background','--factory-startup','--disable-autoexec','--python-exit-code','4','--python',script],{windowsHide:true,stdio:['pipe','pipe','pipe']})
+ const child=spawn(process.env.BLENDER_EXE||'blender',['--background','--factory-startup','--disable-autoexec','--threads',String(threads),'--python-exit-code','4','--python',script],{windowsHide:true,stdio:['pipe','pipe','pipe']})
  const done=once(child,'close')
- const lines=[]
+ const lines=[],errors=[]
  child.stdin.on('error',e=>console.error(e.message))
  let count=0
  for(const stream of [child.stdout,child.stderr])createInterface({input:stream}).on('line',l=>{
-   if(l.startsWith('FRAME')){count++;console.log(l)}else{lines.push(l.slice(-360));if(lines.length>14)lines.shift()}
+   if(l.startsWith('FRAME')){count++;console.log(l)}else{
+     if(errors.length<4&&/error|exception|failed/i.test(l))errors.push(l.slice(-480))
+     lines.push(l.slice(-360));if(lines.length>14)lines.shift()}
  })
  child.stdin.end(dump+'\n')
- if((await done)[0]!==0||count!==poses.length){console.error(lines.join('\n'));process.exit(1)}
+ if((await done)[0]!==0||count!==poses.length){console.error([...errors,...lines].join('\n'));process.exit(1)}
  fs.writeFileSync(manifest,JSON.stringify({digest,device,images:hashes(),samples:info.reference},null,2))
  process.exit(0)
 }
@@ -82,13 +99,42 @@ assert.deepEqual(reference.images,hashes(),'Reference images changed. Run --gene
 const entry=sdk||'dist-sdk/index.js'
 const {QuasiRayRenderer}=await import(pathToFileURL(entry).href)
 const gpu=await gpuTarget(w,h),renderer=gpu.newRenderer()
-function set(p){p.forEach((pos,i)=>{balls.balls[i].lamp.position.copy(pos);balls.balls[i].lamp.updateMatrixWorld(true)})}
+function set(p,frame=-1){
+ world.pose?.(frame)
+ p.forEach((pos,i)=>{sources[i].lamp.position.copy(pos);sources[i].lamp.updateMatrixWorld(true)})
+}
 set(start)
-const gi=new QuasiRayRenderer(renderer,world.scene,cam,{lighting:'dynamic',quality:'ultra',autoExposure:false,hdri,hdriExposure:s.duskExposure,dynamicObjects:[...world.objects.values(),...(rigid?[world.shell]:[])]})
+const gi=new QuasiRayRenderer(renderer,world.scene,cam,{lighting:'dynamic',quality:'ultra',autoExposure:false,hdri,hdriExposure:exposure,dynamicObjects:[...world.objects.values(),...(rigid?[world.shell]:[])]})
 const draw=async n=>{for(let i=0;i<n;i++)await gpu.renderFrame(gi)}
 const rows=[]
 let previous
-const prefix=rigid?'mobile-':'fixed-'
+const prefix=(rigid?'mobile-':'fixed-')+(automatic?'auto-':'')
+
+// Evaluate the stationary receiver separately. Silhouette motion can
+// dominate a whole-image lighting score. Keep only visible ground pixels
+// with a two-pixel margin and compare identical locations between poses.
+async function groundMask(){
+ const engine=gi.engine
+ const texture=engine.worldPos32Pair[1-engine.gbufPing]
+ assert(texture.width===w && texture.height===h && texture.format==='rgba32float')
+ const device=gpu.device
+ const read=device.createBuffer({size:w*h*16,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ})
+ try{
+   const cmd=device.createCommandEncoder()
+   cmd.copyTextureToBuffer({texture},{buffer:read,bytesPerRow:w*16},[w,h])
+   device.queue.submit([cmd.finish()])
+   await read.mapAsync(GPUMapMode.READ)
+   const positions=new Float32Array(read.getMappedRange())
+   const floor=p=>positions[4*p+3]>.5&&Math.abs(positions[4*p+1])<.0005
+   const mask=new Uint8Array(w*h)
+   for(let y=2;y<h-2;y++)for(let x=2;x<w-2;x++){
+     const p=x+y*w
+     if(floor(p)&&floor(p-2)&&floor(p+2)&&floor(p-2*w)&&floor(p+2*w))mask[p]=1
+   }
+   return mask
+ }finally{read.destroy()}
+}
+
 async function score(index,mode) {
  const rgb=await gpu.pixels()
  if(gpu.bgra)for(let i=0;i<rgb.length;i+=4){const v=rgb[i];rgb[i]=rgb[i+2];rgb[i+2]=v}
@@ -107,6 +153,8 @@ async function score(index,mode) {
  })
  // Compare the *change* in illumination between poses as well. Constant
  // material or exposure errors are otherwise liable to hide lag.
+ const floor=contact?await groundMask():null
+ let nGround=0,sumGround=0,errorGround=0,sharedGround=0
  if(previous?.mode!==mode)previous=undefined
  const clear=(x,y,mask)=>!mask.some(([cx,cy,r])=>(x-cx)**2+(y-cy)**2<r)
  let n=0,m=0,q=0,bias=[0,0,0],nWall=0,mWall=0,nSlope=0,edge=0
@@ -119,9 +167,11 @@ async function score(index,mode) {
     const a=p*4+c,b=p*3+c
     const d=rgb[a]-ref[b]
     m+=Math.abs(d);q+=d*d;n++;bias[c]+=d
+    if(floor?.[p]){sumGround+=Math.abs(d);nGround++}
     if(shared){
       const observed=rgb[a]-previous.rgb[a],target=ref[b]-previous.ref[b]
       change+=Math.abs(observed-target);signal+=Math.abs(target);count++
+      if(floor?.[p]&&previous.floor[p]){errorGround+=Math.abs(observed-target);sharedGround++}
       dot+=observed*target;power+=target*target
     }
     if(y<h*.36){nWall++;mWall+=Math.abs(d)}
@@ -134,28 +184,36 @@ async function score(index,mode) {
  assert(n>0&&nWall>0)
  const motion=count?{change:change/count,signal:signal/count,response:dot/Math.max(1,power)}:null
  rows.push({index,mode,mae:m/n,rmse:Math.sqrt(q/n),upper:mWall/nWall,bias:bias.map(v=>v*3/n),slope:Math.sqrt(edge/nSlope),motion})
- previous={mode,rgb,ref,ballsMask}
+ if(contact){
+   assert(nGround>1000&&(!previous||sharedGround>1000))
+   rows.at(-1).floor={pixels:nGround/3,mae:sumGround/nGround}
+   if(previous)motion.floorChange=errorGround/sharedGround
+ }
+ previous={mode,rgb,ref,ballsMask,floor}
 }
 try{
  await gi.init()
  gi.notifyLightChanged();gi.resetHistory();await draw(39)
  for(let i=0;i<path.length;i++){
-  set(path[i]);gi.notifyLightGliding();await draw(1)
+  set(path[i],i)
+  if(!automatic)gi.notifyLightGliding()
+  await draw(1)
   if(poses.includes(i))await score(i,'live')
  }
  for(const i of poses){
-  set(path[i]);gi.notifyLightChanged();gi.resetHistory();await draw(64);await score(i,'held')
+  set(path[i],i);gi.notifyLightChanged();gi.resetHistory();await draw(64);await score(i,'held')
  }
  assert.deepEqual(gpu.errors,[])
- fs.writeFileSync(out+'/'+prefix+compare+'.json',JSON.stringify({name,rigid,adapter:gpu.adapter,sdk:checksum(entry),reference,rows},null,2))
+ fs.writeFileSync(out+'/'+prefix+compare+'.json',JSON.stringify({name,rigid,automatic,adapter:gpu.adapter,sdk:checksum(entry),reference,rows},null,2))
  for(const mode of ['live','held']){
   const matches=rows.filter(r=>r.mode===mode)
   const get=fn=>+(matches.reduce((sum,r)=>sum+fn(r),0)/matches.length).toFixed(3)
   const transitions=matches.slice(1).map(r=>r.motion)
   const avg=k=>+(transitions.reduce((sum,v)=>sum+v[k],0)/transitions.length).toFixed(4)
-  console.log(JSON.stringify({name,rigid,compare,mode,mae:get(r=>r.mae),upper:get(r=>r.upper),
+  console.log(JSON.stringify({name,rigid,automatic,compare,mode,mae:get(r=>r.mae),upper:get(r=>r.upper),
     rms:get(r=>r.rmse),slope:get(r=>r.slope),bias:[0,1,2].map(i=>get(r=>r.bias[i])),
+    ...(contact?{ground:get(r=>r.floor.mae),groundChange:avg('floorChange')}:{}),
     change:avg('change'),signal:avg('signal'),response:avg('response')}))
  }
-}finally{gi.dispose();renderer.dispose();balls.dispose();space?.dispose();world.dispose();gpu.dispose()}
+}finally{gi.dispose();renderer.dispose();balls?.dispose();space?.dispose();world.dispose();gpu.dispose()}
 process.exit(0)
