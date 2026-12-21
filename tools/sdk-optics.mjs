@@ -9,6 +9,7 @@ import {QuasiRayRenderer,setLightSphere} from '../dist-sdk/index.js'
 import {gpuTarget} from './gpu-target.mjs'
 import {fixture} from './lighting-fixtures.mjs'
 import {opticalShape,shapes} from './optical-shapes.mjs'
+import {SHADOW_BOUND_FLOATS} from '../src/experiments/shadowBounds.ts'
 
 // Partial workgroups on both grids. The larger one crosses the optical budget.
 const coverage=process.argv.includes('--coverage')
@@ -124,7 +125,24 @@ async function replay(gpu,renderer,forceFresh) {
       gi.settings.maxPathBounces=12
       gi.settings.hdriExposure=.27
       const engine=gi.engine
-      if(!forceFresh)checkTransmission(engine.bvhData,name)
+      // A previous package may have a different trace uniform layout.
+      if(!forceFresh || !reference){
+        const actual=new Float32Array(engine.scratchTraceAb,engine.scratchTraceAb.byteLength-16*SHADOW_BOUND_FLOATS*4)
+        if(forceFresh){
+          // Compare against full triangle traversal in both shadow shaders.
+          actual.fill(0)
+        }else{
+          checkTransmission(engine.bvhData,name)
+          const expected=new Float32Array(actual.length)
+          for(const {slot,shadowBound} of engine.bvhData.dynamicInstances){
+            if(shadowBound)expected.set(shadowBound,slot*SHADOW_BOUND_FLOATS)
+          }
+          assert.deepEqual(actual,expected,'Stale shadow bounds in '+name)
+          if(name==='clear-glass')assert(actual[SHADOW_BOUND_FLOATS+7]<0,'Missing glass shell')
+          if(name==='plaster')assert(actual[SHADOW_BOUND_FLOATS+7]>0,'Missing opaque shell')
+          if(['knot','glass-first','backing-first'].includes(name))assert(!actual.some(Boolean),'Unexpected shell in '+name)
+        }
+      }
       const radius=f.source.userData.shadowRadius
       const lamp=f.emitters[0],power=lamp?.intensity,localRadius=lamp?.userData.shadowRadius
       for(let frame=0;frame<frames;frame++){

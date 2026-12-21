@@ -46,6 +46,7 @@ import surfaceHitWGSL from './shaders/surfaceHit.wgsl?raw';
 import traversalStackWGSL from './shaders/traversalStack.wgsl?raw';
 import traceDielectricWGSL from './shaders/traceDielectric.wgsl?raw';
 import { VISIT_BYTES,packVisits } from './instancePackets';
+import { SHADOW_BOUND_FLOATS } from './shadowBounds';
 import instanceVisitsWGSL from './shaders/instanceVisits.wgsl?raw';
 import bvhCommonWGSL from './shaders/bvhCommon.wgsl?raw';
 import reconstructPos32WGSL from './shaders/reconstructPos32.wgsl?raw';
@@ -63,6 +64,7 @@ import reflectionBandWGSL from './shaders/reflectionBand.wgsl?raw';
 import lensVisibilityWGSL from './shaders/lensVisibility.wgsl?raw';
 import standardContactWGSL from './shaders/standardContact.wgsl?raw';
 import hybridTraceWGSL from './shaders/hybridTrace.wgsl?raw';
+import shadowBoundsWGSL from './shaders/shadowBounds.wgsl?raw';
 import sunHullWGSL from './shaders/sunHull.wgsl?raw';
 import {SunHull} from './sunHull';
 import {packAreaSources} from './areaVisibility';
@@ -586,7 +588,7 @@ export class HybridGaussianPtEngine {
   private readonly causticWords = new Uint32Array(2880 / 4);
   private readonly causticFloats = new Float32Array(this.causticWords.buffer);
   private readonly submittedCaustics = new Uint32Array(this.causticWords.length);
-  private scratchTraceAb = new ArrayBuffer(4288+VISIT_BYTES+16);
+  private scratchTraceAb = new ArrayBuffer(4288+VISIT_BYTES+16+MAX_TLAS_INSTANCES*SHADOW_BOUND_FLOATS*4);
   private scratchRestirAb = new ArrayBuffer(2752+VISIT_BYTES);
   private scratchTemporalAb = new ArrayBuffer(288+MAX_TLAS_INSTANCES*32);
   private readonly temporalBoxes = new Float32Array(this.scratchTemporalAb,288);
@@ -763,7 +765,7 @@ export class HybridGaussianPtEngine {
     const surfelModule = makeModule('Surfel lighting', [bvhCommonWGSL,instanceVisitsWGSL,sweptShadowWGSL,fieldBinding(!!this.directField),directFieldWGSL,updateSurfelWGSL,
       worldLighting ? [mobileLookupWGSL,worldTransportWGSL,storeSource].join('\n') : ''].join('\n'));
     const causticModule = makeModule('HybridCausticSplatsV9', [bvhCommonWGSL, causticGridWGSL, causticSplatsWGSL].join('\n'));
-    const commonTrace = [bvhCommonWGSL, instanceVisitsWGSL, surfaceHitWGSL, traceDielectricWGSL, traversalStackWGSL, ''].join('\n');
+    const commonTrace = [bvhCommonWGSL, instanceVisitsWGSL, surfaceHitWGSL, traceDielectricWGSL, traversalStackWGSL, shadowBoundsWGSL, ''].join('\n');
     const windows=usesWindowVisibility(experiment?.variant);
     this.packetTraversal=usesVisitPacket(experiment?.variant);
     const slots=usesLightSlots(experiment?.variant);
@@ -1705,6 +1707,13 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     this.instanceCount = bvh.instanceCount;
     this.instanceUniformData.set(bvh.instanceUniformData);
     this.refitPackets();
+    // Local shadow bounds follow the existing emitter bounds. Refit changes
+    // the ray transform only. Clear all 16 slots when replacing the scene.
+    const shadowBounds = new Float32Array(this.scratchTraceAb, 4288 + VISIT_BYTES + 16);
+    shadowBounds.fill(0);
+    for (const entry of bvh.dynamicInstances) {
+      if (entry.shadowBound) shadowBounds.set(entry.shadowBound, entry.slot * SHADOW_BOUND_FLOATS);
+    }
     this.interiorAperture = null;
     this.sceneDiag = Math.max(1.0, bvh.boundsMax.distanceTo(bvh.boundsMin));
     this.sceneBoundsMin.copy(bvh.boundsMin);

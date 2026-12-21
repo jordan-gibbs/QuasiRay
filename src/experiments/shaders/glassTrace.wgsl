@@ -17,6 +17,7 @@ struct TraceParams {
   rects: array<RectFrame, 8>,
   lightMotion: vec4<u32>,
   visit: VisitSet, emitterBounds: vec4f,
+  shadowBounds:array<vec4f,32>, // center + signed inner radius, inverse axes + outer radius squared
 };
 
 @group(0) @binding(0) var<uniform> params: TraceParams;
@@ -460,6 +461,9 @@ fn binaryVisibility(orig: vec3<f32>, dir: vec3<f32>, tMin: f32, tMax: f32) -> f3
       let im = params.instances[instIdx].invMatrix;
       rOrig = (im * vec4<f32>(orig, 1.0)).xyz;
       rDir = (im * vec4<f32>(dir, 0.0)).xyz;
+      let known=boundVisibility(instIdx,rOrig,rDir,tMin,tMax);
+      if(known==1.){continue;}
+      if(known==0.){return 0.;}
       rInvDir = safeInvDir(rDir);
     }
 

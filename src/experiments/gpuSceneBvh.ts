@@ -1,5 +1,6 @@
 import * as THREE from 'three/webgpu';
 import { GAUSSIAN_FLOATS, GaussianProxyHierarchy } from '../proxy/meshToGaussianProxy';
+import { fitShadowBound, MAX_BOUND_FACES } from './shadowBounds';
 
 /**
  * V16 112-byte 4-Wide SoA Leaf-Free SAH BVH4 Node (7 x vec4 = 28 floats/u32s, 16-byte aligned):
@@ -133,6 +134,7 @@ export interface DynamicInstanceEntry {
   transLocalCenter: THREE.Vector3;
   transLocalRadius: number;
   photonAxes: number[] | null;
+  shadowBound: Float32Array | null;
   /** Triples [emissiveSlot, triIdx, slot] stored per dynamic emissive triangle */
   emissiveCount: number;
   emissiveMap: Uint32Array; // pairs [emissiveSlot, triIdx]
@@ -1086,6 +1088,7 @@ export function buildGpuSceneBvh(
     maxTris: number;
     triCount: number;
     rawGeom: Float32Array;
+    shadowEnds?: Float32Array;
     rawShade: Float32Array;
     rawSkipNee: Uint8Array;
     centroids: Float32Array;
@@ -1267,6 +1270,7 @@ export function buildGpuSceneBvh(
     if (b.rawTris > 0) {
       b.maxTris = Math.min(b.rawTris + 16, safeLimit + 32_768);
       b.rawGeom = new Float32Array(b.maxTris * TRI_GEOM_FLOATS);
+      if (b.rawTris <= MAX_BOUND_FACES) b.shadowEnds = new Float32Array(b.maxTris * 6);
       b.rawShade = new Float32Array(b.maxTris * TRI_SHADE_FLOATS);
       b.rawSkipNee = new Uint8Array(b.maxTris);
       b.centroids = new Float32Array(b.maxTris * 3);
@@ -1754,6 +1758,10 @@ export function buildGpuSceneBvh(
 
           if (isDynamic) {
             const b = dynBucket!;
+            if (b.shadowEnds) {
+              vB.toArray(b.shadowEnds, writeIdx * 6);
+              vC.toArray(b.shadowEnds, writeIdx * 6 + 3);
+            }
             if (mnX < b.localMin.x) b.localMin.x = mnX;
             if (mnY < b.localMin.y) b.localMin.y = mnY;
             if (mnZ < b.localMin.z) b.localMin.z = mnZ;
@@ -2372,6 +2380,7 @@ export function buildGpuSceneBvh(
       localBoundsMax: b.localMax,
       hasTransmissive: hasTrans,
       transLocalCenter: new THREE.Vector3(tcx, tcy, tcz),
+      shadowBound: b.shadowEnds ? fitShadowBound(b.rawGeom, b.shadowEnds, b.triCount, b.localMin, b.localMax) : null,
       photonAxes: hasTrans ? [rx,ry,rz].map(v=>v*Math.sqrt(ellipsoidSq)*1.00001) : null,
       transLocalRadius: hasTrans ? Math.max(1e-4, Math.sqrt(transMaxDistSq)) : 0,
       emissiveCount: 0,
@@ -2381,6 +2390,7 @@ export function buildGpuSceneBvh(
       prevModelMatrix: initMat.clone(),
       movedThisFrame: false,
     });
+    b.shadowEnds = undefined;
   }
 
   const staticTransCenter = new THREE.Vector3(stcx, stcy, stcz);
