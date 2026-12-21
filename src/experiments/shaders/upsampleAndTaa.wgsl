@@ -125,13 +125,14 @@ fn jointGain(estimate:f32,contact:f32,cosine:f32)->f32{
 // in the direction of the tap. On a circular arc dp = radius * dn.
 // Reject discontinuities, flat faces, concave bends and poor fits.
 fn curvedContact(q:vec2i, step:vec2i, w:vec4f, delta:vec3f, face:vec4f,
-                 n:vec3f, eye:vec3f, height:f32)->f32{
+                 n:vec3f, eye:vec3f, height:f32, wide:bool)->f32{
   let next=q+step;
   if(any(next<vec2i(0)) || any(next>=vec2i(textureDimensions(worldPosTex)))){return 0.;}
   let far=textureLoad(worldPosTex,next,0);
   if(far.w!=w.w || textureLoad(geomNormTex,next,0).w!=face.w){return 0.;}
   let m=textureLoad(worldNormTex,q,0).xyz;
-  let dn=textureLoad(worldNormTex,next,0).xyz-m;
+  let farNormal=textureLoad(worldNormTex,next,0).xyz;
+  let dn=farNormal-m;
   let dp=far.xyz-w.xyz;
   let dn2=dot(dn,dn);
   let along=dot(dp,dn);
@@ -155,7 +156,46 @@ fn curvedContact(q:vec2i, step:vec2i, w:vec4f, delta:vec3f, face:vec4f,
   let coverage=lift*k*k*k;
   let facing=smoothstep(.2,.55,-dot(n,m))*smoothstep(.04,.23,height);
   let fit=smoothstep(.92,.99,agreement)*smoothstep(.81,.98,lift);
-  return fit*facing*rim*smoothstep(.55,.95,coverage);
+  // The finish map also uses negative alpha for packed material data.
+  let emission=textureLoad(emissiveTex,q,0);
+  if(emission.a>=0. && any(emission.rgb>vec3f(0.))){return 0.;}
+  if(!wide){return fit*facing*rim*smoothstep(.55,.95,coverage);}
+
+  // An arc reconstructed from farther away covers a wider range of
+  // solid angles. Reduce its influence as the second sample approaches
+  // a silhouette or turns away from the receiving surface.
+  let visible=smoothstep(.04,.34,dot(eye,farNormal));
+  let towards=1.-smoothstep(0.,.18,dot(n,farNormal));
+  return .85*fit*facing*rim*visible*towards*smoothstep(.3,.9,coverage);
+}
+
+// Leave at least 41% of the original diffuse bounce in this estimate.
+// A local arc cannot account for all the light behind a silhouette.
+const contactLimit:f32=-.59;
+
+fn projectedContact(c:vec2i,hi:vec2i,p:vec3f,n:vec3f,eye:vec3f,r2:f32)->f32{
+  // A convex object resting on a plane has its local center above the
+  // contact along n. Differentiate the perspective divide to look in
+  // that direction, including the off-axis term. A fixed fraction of
+  // clip w gives the same angular reach at different output sizes.
+  let proj=params.curViewProj*vec4f(n,0.);
+  let halfSize=.5*vec2f(hi+1);
+  let direction=halfSize*vec2f(proj.x,-proj.y)-(vec2f(c)+.5-halfSize)*proj.w;
+  let step=vec2i(round(.034*direction));
+  let q=c+step;
+  if(any(q<vec2i(0)) || any(q>hi)){return 0.;}
+  let face=textureLoad(geomNormTex,q,0);
+  if(dot(n,face.xyz)>=-.16){return 0.;}
+  let w=textureLoad(worldPosTex,q,0);
+  let delta=w.xyz-p;
+  // As with the near taps, unrelated surfaces can line up in the
+  // image. Fade beyond the near neighborhood in world space before
+  // fitting an arc across a depth discontinuity.
+  let d2=dot(delta,delta);
+  let height=dot(n,delta)*inverseSqrt(max(1.e-8,d2));
+  if(w.w<=.5 || height<=.04 || d2>=.0144*r2){return 0.;}
+  let local=1.-smoothstep(.0064*r2,.0144*r2,d2);
+  return local*curvedContact(q,step,w,delta,face,n,eye,height,true);
 }
 
 fn reachCorrection(c:vec2i,p:vec3f,owner:f32,diff:vec3f,total:vec3f,ambientField:vec3f,albedo:vec3f)->f32{
@@ -195,7 +235,7 @@ fn reachCorrection(c:vec2i,p:vec3f,owner:f32,diff:vec3f,total:vec3f,ambientField
    mean+=vec4f(pair,valid);
    // The outer taps give a wider baseline for the normal derivative.
    if(i>=4 && pair.x>.04 && turn>1.18){
-     enclosed=max(enclosed,curvedContact(q,offsets[i],w,delta,nextPlane,N,V*inverseSqrt(r2),pair.x));
+     enclosed=max(enclosed,curvedContact(q,offsets[i],w,delta,nextPlane,N,V*inverseSqrt(r2),pair.x,false));
    }
     if(jointOwner(owner,w.w,basePlane.w,nextPlane.w)){seam=max(seam,jointSupport(N,m,delta,V,projectionAxis,select(3.,5.,i>=4),valid));}
    peak=max(peak,pair);
@@ -220,7 +260,10 @@ fn reachCorrection(c:vec2i,p:vec3f,owner:f32,diff:vec3f,total:vec3f,ambientField
  }
 
  if(mean.w>.12){pylonCoverage=aperture(c,p,textureLoad(worldNormTex,c,0).xyz,r2,albedo);}
- if(mean.x<=0. && peak.z<=0.){return 0.;}
+ let eye=V*inverseSqrt(r2);
+ if(cosine>.08){enclosed=max(enclosed,projectedContact(c,hi,p,N,eye,r2));}
+ let trust=enclosed*smoothstep(.08,.42,cosine);
+ if(mean.x<=0. && peak.z<=0.){return contactLimit*trust;}
  while(pairs!=0u){
    let i=i32(firstTrailingBit(pairs));
    pairs=pairs&(pairs-1u);
@@ -267,7 +310,7 @@ fn reachCorrection(c:vec2i,p:vec3f,owner:f32,diff:vec3f,total:vec3f,ambientField
 
  }
  let support=min(1.,peak.z+(1.75/8.)*mean.x)*clamp((cosine-.02)*8.,0.,1.);
- if(support<=0.){return 0.;}
+ if(support<=0.){return contactLimit*trust;}
  mean*=1./8.;
  let y=vec3f(.2126,.7152,.0722);
  let ratio=clamp(dot(y,diff)/(.002+dot(y,total)),0.,1.);
@@ -309,12 +352,8 @@ z+=mat4x4f(vec4f(-1.960132569e-1,4.656825066e-1,-5.543732047e-1,6.299934983e-1),
 signedChange+=dot(max(z,vec4f(0.)),vec4f(-9.807739407e-2,-3.183425665e-1,-4.911526740e-1,5.863668323e-1));}
 let estimate=clamp(initial+support*clamp(signedChange,-.45,.45),-.75,.58)*select(1.,closestPlane*(1.18-.12*closestPlane),totalW>0.);
   let base=jointGain(estimate,seam,cosine);
-  // Bound the existing diffuse correction instead of accumulating a
-  // second occlusion term. Only well-supported contacts can darken.
-  let trust=enclosed*smoothstep(.08,.42,cosine);
-  // Keep at least 41% of the original bounce from this estimate. The
-  // local arc does not describe all the radiance behind the silhouette.
-  return mix(base,min(base,-.59),trust);
+  // Bound the diffuse correction once, even if both scales saw the arc.
+  return mix(base,min(base,contactLimit),trust);
 }
 // Pass 5 (V9 Full-Res Principled BSDF & Volumetric Compositor — Dual-Lobe Clearcoat + Anisotropic Brushed Metal
 //         + Directional L1-SH Surfel Normal-Map Indirect Contrast + Volumetric Sunbeam God Rays + HDRI Sky Dome
