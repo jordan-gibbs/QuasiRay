@@ -1022,9 +1022,7 @@ fn lensLocalVisibility(p:vec3f,light:GlassLightSample,radius:f32,sphere:bool,pea
   // mapping. Fade from the centre ray to avoid popping on small edits.
   let strength=smoothstep(1./128.,3./128.,peak);
   let dist=light.maxT+.001;
-  if(strength==0.){
-    return binaryVisibility(p,light.dir,.0001,light.maxT-select(0.,radius,sphere));
-  }
+  if(strength==0.){return -1.;}
   // Rotate the horizontal plane onto the emitter axis without switching
   // tangent axes as a moving light approaches vertical.
   let d=light.dir;
@@ -1095,13 +1093,17 @@ fn lensRadiance(path:GlassPath,sun:vec3f,branch:u32,throughput:vec3f,nativeGrid:
           dot(h.geomNormal,light.dir)>radius+.002 && params.aperturePadding[0].w<.5){
         visibility=diskVisibility(p,light.dir,radius,.0001,light.maxT,true,i==0u);
       }
-      if(lamp.posType.w==0. && radius>0.){
+      let local=lamp.posType.w==0. && radius>0.;
+      let sphere=local && params.rects[i].v.w>0.;
+      if(local){
         let available=throughput*path.weight*energy;
         let peak=max(max(available.x,available.y),available.z);
-        visibility=lensLocalVisibility(p,light,radius,params.rects[i].v.w>0.,peak);
+        visibility=lensLocalVisibility(p,light,radius,sphere,peak);
       }
       if(visibility<0.){
-        visibility=binaryVisibility(p,light.dir,.0001,light.maxT);
+        // Dim finite lights, zero-radius lights and unresolved solar
+        // samples share one binary ray. Preserve the near side for a sphere.
+        visibility=binaryVisibility(p,light.dir,.0001,light.maxT-select(0.,radius,sphere));
       }
       if(sunRay && i==0u){opticalSun[branch]=bitcast<u32>(visibility);}
     }

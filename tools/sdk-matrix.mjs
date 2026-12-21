@@ -3,20 +3,48 @@
 import { cases, fixture } from './lighting-fixtures.mjs';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { createCanvas, ImageData } from '@napi-rs/canvas';
 import { pathToFileURL } from 'node:url';
 import { gpuTarget } from './gpu-target.mjs';
-const reference = process.env.QUASIRAY_REFERENCE;
-const { QuasiRayRenderer } = await import(reference ? pathToFileURL(reference).href : '../dist-sdk/index.js');
+const previous = process.env.QUASIRAY_REFERENCE;
+const compare = process.argv.includes('--compare-motion');
 const quick = process.argv.includes('--quick');
 const groups = process.argv.slice(2).filter(k => !k.startsWith('--'));
 const mode = process.argv.includes('--standard') ? 'standard' : 'dynamic';
-const rows = [];
+const width = 384, height = 256;
 
 async function run() {
-  if (reference) assert.equal(mode, 'standard', 'Older SDK comparison requires --standard');
-  const width = 384, height = 256;
+  if (previous && !compare) assert.equal(mode, 'standard', 'Older SDK comparison requires --standard');
+  const current = new URL('../dist-sdk/index.js', import.meta.url).href;
+  const prior = previous && pathToFileURL(previous).href;
+  if (compare) {
+    assert(prior && prior !== current, 'Set QUASIRAY_REFERENCE to a different, compatible SDK for --compare-motion');
+    assert(!process.argv.some(v => ['--sheet', '--report', '--json'].includes(v)), 'Run reports separately from --compare-motion');
+  }
   const gpu = await gpuTarget(width, height, { timestamps: false, minimumLimits: true });
+  try {
+    if (!compare) return await replay(gpu, prior || current, !!prior);
+    // Keep just the reference digests. Both builds use the same device,
+    // including the very first frame after a scene or tier change.
+    const expected = new Map();
+    await replay(gpu, prior, false, (label, digest) => expected.set(label, digest));
+    const total = expected.size;
+    assert(total > 0);
+    await replay(gpu, current, false, (label, digest) => {
+      assert.equal(digest, expected.get(label), 'Pixel mismatch at ' + label);
+      expected.delete(label);
+    });
+    assert.equal(expected.size, 0, 'Missing candidate frames');
+    console.log('Matched', total, mode, 'frames against', previous);
+  } finally {
+    gpu.dispose();
+  }
+}
+
+async function replay(gpu, url, legacy, check) {
+  const { QuasiRayRenderer } = await import(url);
+  const rows = [];
   const { errors, pixels: read } = gpu;
   const renderer = gpu.newRenderer();
 
@@ -28,10 +56,14 @@ async function run() {
   }
   const test = groups.length ? groups : quick ? ['plaster', 'clear-glass', 'transparent-sheet', 'skin', 'dynamic-only'] : cases;
   let gi, prev, camera;
-  let count = 0;
+  let count = 0, caseName = '';
   async function draw() {
     await gpu.renderFrame(gi);
     count++;
+    if (check) {
+      const label = [caseName, 'frame', count].join(' ');
+      check(label, createHash('sha256').update(await read()).digest('hex'));
+    }
   }
   const tiers = quick ? ['ultra', 'balanced'] : ['ultra', 'high', 'balanced', 'eco'];
   const cols = Math.min(test.length, 4);
@@ -50,7 +82,7 @@ async function run() {
       } else {
         camera.copy(f.camera);
         gi.setScene(f.scene);
-        if (!reference) await gi.prepareScene();
+        if (!legacy) await gi.prepareScene();
         prev.dispose();
       }
       prev = f;
@@ -60,6 +92,7 @@ async function run() {
         if (f.camera !== camera) camera.copy(f.camera);
       };
       for (const tier of tiers) {
+        caseName = name + ' ' + tier;
         gi.setQuality(tier);
         const expectedPasses = mode === 'dynamic' || tier === 'ultra' || tier === 'high' ? 3 : 2;
         assert.equal(gi.settings.atrousPasses, expectedPasses);
@@ -80,7 +113,7 @@ async function run() {
         const held = await read();
         const stats = gi.getStats();
         const grid = stats.resolution;
-        if (!reference) assert.equal(stats.lighting, mode);
+        if (!legacy) assert.equal(stats.lighting, mode);
         assert.equal(stats.activeTier, tier);
         assert(stats.triangles > 0 && stats.gaussiansL0 > 0 && stats.instanceCount >= 2);
         assert.equal(grid.displayW, width);
@@ -133,7 +166,7 @@ async function run() {
       }
     }
     assert.equal(rows.length, test.length * tiers.length);
-    const label = reference ? 'reference' : mode;
+    const label = legacy ? 'reference' : mode;
     if (sheet) writeFileSync('artifacts/lighting-'+label+'.webp',sheet.toBuffer('image/webp', 92));
     const report = {adapter: gpu.adapter, version: gi.getStats().version, mode, frames:count, rows};
     if (process.argv.includes('--report')) {
@@ -147,7 +180,6 @@ async function run() {
     gi?.dispose();
     prev?.dispose();
     renderer.dispose();
-    gpu.dispose();
   }
   assert.deepEqual(errors, []);
 }

@@ -153,7 +153,7 @@ export class QuasiRayRenderer {
     this.engine = new HybridGaussianPtEngine(device, this.dynamicLighting,
       this.dynamicLighting ? { variant: 'prismWeave' } : undefined, this.scene);
     this.engine.profiler.calibrateForAdapter(name);
-    this.pipelines = new LabPipelines(this.renderer, { enableNeuralTextures: false, rasterSlot: this.engine.rasterSlot });
+    this.pipelines = new LabPipelines(this.renderer, { liveOnly: true, rasterSlot: this.engine.rasterSlot });
     this.pipelines.setToneMapper(this.toneMappingMode);
     this.pipelines.setMicroDetailStrength(0);
     this.setLensOptics(this.options.lensOptics?.vignette ?? 0, this.options.lensOptics?.chromaticAberration ?? 0);

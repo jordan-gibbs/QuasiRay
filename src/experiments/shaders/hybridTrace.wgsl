@@ -1003,23 +1003,9 @@ fn evalDirectAtHitTextured(hitPos: vec3<f32>, hitNorm: vec3<f32>, hitAlbedo: vec
 }
 
 fn shadeMobileDiffuse(sHit:HitInfo,numLights:u32)->vec3f{
-  // A reflected rigid surface is absent from the static spatial hash.
-  // Reuse its live indirect field through its compact BLAS triangle.
-  let ids = mobileCandidates(sHit.triIdx,sHit.pos,sHit.instanceId,params.counts2.w);
-  var mass = 0.0;
-  var bounce = vec3f(0.0);
-  for (var i = 0u; i < 4u; i++) {
-    if (ids[i] == 0xffffffffu) { continue; }
-    let g = gaussians[ids[i]];
-    let w = mobileWeight(g, sHit.pos, sHit.geomNormal);
-    bounce += w * g.indirectSu.xyz;
-    mass += w;
-  }
-  // Use real light visibility even if no mobile anchor is compatible.
-  // Only a confirmed ray miss can see the unobstructed environment.
-  let light = evalDirectIrradAtHit(sHit.pos, sHit.normal, sHit.geomNormal, numLights);
-  let diffuse = sampleHitAlbedo(sHit) * (1.0 - sHit.metalness);
-  return (light.diffuse + bounce / max(mass, 1e-4)) * diffuse;
+  let light=evalDirectIrradAtHit(sHit.pos,sHit.normal,sHit.geomNormal,numLights);
+  let diffuse=sampleHitAlbedo(sHit)*(1.-sHit.metalness);
+  return (light.diffuse+movingIndirect(sHit))*diffuse;
 }
 
 fn shadeTexturedHit(hit: HitInfo, numLights: u32, sunDir: vec3<f32>, incident: vec3<f32>) -> vec3<f32> {
@@ -1940,88 +1926,104 @@ fn evalIndirectSpecular(
       validDistCnt += 1.0;
       var specRad = vec3<f32>(0.0);
       if (sHit.hit) {
-        let hitEmi = sHit.emissive;
-        if (dot(hitEmi, hitEmi) > 0.02) {
-          let sampledByNee = numEmi > 0u && roughness >= 0.28 && firstHit.transmission <= 0.05;
-          specRad = select(hitEmi, vec3<f32>(0.0), sampledByNee);
-        } else if (sHit.metalness > 0.45) {
-          let hitMetAlbedo = sampleHitAlbedo(sHit);
-          let metF = fresnelSchlick(max(dot(sHit.normal, -path.dir), 0.0), hitMetAlbedo);
-          if (secondMetal) {
-            let sHit2 = metalPath.surface;
-            var metReflRad = vec3<f32>(0.0);
-            if (sHit2.hit) {
-              if (dot(sHit2.emissive, sHit2.emissive) > 0.02) {
-                metReflRad = sHit2.emissive;
-              } else {
-                metReflRad = shadeTexturedHit(sHit2, numLights, sunDir, metalPath.dir);
-              }
-            } else if (params.tuning.w > 0.5 || params.tuning.z > 0.001) {
-              metReflRad = evalEnvRadianceFIS(metalPath.dir, sunDir, max(roughness, sHit.roughness));
-            }
-            specRad = metalPath.weight * metReflRad * metF;
-          } else {
-            var metReflRad = vec3<f32>(0.0);
-            if (params.tuning.w > 0.5 || params.tuning.z > 0.001) {
-              let rDir2 = normalize(reflect(path.dir, sHit.normal));
-              // Attenuate 1-bounce metal-to-metal env fallback inside tight self-occluded crevices (mane curls/cavities)
-              let selfBounceOcc = 0.28 + 0.72 * smoothstep(0.0, 0.35, sHit.t);
-              metReflRad = evalEnvRadianceRough(rDir2, sunDir, max(roughness, sHit.roughness)) * selfBounceOcc;
-            }
-            specRad = metReflRad * metF;
-          }
-          let partialMetal=sHit.metalness<.95;
-    let addLight=alderQuality>0. && numLights<=2u && (params.counts2.z&128u)!=0u && abs(sHit.transmission)<.05 && dot(-path.dir,sHit.normal)>.0001;
-    if(partialMetal || addLight){
-      let vis=evalDirectIrradAtHit(sHit.pos,sHit.normal,sHit.geomNormal,numLights);
-      if(partialMetal){
-         specRad=specRad*sHit.metalness+blendDiffuse(sHit,numLights,sunDir,path.dir,hitMetAlbedo,vis);
-      }
-      if(addLight){
-         let reflected=twoBounce((eligible || opalAxis) && sHit.triIdx==firstHit.triIdx && abs(firstHit.transmission)<.05,sHit,-path.dir,hitMetAlbedo,roughness,vis,numLights);
-         specRad+=(alderQuality*sHit.metalness)*reflected;
-      }
-    }
-        } else if ((qr_liveReflection || (params.transBounds.w>.5 && metalness>.35 && roughness>.055 && roughness<.5)) && params.transBounds.x>0.0 && abs(sHit.transmission)<0.05) {
+        let hitEmi=sHit.emissive;
+        let metal=sHit.metalness>.45;
+        let field=(qr_liveReflection || (params.transBounds.w>.5 && metalness>.35 && roughness>.055 && roughness<.5)) &&
+                  params.transBounds.x>0. && abs(sHit.transmission)<.05;
+        if(dot(hitEmi,hitEmi)>.02){
+          let sampledByNee=numEmi>0u && roughness>=.28 && firstHit.transmission<=.05;
+          specRad=select(hitEmi,vec3f(0.),sampledByNee);
+        }else if(!metal && field){
           specRad=shadeReflectedField(sHit,numLights,path.dir,roughness);
-        } else if (qr_guidedSky && qr_mobileField && params.transBounds.z>0. && !useCrispReflShade &&
-                   (params.counts2.z & 0x4000u) != 0u && sHit.instanceId > 0u &&
-                   abs(sHit.transmission) < 0.05) {
-          specRad = shadeMobileDiffuse(sHit,numLights);
-          specRad *= cacheVisibility(sHit, geomNorm, path.dir);
-        } else if (useCrispReflShade) {
-
-    let opalLights=evalDirectIrradAtHit(sHit.pos,sHit.normal,sHit.geomNormal,numLights);
-    var opalAlpha=0.;
-    if(metalness<=.12 && !brushed && firstHit.transmission<=.0){
-      opalAlpha=alpha;
-      if(opalMode>=6u && sHit.roughness<.55 && any(opalLights.keyFlux>vec3f(0.))){
-        opalAlpha=opalSlope(px,worldNorm,roughness,alpha);
-      }
-    }
-    specRad=opalShade(sHit,numLights,sunDir,path.dir,sampleHitAlbedo(sHit),opalLights,vec4f(reflect(viewDir,specNormal),opalAlpha),select(vec3f(0.),specNormal,opalAxis && firstHit.transmission<=0. && dot(rDir,path.dir)>.9999));
-
-        } else {
-          let textured = sHit.atlasIdx >= 0.0 && params.counts2.y > 0u;
-          var color = sHit.albedo;
-          var cached: vec4f;
-          if (textured) {
-            color = sampleHitAlbedo(sHit);
-            cached = queryGaussianCacheIrrad(sHit.pos, sHit.normal);
-          } else {
-            cached = queryGaussianCache(sHit.pos, sHit.normal);
-          }
-          let diffF = color * (1.0 - sHit.metalness);
-          if (cached.w > 0.02) {
-            specRad = select(cached.rgb, cached.rgb * diffF, textured);
-          } else {
-            specRad = evalDirectAtHitTextured(sHit.pos, sHit.normal, color, sHit.metalness, numLights);
-            if (params.tuning.w > 0.5 && !isInsideApertureRoom(sHit.pos) &&
-                ((params.counts2.z&0x8000u)==0u || !traceAnyHit(sHit.pos+sHit.geomNormal*.0004,sHit.normal,.0003,120.))) {
-              specRad = specRad + evalEnvRadianceRough(sHit.normal, sunDir, 0.95) * (0.62 * diffF);
+        }else{
+          let mobile=!metal && qr_guidedSky && qr_mobileField && params.transBounds.z>0. && !useCrispReflShade &&
+                     (params.counts2.z&0x4000u)!=0u && sHit.instanceId>0u && abs(sHit.transmission)<.05;
+          let useCache=!metal && !mobile && !useCrispReflShade;
+          let partialMetal=sHit.metalness<.95;
+          let addLight=alderQuality>0. && numLights<=2u && (params.counts2.z&128u)!=0u &&
+                       abs(sHit.transmission)<.05 && dot(-path.dir,sHit.normal)>.0001;
+          var color=sHit.albedo;
+          var cacheMiss=false;
+          if(metal){
+            color=sampleHitAlbedo(sHit);
+            let metF = fresnelSchlick(max(dot(sHit.normal, -path.dir), 0.0), color);
+            if (secondMetal) {
+              let sHit2 = metalPath.surface;
+              var metReflRad = vec3<f32>(0.0);
+              if (sHit2.hit) {
+                if (dot(sHit2.emissive, sHit2.emissive) > 0.02) {
+                  metReflRad = sHit2.emissive;
+                } else {
+                  metReflRad = shadeTexturedHit(sHit2, numLights, sunDir, metalPath.dir);
+                }
+              } else if (params.tuning.w > 0.5 || params.tuning.z > 0.001) {
+                metReflRad = evalEnvRadianceFIS(metalPath.dir, sunDir, max(roughness, sHit.roughness));
+              }
+              specRad = metalPath.weight * metReflRad * metF;
+            } else {
+              var metReflRad = vec3<f32>(0.0);
+              if (params.tuning.w > 0.5 || params.tuning.z > 0.001) {
+                let rDir2 = normalize(reflect(path.dir, sHit.normal));
+                // Attenuate 1-bounce metal-to-metal env fallback inside tight self-occluded crevices (mane curls/cavities)
+                let selfBounceOcc = 0.28 + 0.72 * smoothstep(0.0, 0.35, sHit.t);
+                metReflRad = evalEnvRadianceRough(rDir2, sunDir, max(roughness, sHit.roughness)) * selfBounceOcc;
+              }
+              specRad = metReflRad * metF;
+            }
+          }else if(useCache){
+            let textured=sHit.atlasIdx>=0. && params.counts2.y>0u;
+            var cached:vec4f;
+            if(textured){
+              color=sampleHitAlbedo(sHit);
+              cached=queryGaussianCacheIrrad(sHit.pos,sHit.normal);
+            }else{
+              cached=queryGaussianCache(sHit.pos,sHit.normal);
+            }
+            cacheMiss=cached.w<=.02;
+            if(!cacheMiss){
+              let diff=color*(1.-sHit.metalness);
+              specRad=select(cached.rgb,cached.rgb*diff,textured);
             }
           }
-          specRad *= cacheVisibility(sHit, geomNorm, path.dir);
+
+          // Only the material response varies. Resolve visibility once for
+          // partial metals, moving surfaces, crisp hits and cache misses.
+          if(select(!useCache || cacheMiss,partialMetal || addLight,metal)){
+            let offset=select(sHit.geomNormal,sHit.normal,cacheMiss);
+            let vis=evalDirectIrradAtHit(sHit.pos,sHit.normal,offset,numLights);
+            if(metal){
+              if(partialMetal){
+                specRad=specRad*sHit.metalness+blendDiffuse(sHit,numLights,sunDir,path.dir,color,vis);
+              }
+              if(addLight){
+                let footprint=(eligible || opalAxis) && sHit.triIdx==firstHit.triIdx && abs(firstHit.transmission)<.05;
+                let reflected=twoBounce(footprint,sHit,-path.dir,color,roughness,vis,numLights);
+                specRad+=(alderQuality*sHit.metalness)*reflected;
+              }
+            }else if(mobile){
+              let diff=sampleHitAlbedo(sHit)*(1.-sHit.metalness);
+              specRad=(vis.diffuse+movingIndirect(sHit))*diff;
+            }else if(useCrispReflShade){
+              var opalAlpha=0.;
+              if(metalness<=.12 && !brushed && firstHit.transmission<=0.){
+                opalAlpha=alpha;
+                if(opalMode>=6u && sHit.roughness<.55 && any(vis.keyFlux>vec3f(0.))){
+                  opalAlpha=opalSlope(px,worldNorm,roughness,alpha);
+                }
+              }
+              let axis=opalAxis && firstHit.transmission<=0. && dot(rDir,path.dir)>.9999;
+              specRad=opalShade(sHit,numLights,sunDir,path.dir,sampleHitAlbedo(sHit),vis,
+                                vec4f(reflect(viewDir,specNormal),opalAlpha),select(vec3f(0.),specNormal,axis));
+            }else{
+              let diff=color*(1.-sHit.metalness);
+              specRad=vis.diffuse*diff;
+              if(params.tuning.w>.5 && !isInsideApertureRoom(sHit.pos) &&
+                 ((params.counts2.z&0x8000u)==0u || !traceAnyHit(sHit.pos+sHit.geomNormal*.0004,sHit.normal,.0003,120.))){
+                specRad+=evalEnvRadianceRough(sHit.normal,sunDir,.95)*(.62*diff);
+              }
+            }
+          }
+          if(mobile || useCache){specRad*=cacheVisibility(sHit,geomNorm,path.dir);}
         }
       } else {
         if (params.tuning.w > 0.5 || params.tuning.z > 0.001) {
@@ -2370,44 +2372,9 @@ fn tracePhase(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocati
       }else if(singleLobe){
          let diffuse=(1.-hit.metalness)*hit.albedo;
          rad=reflectedIrradiance(hit)*diffuse;
-      }else if (qr_mobileField && (params.counts2.z & 0x4000u)!=0u && hit.instanceId>0u &&
-                abs(hit.transmission)<0.05 && hit.metalness<0.94) {
-              // Use current material and direct light at the actual ray hit.
-              // The surface samples supply only the missing indirect component.
-              let ids=mobileCandidates(hit.triIdx,hit.pos,hit.instanceId,params.counts2.w);
-              var mass=0.0;
-              var bounce=vec3f(0);
-              for(var i=0u;i<4u;i++){
-                if(ids[i]==0xffffffffu){continue;}
-                let g=gaussians[ids[i]];
-                let w=mobileWeight(g,hit.pos,hit.geomNormal);
-                bounce+=w*g.indirectSu.xyz;
-                mass+=w;
-              }
-              let light=evalDirectIrradAtHit(hit.pos,hit.normal,hit.geomNormal,numLights);
-              rad=(light.diffuse+bounce/max(mass,1e-4))*mix(sampleHitAlbedo(hit),vec3f(1.),.04*smoothstep(.38,.75,hit.roughness))*(1.0-hit.metalness);
-            } else if ((hit.instanceId == 0u && punctual) || isInsideApertureRoom(hit.pos)) {
-              let diff = mix(sampleHitAlbedo(hit),vec3f(1.),.04*smoothstep(.38,.75,hit.roughness)) * (1.0 - hit.metalness);
-              if ((params.counts2.z & 0x30000u) != 0u) {
-                rad = adaptiveHitLighting(hit, numLights) * diff;
-              } else {
-                let light = evalDirectIrradAtHit(hit.pos, hit.normal, hit.geomNormal, numLights);
-                rad = (light.diffuse + cachedBounce(hit.pos, hit.normal)) * diff;
-              }
-            } else {
-              let cached = queryGaussianCache(hit.pos, hit.normal);
-              if (cached.w > 0.02) {
-                rad = cached.rgb * mix(1.0, cacheVisibility(hit, geomNorm, bounceDir), 0.65);
-              } else {
-                let hitTexAlb = sampleHitAlbedo(hit);
-                rad = evalDirectAtHitTextured(hit.pos, hit.normal, hitTexAlb, hit.metalness, numLights);
-                if (params.tuning.w > 0.5 && hit.metalness < 0.98 &&
-                  ((params.counts2.z&0x8000u)==0u || !traceAnyHit(hit.pos+hit.geomNormal*.0004,hit.normal,.0003,120.))) {
-                  let envAmb = evalEnvRadianceRough(hit.normal, sunDir, 0.95) * 0.55;
-                  rad += envAmb * (hitTexAlb * (1.0 - hit.metalness));
-                }
-              }
-            }
+      }else{
+         rad=diffuseAtHit(hit,numLights,punctual,geomNorm,bounceDir,sunDir);
+      }
             // Complementary MIS when window portal NEE already samples exterior sunlit courtyard geometry!
 
           if(cosineTrial && hit.metalness>.5 && abs(hit.transmission)<.05 && hit.atlasIdx<0.){

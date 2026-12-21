@@ -270,8 +270,8 @@ export class LabPipelines {
   private width = 2;
   private height = 2;
 
-  constructor(renderer: THREE.WebGPURenderer, { enableNeuralTextures = false, rasterSlot }:
-    {enableNeuralTextures?:boolean, rasterSlot?:(obj:THREE.Object3D)=>number} = {}) {
+  constructor(renderer: THREE.WebGPURenderer, { enableNeuralTextures = false, rasterSlot, liveOnly = false }:
+    {enableNeuralTextures?:boolean, rasterSlot?:(obj:THREE.Object3D)=>number, liveOnly?:boolean} = {}) {
     this.renderer = renderer;
 
     this.fallbackBlackTex = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1, THREE.RGBAFormat);
@@ -968,8 +968,6 @@ export class LabPipelines {
       const vigDenom = float(1.0).add(r2.mul(this.uLensVignette));
       const lensVig = float(1.0).div(vigDenom.mul(vigDenom));
       const liveLinear = vec3(liveR, liveG, liveB).mul(lensVig);
-      const rawGiAo = this.liveRawGiTexNode.sample(uvCoord);
-      const refLinear = this.refTexNode.sample(uvCoord).rgb;
 
       // Match the progressive canvas. The display quad already bypasses renderer conversion.
       // Keep both inputs in linear HDR until this step and apply a single output transform.
@@ -985,6 +983,19 @@ export class LabPipelines {
         previewOutput(select(this.uViewMode.equal(0), liveLinear.mul(gain), liveCenter)),
         tonemapAndSrgb(liveLinear, this.uToneMapper)
       );
+
+      // Break up coherent quantization contours on 8-bit displays. Stable
+      // interleaved gradient noise, shared by all channels, half a code either
+      // side of zero. Never send this signal back to the radiance history.
+      const ij = floor(screenCoordinate.xy);
+      const cell = fract(dot(ij,vec2(.06711056,.00583715)));
+      const offset = fract(cell.mul(52.9829189)).sub(.5).mul(1 / 255);
+      // The SDK presents only the live view. Stop building its shader here,
+      // before the second and third tone maps and the comparison metrics.
+      if (liveOnly) return vec4(liveSrgb.add(offset), 1.0);
+
+      const rawGiAo = this.liveRawGiTexNode.sample(uvCoord);
+      const refLinear = this.refTexNode.sample(uvCoord).rgb;
       const refSrgb = select(
         preview,
         previewOutput(refLinear),
@@ -1025,14 +1036,6 @@ export class LabPipelines {
           )
         )
       );
-
-
-      // Break up coherent quantization contours on 8-bit displays. Stable
-      // interleaved gradient noise, shared by all channels, half a code either
-      // side of zero. Never send this signal back to the radiance history.
-      const ij = floor(screenCoordinate.xy);
-      const cell = fract(dot(ij,vec2(.06711056,.00583715)));
-      const offset = fract(cell.mul(52.9829189)).sub(.5).mul(1 / 255);
       return vec4(select(this.uViewMode.equal(0), outCol.add(offset), outCol), 1.0);
     });
 

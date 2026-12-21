@@ -60,6 +60,8 @@ Run [the shadow isolation check](../tools/sdk-shadow-isolation.mjs) with `node t
 
 To compare a previous package, unpack its SDK archive under `artifacts/` so it uses the same installed Three.js. Set `QUASIRAY_REFERENCE` to its extracted `package/index.js` for a single invocation of `node tools/sdk-matrix.mjs --standard --report`. Unset it before testing the candidate.
 
+For an exact comparison against a compatible SDK, set `QUASIRAY_REFERENCE` to the previous entry and run `node tools/sdk-matrix.mjs --compare-motion`. Add `--standard` to repeat with standard lighting. Both builds run on the same device and use identical scene preparation. The runner checks the uncompressed display pixels by digest after every draw, including tier changes, the first moving frame and the light switch. It retains no frame files. This mode measures output consistency, so keep it separate from timing and contact sheet runs.
+
 ### Profiling moving scans at 1080p
 
 After building the SDK, run `node tools/sdk-scans.mjs --motion --sheet` for one asset at a time or `node tools/sdk-scans.mjs --groups --sheet` for scenes with multiple moving objects. Both use Ultra with 1920 × 1080 rendering and a 640 × 360 ray grid, the same texture size limit as the smaller check, and the [offscreen timer](../tools/measure-replay.mjs) used by the showcase. These modes require GPU timestamp queries.
@@ -106,6 +108,8 @@ The profile reports `initMs` through SDK initialization and `firstFrameMs` throu
 Run `node tools/sdk-showcase.mjs --startup` to time only initialization and the opening frames. It reports the first and sixth frame hashes independently. Add `--lights` for the court alone or `--daylight` for the same geometry in daylight. Set `QUASIRAY_REFERENCE` to an earlier SDK entry to run the same startup sequence with that build. Use a fresh process per run, alternate builds and compare several runs on the same device. Scene creation, module loading and the readback for the first hash are outside `firstFrameMs`. Driver caches can persist across processes.
 
 Dynamic startup warms the geometry pass with scene lights masked exactly as they are during a real draw. The pass restores each light's layer selection afterward. The lighting shaders evaluate those lights separately. The primary shadow sampler, reflected metal paths and glass visibility now reuse traversal loops across channels, bounce depths or sample pairs. The finite disk guide computes both opposite directions before entering one shared transmission loop. Moving the angle arithmetic into the loop can change floating-point rounding on moving shadows.
+
+The SDK builds only the live display path. It retains all four tone maps, lens settings, exposure and dithering. The lab also builds the reference, split, error and diagnostic views. In the ray passes, each diffuse or reflected hit picks its cache support and material response separately. Hits that need direct lighting reuse one visibility loop per path type. This reduces repeated traversal code in the compiled shaders.
 
 For soft point lights in glass scenes, the renderer tests the cone from a receiver to the light against one bound for static glass and one per visible rigid glass root. Keeping the roots separate prevents a large region of empty space between objects from switching to sampled transmission. Each root still encloses all its glass surfaces, so an object with distant glass parts can be conservative.
 
