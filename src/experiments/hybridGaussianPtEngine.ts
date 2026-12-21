@@ -57,6 +57,7 @@ import directionalStoreWGSL from './shaders/directionalStore.wgsl?raw';
 import directionalLookupWGSL from './shaders/directionalLookup.wgsl?raw';
 import sweptShadowWGSL from './shaders/sweptShadow.wgsl?raw';
 import { WorldTransport, directionalStride, unchangedVisibility } from './worldTransport';
+import causticGridWGSL from './shaders/causticGrid.wgsl?raw';
 import causticSplatsWGSL from './shaders/causticSplats.wgsl?raw';
 import reflectionBandWGSL from './shaders/reflectionBand.wgsl?raw';
 import lensVisibilityWGSL from './shaders/lensVisibility.wgsl?raw';
@@ -759,7 +760,7 @@ export class HybridGaussianPtEngine {
     const mobileLookupWGSL = rigidGridWGSL + '\n' + mobileHelpersWGSL;
     const surfelModule = makeModule('Surfel lighting', [bvhCommonWGSL,instanceVisitsWGSL,sweptShadowWGSL,fieldBinding(!!this.directField),directFieldWGSL,updateSurfelWGSL,
       worldLighting ? [mobileLookupWGSL,worldTransportWGSL,storeSource].join('\n') : ''].join('\n'));
-    const causticModule = makeModule('HybridCausticSplatsV9', bvhCommonWGSL + '\n' + causticSplatsWGSL);
+    const causticModule = makeModule('HybridCausticSplatsV9', [bvhCommonWGSL, causticGridWGSL, causticSplatsWGSL].join('\n'));
     const commonTrace = [bvhCommonWGSL, instanceVisitsWGSL, surfaceHitWGSL, traceDielectricWGSL, traversalStackWGSL, ''].join('\n');
     const windows=usesWindowVisibility(experiment?.variant);
     this.packetTraversal=usesVisitPacket(experiment?.variant);
@@ -1127,7 +1128,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     // reprojection binds rgba32float positions there. Even a runtime branch
     // guarded by 'split' makes WebGPU infer a filtering sampler for it.
     const assembleTaa = (mirror: string) => makeModule('HybridUpsampleTaaV10',
-      [bvhCommonWGSL, scatteringWGSL, finiteGlossWGSL, upsampleTaaWGSL, moreLight,
+      [bvhCommonWGSL, scatteringWGSL, finiteGlossWGSL, causticGridWGSL, upsampleTaaWGSL, moreLight,
        mirror, refineVisibility, casterSourceWGSL, contacts ? resolveSunWGSL : ''].join('\n'));
     const taaModule = assembleTaa(readMirror);
     const legacyModule = mirrors ? assembleTaa(noMirror) : taaModule;

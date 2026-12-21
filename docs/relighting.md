@@ -129,6 +129,16 @@ When the native grid covers the entire glass result, the renderer also writes ea
 
 Run `node tools/sdk-optics.mjs --coverage` to zoom through both thresholds at 1103 × 735. On selected frames a test shader checks the covered area and compares every shared specular sample with its native counterpart, including cells clipped by the image boundaries. The test also requires all three detail ranges, unchanged counts during lighting-only edits and identical pixels with fresh and reused paths. The demo never reads the counter back to the CPU.
 
+### Caustics on curved and closely spaced surfaces
+
+A photon that exits a lens deposits energy and an incoming direction on the surface it hits. The dynamic renderer looks up nearby cells using a mesh identifier as well as position and orientation. At a boundary between projections or depth slices, it blends the available estimates and their directions together. The blend favors brighter estimates. This is a reconstruction heuristic and can bias the result on dim surfaces.
+
+A coarse occupancy test skips empty regions. It shares the existing collision hints, so extra bits can only cause more work. The table address and the stored identity use different hashes. The renderer keeps the same photon budget and buffer sizes.
+
+The opaque tag preserves the motion slot when rounded. Static meshes use IDs 1 through 2048. Within a moving root, the tag distinguishes the low six bits of the mesh ID. Subsurface materials carry their mesh ID in a separate channel. Overlapping surfaces on one mesh, repeated IDs in a moving group and instances sharing a mesh can still share light. The standard renderer and untagged static surfaces use the nearest projection and depth.
+
+After building the SDK, run `node tools/sdk-receivers.mjs`. The test places opaque panels 4 mm apart under a glass lens. It reads the real raster tags, probes the photon field on both panels and checks continuity across a change of projection and both depth grids. It repeats with static panels, independent transforms, a shared transform and a subsurface material, including the first frame after each rebuild.
+
 ### Inspecting wall lighting and the cover
 
 Run `npm run test:walls` for fixed-camera 1280 × 720 replays with three bouncing lights and a moving sun. After building the SDK, use `node tools/sdk-walls.mjs --1080 --wide` for a larger view or add `--high` to compare tiers. The program samples 7 × 7 regions inside distant vertical surfaces. It excludes the projected paths of visible light spheres and records the largest channel difference between each frame and the midpoint of its two neighbors. Steady changes score near zero. Moving shadows can produce large values, so the daylight report also checks the sun visibility at the peak using CPU rays. `stop` measures change through 30 held frames and `response` measures the effect of the light movement.

@@ -321,6 +321,7 @@ export class QuasiRayRenderer {
     // Defer sampling the full scene when every mesh belongs to a rigid root.
     this.engine.uploadSceneAndProxy(this.scene, hierarchy, this.dynamicObjects,
       this.hwClass?.maxSafeTriangles, world && !hierarchy.l0Count ? budget : undefined);
+    if (this.initialized) this.pipelines?.invalidateSceneBindings();
     this.engine.setInteriorAperture(this.options.interiorAperture ?? null);
     this.dynamicMatrixSnapshots = (this.engine.bvhData?.dynamicInstances ?? [])
       .map(d => new Float32Array(d.root.matrixWorld.elements));

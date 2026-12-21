@@ -198,7 +198,7 @@ fn main(
   // path. Consumers of position use xyz with an explicit homogeneous 1.
   let flags=casterMask(pC.xyz) | fieldMask(pC.xyz,geomN);
 
-  // Under raster slots the opaque material tag is slot/1024. Values outside
+  // Opaque material tags round to slot/1024 on the motion grid. Values outside
   // [1,15] are not trackable opaque meshes. W was 1 + integer visibility
   // flags. A 1/32 fraction fits exactly and both integer casts and nearest
   // rounding still recover every flag. Sky stays 0.

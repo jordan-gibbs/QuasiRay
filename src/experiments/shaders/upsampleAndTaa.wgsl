@@ -785,60 +785,62 @@ fn evalSkyBackground(uv: vec2<f32>, px: vec2<i32>) -> vec3<f32> {
   return max(bg, vec3<f32>(0.0));
 }
 
-// O(1) Gaussian Caustic Splat Field Lookup (invoked ONLY when caustics are active -> zero cost & zero voxel seams on opaque scenes!)
+// Reconstruct only on the mesh that received the photon. Foreground
+// surfaces can be much thinner than a single photon cell.
 
-fn photonAxes(v:vec3f, bucket:u32)->vec3f {
-  if(bucket < 2u){return v.yzx;}
-  if(bucket < 4u){return v.zxy;}
-  return v;
-}
-fn photonKey(p:vec3f, slope:vec2f, xy:vec2i, bucket:u32)->u32 {
-  let depth=p.z+dot(vec2f(xy)-p.xy,slope);
-  let cell=vec3i(xy,i32(floor(depth+.5)));
-  let folded=(cell << vec3u(1)) ^ (cell >> vec3u(31));
-  return max(hashCell4(folded,bucket,0xffffffffu),1u);
-}
-const photonMask=262143u;
-const probes=48u;
-fn photonSlot(key:u32, j:u32)->u32{
-  return (key+j*((key>>16u)|1u))&photonMask;
-}
-
-fn photonLookup(key:u32,w:f32,m:ptr<function,vec3f>)->vec3f{
+fn photonLookup(key:vec2u,w:f32,m:ptr<function,vec3f>)->vec3f{
   for(var j=0u;j<probes;j++){
-    let record=causticSmooth[photonSlot(key,j)];
-    if(record.w==key){
-      let d=causticSmooth[(photonSlot(key,j))+photonMask+1u];
+    let slot=photonSlot(key.x,j);
+    let record=causticSmooth[slot];
+    if(record.w==key.y){
+      let d=causticSmooth[slot+photonMask+1u];
       *m+=vec3f(bitcast<vec3i>(d.xyz))*w;
       return vec3f(record.rgb);
     }
     if(record.w==0u){break;}
     if(j==0u){
-      let mask=causticSmooth[(key&photonMask)+photonMask+1u].w;
-      if((mask & (1u<<((key>>18u)&31u)))==0u){break;}
+      let mask=causticSmooth[(key.x&photonMask)+photonMask+1u].w;
+      if((mask & photonHint(key.x))==0u){break;}
     }
   }
   return vec3f(0.);
 }
-fn waveRead(pos:vec3f,normal:vec3f,m:ptr<function,vec3f>,step:f32,layer:u32)->vec3f{
-  let bucket=normalBucket6(normal);
+// Adjacent tangent planes can land in different depth slices. Fade in
+// the other estimate only near the half-cell boundary. Its luminance
+// controls the blend so an empty slice never halves a valid contribution.
+fn findFlux(p:vec3f,slope:vec2f,xy:vec2i,bucket:u32,w:f32,m:ptr<function,vec3f>)->vec3f {
+  let depth=p.z+dot(vec2f(xy)-p.xy,slope);
+  let z=floor(depth+.5);
+  let residual=depth-z;
+  var primary=vec3f(0.);
+  let near=photonLookup(photonKey(vec3i(xy,i32(z)),bucket),w,&primary);
+  if(bucket<=photonLayerMask || abs(residual)<=.20){*m+=primary;return near;}
+  let t=smoothstep(.20,.50,abs(residual));
+  var other=vec3f(0.);
+  let far=photonLookup(photonKey(vec3i(xy,i32(z+sign(residual))),bucket),w,&other);
+  let Y=vec3f(.2126,.7152,.0722);
+  let strength=sqrt(vec2f(dot(near,Y),dot(far,Y)));
+  let blend=t*strength.y/max(strength.x+strength.y,.000001);
+  *m+=mix(primary,other,blend);
+  return mix(near,far,blend);
+}
+fn waveRead(pos:vec3f,normal:vec3f,m:ptr<function,vec3f>,step:f32,bucket:u32)->vec3f{
   let n=photonAxes(normal,bucket);
   if(abs(n.z)<.1){return vec3f(0.);}
   let slope=-n.xy/n.z;
   let p=photonAxes(pos,bucket)/step;
   let xy=vec2i(floor(p.xy));
   let k=fract(p.xy);
-  let a=photonLookup(photonKey(p,slope,xy,bucket+layer),(1.-k.x)*(1.-k.y),m);
-  let b=photonLookup(photonKey(p,slope,xy+vec2i(1,0),bucket+layer),k.x*(1.-k.y),m);
-  let c=photonLookup(photonKey(p,slope,xy+vec2i(0,1),bucket+layer),(1.-k.x)*k.y,m);
-  let d=photonLookup(photonKey(p,slope,xy+vec2i(1,1),bucket+layer),k.x*k.y,m);
+  let a=findFlux(p,slope,xy,bucket,(1.-k.x)*(1.-k.y),m);
+  let b=findFlux(p,slope,xy+vec2i(1,0),bucket,k.x*(1.-k.y),m);
+  let c=findFlux(p,slope,xy+vec2i(0,1),bucket,(1.-k.x)*k.y,m);
+  let d=findFlux(p,slope,xy+vec2i(1,1),bucket,k.x*k.y,m);
   return mix(mix(a,b,k.x),mix(c,d,k.x),k.y);
 }
 
 // A quadratic partition of unity on the receiver plane. Both energy and
 // the incoming first moment share one C1 reconstruction across cell edges.
-fn waveBroad(pos:vec3f,normal:vec3f,m:ptr<function,vec3f>,step:f32)->vec3f{
-  let bucket=normalBucket6(normal);
+fn waveBroad(pos:vec3f,normal:vec3f,m:ptr<function,vec3f>,step:f32,bucket:u32)->vec3f{
   let n=photonAxes(normal,bucket);
   if(abs(n.z)<.1){return vec3f(0.);}
   let slope=-n.xy/n.z;
@@ -855,21 +857,52 @@ fn waveBroad(pos:vec3f,normal:vec3f,m:ptr<function,vec3f>,step:f32)->vec3f{
     for(var x=0;x<3;x++){
       let weight=u[x]*v[y];
       let xy=mid+vec2i(x-1,y-1);
-      rgb+=weight*photonLookup(photonKey(p,slope,xy,bucket+6u),weight,m);
+      rgb+=weight*findFlux(p,slope,xy,bucket+6u,weight,m);
     }
   }
   return rgb;
 }
-fn queryCausticField(pos:vec3f, normal:vec3f,m:ptr<function,vec3f>)->vec3f{
+fn queryCausticField(pos:vec3f, normal:vec3f,m:ptr<function,vec3f>,material:vec4f)->vec3f{
+  let tag=select(u32(abs(material.r)*8388608.),131072u+u32(material.b),material.r < -.05);
+  let owner=select(0u,tag*16u,qr_rasterSlots);
   let step=bitcast<f32>(params.cfg2.z);
-  let a=waveRead(pos,normal,m,max(.003,step*.75),0u);
+  let bin=vec3i(floor(pos/(2.*photonBinWidth*step)));
+  let token=hashCell4(bin,owner,0xffffffffu);
+  let mask=causticSmooth[photonMask+1u+(token&photonMask)].w;
+  if((mask&photonHint(token))==0u){return vec3f(0.);}
+  var wide=true;
   if(params.lights[0].posType.w<.5){
-    var wide=false;
+    wide=false;
     for(var i=0u;i<params.cfg2.x;i++){wide=wide || params.rects[i].v.w>0. || params.lights[i].posType.w>=.5;}
-    if(!wide){return a;}
   }
-  let b=waveBroad(pos,normal,m,step*2.0);
-  return a+b;
+  // Project once per contributing axis. Cross-fade near the boundaries
+  // of the six normal buckets, keeping RGB and its moment in lockstep.
+  let main=normalBucket6(normal);
+  let major=main>>1u;
+  let a=abs(normal);
+  let weight=smoothstep(vec3f(photonAxisMin),vec3f(.9),a/a[major]);
+  // Untracked surfaces use the nearest projection and depth. With
+  // one supported axis there is no need to normalize or keep looping.
+  let single=owner==0u || dot(weight,vec3f(1.))<=1.;
+  var denom=0.;
+  var energy=vec3f(0.);
+  for(var i=0u;i<3u;i++){
+    let coord=(i+major)%3u;
+    let bucket=owner+2u*coord+u32(normal[coord]<0.);
+    let w=weight[coord];
+    if(w==0.){continue;}
+    var local=vec3f(0.);
+    var E=waveRead(pos,normal,&local,max(.003,step*.75),bucket);
+    if(wide){E+=waveBroad(pos,normal,&local,step*2.,bucket);}
+    if(single){*m=local;return E;}
+    let grey=dot(E,vec3f(.2126,.7152,.0722));
+    let scale=sqrt(w*grey);
+    denom+=scale;
+    *m+=scale*w*local;
+    energy+=scale*w*E;
+  }
+  *m/=max(denom,1.e-12);
+  return energy/max(denom,1.e-12);
 }
 
 // V18 O(1) Surfel L1-SH Dominant Incoming Light Direction Lookup (restores full-res 4K normal-map diffuse contrast indoors!)
@@ -1685,7 +1718,7 @@ var<private> dominantGlint:vec4f;
   var causticIrrad = vec3<f32>(0.0);
   if (params.cfg2.z != 0u && !isGlass) {
     var moment=vec3f(0.);
-    let energy=queryCausticField(posF,normF,&moment);
+    let energy=queryCausticField(posF,normF,&moment,matExtra);
     causticIrrad=energy*diffAlbedo*(1./65536.);
     let power=dot(energy,vec3f(.2126,.7152,.0722));
     if(power>1. && dot(moment,moment)>1.){

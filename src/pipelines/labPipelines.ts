@@ -534,12 +534,19 @@ export class LabPipelines {
       .onObjectUpdate(({ object }: any) => object?.userData?.__bvhObjectId ?? 0);
     const glassPixel = safeTransOrSss.greaterThan(0.05);
     const scatterPixel = safeTransOrSss.lessThan(-0.05);
-    // Opaque pixels have a reserved interval in matExtra.r. Slots 0..15
-    // divided by 1024 are exact in fp16 and below the glass cutoff. Keep
-    // the original values on transmissive and subsurface materials.
+    // Preserve round(tag * 1024) for all motion consumers. A moving slot
+    // has 64 exact fp16 substeps below its centre. In slot zero, two
+    // negative fp16 exponent ranges hold all 2048 static receiver IDs.
+    // The photon pass uses the same code in units of 1 / 2^23.
     const materialTag = rasterSlot ? select(glassPixel.or(scatterPixel), safeTransOrSss,
       uniform(0).onReference((f:any)=>f?.object ?? null)
-        .onObjectUpdate(({object}:any)=>rasterSlot(object)/1024)) : safeTransOrSss;
+        .onObjectUpdate(({object}:any)=>{
+          const slot = rasterSlot(object);
+          const id = object.userData?.__bvhObjectId ?? 0;
+          if (slot) return (slot * 128 - (id & 63)) / 131072;
+          if (!id) return 0;
+          return -(id <= 1024 ? 1023 + id : 2 * (id - 1)) / 8388608;
+        })) : safeTransOrSss;
 
     const safeInvAttenOrThick = Fn((builder: any) => {
       const mat = builder?.material ?? builder?.context?.material;
@@ -1035,6 +1042,13 @@ export class LabPipelines {
     this.displayMat.depthWrite = false;
     this.displayMat.toneMapped = false;
     this.displayQuad = new THREE.QuadMesh(this.displayMat);
+  }
+
+  /** Topology edits can reassign object, material and motion IDs without
+   * changing a mesh's transform. Three caches object uniforms on static
+   * draws, so invalidate the hybrid bindings when those IDs are rebuilt. */
+  public invalidateSceneBindings(): void {
+    this.hybridContextNode.needsUpdate = true;
   }
 
   private ensureHybridGbufferSize(w: number, h: number): void {
