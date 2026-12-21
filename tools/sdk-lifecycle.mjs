@@ -52,6 +52,20 @@ async function checkBorderHistory(gpu,gi,renderer,camera,draw) {
   } finally {data.destroy()}
 }
 
+// Verify compilation at the boundary between scene preparation and rendering.
+// A normal draw can synchronously create a missing pipeline and hide a stall.
+function checkPreparedMaterials(gi, allMaterials) {
+  const engine = gi.engine
+  for (const name of ['glass','windowPipeline','finiteGuide','finiteReceiver',
+    'causticTracePipeline','causticResolvePipeline']) {
+    assert(engine[name].current, name+' missing for clear glass')
+  }
+  for (const name of ['contactPipeline','larchPair','larchGuide','fitPipeline','mirrorPipeline','metalPipeline']) {
+    assert.equal(!!engine[name].current, allMaterials, name+' preparation mismatch')
+    assert(!engine[name].pending, name+' still compiling')
+  }
+}
+
 async function exercise(gpu, lighting) {
   const {scene,camera,model,dispose} = fixture('clear-glass')
   const background = scene.background = new Color(0x242526)
@@ -69,9 +83,27 @@ async function exercise(gpu, lighting) {
   try {
     await Promise.all([gi.init(),gi.init()])
     assert.equal(gi.getStats().qualityMode,'auto')
+    if(lighting==='dynamic')checkPreparedMaterials(gi,false)
     await draw(4)
+    if(lighting==='dynamic')checkPreparedMaterials(gi,false)
     const preload = gi.prepareScene({allMaterials:true})
     await Promise.all([preload,gi.prepareScene(),draw(2)])
+    if(lighting==='dynamic'){
+      checkPreparedMaterials(gi,true)
+      const opaque=fixture('one-emitter')
+      try {
+        gi.setScene(opaque.scene)
+        await gi.prepareScene()
+        for(let i=0;i<4;i++){
+          opaque.pose(i*.06)
+          gi.notifyLightGliding()
+          await draw(1)
+        }
+        gi.setScene(scene)
+        await gi.prepareScene()
+        await draw(2)
+      } finally {opaque.dispose()}
+    }
     assert(gi.focusAtNdc(0,0)>0)
     const lamp = new PointLight(0xffc484,5)
     lamp.position.set(1,1.5,.76)
