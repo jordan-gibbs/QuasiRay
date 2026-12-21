@@ -525,7 +525,11 @@ fn intersectBvh4(
   let tz1 = fma(node.maxZ, vec4<f32>(invDir.z), vec4<f32>(negOrigInv.z));
   let tmin4 = max(max(min(tx0, tx1), min(ty0, ty1)), max(min(tz0, tz1), vec4<f32>(tMin)));
   let tmax4 = min(min(max(tx0, tx1), max(ty0, ty1)), min(max(tz0, tz1), vec4<f32>(tMax)));
-  let valid = (node.childMeta != vec4<u32>(0u)) & (node.minX <= node.maxX) & (tmax4 >= tmin4);
+  // The packed BLAS marks every unused lane with meta zero. Fuse uses
+  // that bit directly. A zero lane must never enter traversal as node 0.
+  var present = node.childMeta != vec4<u32>(0u);
+  if (!qr_fused) { present = present & (node.minX <= node.maxX); }
+  let valid = present & (tmax4 >= tmin4);
   return select(vec4<f32>(1e30), tmin4, valid);
 }
 

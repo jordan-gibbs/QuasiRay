@@ -1,5 +1,6 @@
 import * as THREE from 'three/webgpu';
 import { version } from '../../package.json';
+import { movingRoots, TLAS_INSTANCE_FLOATS } from '../experiments/gpuSceneBvh';
 import { buildGaussianProxyFromScene, type GaussianProxyHierarchy } from '../proxy/meshToGaussianProxy';
 import { HybridGaussianPtEngine, type HybridPtSettings, type UpscaleMode } from '../experiments/hybridGaussianPtEngine';
 import {
@@ -16,6 +17,8 @@ import type { InteriorApertureDescriptor, SceneLightDescriptor } from '../scenes
 type Environment = string | ArrayBuffer | HdriEnvData | null;
 
 export interface QuasiRayOptions {
+  /** Select before initialization. Dynamic enables persistent scene lighting and moving light spheres. */
+  lighting?: 'standard' | 'dynamic';
   quality?: QualityMode;
   /** Radiance .hdr URL or bytes, parsed data, 'studio', 'conservatory', 'sunset', or null. */
   hdri?: Environment;
@@ -55,6 +58,9 @@ export interface QuasiRayStats {
   qualityMode: QualityMode;
   activeTier: QualityTier;
   gpuGiMs: number;
+  /** Shows the link count for persistent transport or 'live rays' for the fallback. */
+  worldLighting: string;
+  lighting: 'standard' | 'dynamic';
   est3060Ms: number;
   triangles: number;
   gaussiansL0: number;
@@ -70,6 +76,7 @@ export interface QuasiRayStats {
 
 /** A Three.js adapter for the same hybrid render path used by the lab and kitchen. */
 export class QuasiRayRenderer {
+  private readonly dynamicLighting: boolean;
   private engine: HybridGaussianPtEngine | null = null;
   private pipelines: LabPipelines | null = null;
   private governor: HardwareGovernor | null = null;
@@ -102,6 +109,7 @@ export class QuasiRayRenderer {
     private readonly options: QuasiRayOptions = {},
   ) {
     this.options = { ...options };
+    this.dynamicLighting = options.lighting === 'dynamic';
     this.dynamicObjects = [...(options.dynamicObjects ?? [])];
     this.previousEnvironment = scene.environment;
     this.previousBackground = scene.background;
@@ -116,9 +124,10 @@ export class QuasiRayRenderer {
       afLensScale: options.dof?.autofocus ? 1 : 0,
       afSnapImmediate: true,
       enableAutoExposure: options.autoExposure ?? true,
-      sampling: options.sampling ?? 'auto',
-      upscaleMode: options.upscaleMode ?? 'tsr-quality',
-      upscaleSharpness: options.upscaleSharpness ?? 0.12,
+      sampling: options.sampling ?? (this.dynamicLighting ? 'adaptive' : 'auto'),
+      traceStride: this.dynamicLighting ? 3 : undefined,
+      upscaleMode: options.upscaleMode ?? (this.dynamicLighting ? 'dlaa' : 'tsr-quality'),
+      upscaleSharpness: options.upscaleSharpness ?? (this.dynamicLighting ? 0.42 : 0.12),
     };
     this.setParticles(options.particles ?? {});
     this.setBloom(options.bloom?.strength ?? 0, options.bloom?.threshold);
@@ -142,25 +151,52 @@ export class QuasiRayRenderer {
     this.hwClass = classifyGpuAdapter(name, device.limits, info?.isFallbackAdapter);
     this.governor = new HardwareGovernor(this.hwClass.initialTier);
     this.governor.setMode(this.options.quality ?? 'auto');
-    this.engine = new HybridGaussianPtEngine(device);
+    this.engine = new HybridGaussianPtEngine(device, this.dynamicLighting,
+      this.dynamicLighting ? { variant: 'prismWeave' } : undefined, this.scene);
     this.engine.profiler.calibrateForAdapter(name);
-    this.pipelines = new LabPipelines(this.renderer, { enableNeuralTextures: false });
+    this.pipelines = new LabPipelines(this.renderer, { enableNeuralTextures: false, rasterSlot: this.engine.rasterSlot });
     this.pipelines.setToneMapper(this.toneMappingMode);
     this.pipelines.setMicroDetailStrength(0);
     this.setLensOptics(this.options.lensOptics?.vignette ?? 0, this.options.lensOptics?.chromaticAberration ?? 0);
     this.applyTier(this.governor.getConfig());
     const size = this.renderer.getDrawingBufferSize(this.drawSize);
     this.setSize(size.width, size.height);
-    await Promise.all([this.engine.ready, this.options.hdri ? this.setHdri(this.options.hdri) : undefined]);
+    const environment = this.options.hdri ? this.setHdri(this.options.hdri) : Promise.resolve();
+    if (this.dynamicLighting) {
+      // Queue common shaders first. The CPU can now upload the scene while
+      // those compile. Its real triangle counts select the trace pair.
+      const engine = this.engine, pipelines = this.pipelines;
+      const geometry = Promise.resolve().then(() => {
+        if (this.disposed) return;
+        this.rebuildScene();
+        return engine.prepareScenePipelines(this.settings.upscaleMode ?? 'tsr-quality');
+      });
+      const materials = environment.then(() => {
+        if (!this.disposed) pipelines.primeMaterials(this.scene, this.camera);
+      });
+      await Promise.all([engine.ready, geometry, materials]);
+    } else {
+      await Promise.all([this.engine.ready, environment]);
+      if (!this.disposed) this.rebuildScene();
+    }
     if (this.disposed) throw new Error('Renderer disposed during initialization.');
-    this.rebuildScene();
     this.initialized = true;
     this.lastTickMs = performance.now();
   }
 
-  private applyTier(config: TierConfig): void {
+  private applyTier(base: TierConfig): TierConfig {
+    // Keep the kitchen, lab and standard SDK tier costs unchanged. Dynamic
+    // reconstruction needs two diffuse feedback passes plus a final pass.
+    const config: TierConfig = this.dynamicLighting ? {
+      ...base,
+      shortDesc: 'Dynamic lighting · 3× trace stride · 3× A-Trous',
+      halfResTrace: true,
+      atrousPasses: 3,
+      causticPhotons: base.tier === 'ultra' ? 16384 : base.causticPhotons,
+    } : base;
     Object.assign(this.settings, tierSettings(config));
     this.engine?.resetHistory();
+    return config;
   }
 
   /** Tracks the host renderer's physical drawing buffer. render() also checks it automatically. */
@@ -171,7 +207,7 @@ export class QuasiRayRenderer {
     this.width = w;
     this.height = h;
     this.pipelines.setSize(w, h);
-    this.engine?.prepareUpscaler(w, h, this.settings.upscaleMode ?? 'tsr-quality');
+    this.engine?.prepareUpscaler(w, h, this.settings.upscaleMode ?? 'tsr-quality', this.settings.lensRadius ?? 0);
     this.engine?.resetHistory();
   }
 
@@ -179,8 +215,8 @@ export class QuasiRayRenderer {
     this.options.quality = mode;
     if (!this.governor) return;
     const result = this.governor.setMode(mode);
-    this.applyTier(result.config);
-    if (result.tierChanged) this.options.onTierChange?.(result.activeTier, result.config, result.reason);
+    const config = this.applyTier(result.config);
+    if (result.tierChanged) this.options.onTierChange?.(result.activeTier, config, result.reason);
   }
 
   public setDof(aperturePx: number, focusDistance?: number): void {
@@ -274,8 +310,16 @@ export class QuasiRayRenderer {
   public rebuildScene(): void {
     if (!this.engine || this.disposed) return;
     this.scene.updateMatrixWorld(true);
-    const budget = this.options.proxyBudget ?? this.governor?.getConfig().recommendedProxyBudget ?? 4096;
-    this.hierarchy = buildGaussianProxyFromScene(this.scene, budget, true);
+    const baseBudget = this.governor?.getConfig().recommendedProxyBudget ?? 4096;
+    const budget = this.options.proxyBudget ?? (this.dynamicLighting ? 3 * baseBudget : baseBudget);
+    const world = this.engine.worldSupported;
+    const excluded = world ? new Set(movingRoots(this.scene, this.dynamicObjects)) : undefined;
+    this.hierarchy = buildGaussianProxyFromScene(this.scene, budget, true, world, excluded);
+    // The live fallback must sample moving surfaces too. This also covers
+    // all-dynamic scenes, where there is no static domain to precompute.
+    if (world && !this.engine.fitsWorld(this.hierarchy.l0Count)) {
+      this.hierarchy = buildGaussianProxyFromScene(this.scene, budget, true);
+    }
     this.engine.uploadSceneAndProxy(this.scene, this.hierarchy, this.dynamicObjects, this.hwClass?.maxSafeTriangles);
     this.engine.setInteriorAperture(this.options.interiorAperture ?? null);
     this.dynamicMatrixSnapshots = (this.engine.bvhData?.dynamicInstances ?? [])
@@ -283,6 +327,12 @@ export class QuasiRayRenderer {
     this.governor?.notifySceneLoaded();
   }
 
+  /** Prime newly required glass or resolve kernels during an editor scene change. */
+  public async prepareScene({ allMaterials = false }: { allMaterials?: boolean } = {}): Promise<void> {
+    await this.engine?.prepareScenePipelines(this.settings.upscaleMode ?? 'tsr-quality', allMaterials);
+  }
+
+  public isUpscalerReady(): boolean { return this.engine?.isTemporalUpscalerReady() ?? false; }
   public notifyLightChanged(): void { this.engine?.notifyLightChanged(); }
   public notifyLightGliding(): void { this.engine?.notifyLightGliding(); }
   public resetHistory(): void { this.engine?.resetHistory(); }
@@ -306,11 +356,15 @@ export class QuasiRayRenderer {
   }
 
   private detectDynamicMovement(): boolean {
-    const dynList = this.engine?.bvhData?.dynamicInstances;
-    if (!dynList || dynList.length === 0) return false;
+    const data = this.engine?.bvhData;
+    if (!data) return false;
     let moved = false;
-    for (let i = 0; i < dynList.length; i++) {
-      const el = dynList[i].root.matrixWorld.elements;
+    for (let i = 0; i < data.dynamicInstances.length; i++) {
+      const { root, slot } = data.dynamicInstances[i];
+      const active = data.instanceUniformData[(slot + 1) * TLAS_INSTANCE_FLOATS - 1] > 0.5;
+      if (active !== root.visible) moved = true;
+      if (!root.visible) continue;
+      const el = root.matrixWorld.elements;
       const prev = this.dynamicMatrixSnapshots[i];
       if (!prev) continue;
       for (let k = 0; k < 16; k++) {
@@ -346,8 +400,8 @@ export class QuasiRayRenderer {
     const result = this.governor.tick(dtMs, this.engine.profiler.getTotalMs(),
       this.engine.profiler.supported, this.engine.isCameraMoving(), true);
     if (result.tierChanged) {
-      this.applyTier(result.config);
-      this.options.onTierChange?.(result.activeTier, result.config, result.reason);
+      const config = this.applyTier(result.config);
+      this.options.onTierChange?.(result.activeTier, config, result.reason);
     }
   }
 
@@ -362,6 +416,8 @@ export class QuasiRayRenderer {
       qualityMode: this.governor?.getMode() ?? 'auto',
       activeTier: this.governor?.getActiveTier() ?? 'ultra',
       gpuGiMs: Number(totalMs.toFixed(2)),
+      worldLighting: this.engine?.worldStatus ?? 'initializing',
+      lighting: this.dynamicLighting ? 'dynamic' : 'standard',
       est3060Ms: Number((totalMs * (prof?.scaleTo3060 ?? 1)).toFixed(2)),
       triangles: bvh?.triCount ?? 0,
       gaussiansL0: this.hierarchy?.l0Count ?? 0,

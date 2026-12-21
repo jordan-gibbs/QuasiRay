@@ -79,7 +79,7 @@ export const MAX_ATLAS_TEXTURES = 64;
 export const ATLAS_GUTTER_PX = 2;
 export const ATLAS_MAX_SIZE = 2048;
 
-export const HASH_TABLE_SIZE = 16384; // power-of-2 bucket count for O(1) Gaussian Radiance Cache lookup
+export const HASH_TABLE_SIZE = 65536; // power-of-2 bucket count for O(1) Gaussian Radiance Cache lookup
 
 // Zero-allocation scratch objects for bitcasting u32 -> f32 and <0.05ms dynamic TLAS refitting
 const _bitcastBuf = new ArrayBuffer(4);
@@ -132,6 +132,7 @@ export interface DynamicInstanceEntry {
   hasTransmissive: boolean;
   transLocalCenter: THREE.Vector3;
   transLocalRadius: number;
+  photonAxes: number[] | null;
   /** Triples [emissiveSlot, triIdx, slot] stored per dynamic emissive triangle */
   emissiveCount: number;
   emissiveMap: Uint32Array; // pairs [emissiveSlot, triIdx]
@@ -142,7 +143,9 @@ export interface DynamicInstanceEntry {
   movedThisFrame: boolean;
 }
 
+type FullMask={g:Float32Array,s:Float32Array,slot:number,count:number};
 export interface GpuSceneBvhData {
+  coverageMasks?:FullMask[];
   nodeCount: number;
   triCount: number;
   emissiveCount: number;
@@ -163,6 +166,7 @@ export interface GpuSceneBvhData {
   surfaceAtlas: SurfaceAtlas;
   // Transmissive Mesh Bounding Sphere & Metadata (for caustic photon splatting)
   transmissiveTriCount: number;
+  hasRefractor: boolean;
   transmissiveBoundsCenter: THREE.Vector3;
   transmissiveBoundsRadius: number;
   // v1.0 Multi-Object 2-Level Dynamic BLAS/TLAS metadata (up to 16 instances!)
@@ -241,6 +245,12 @@ class TriTexCache {
     if (!dims) return null;
     const w = Math.min(256, dims.w);
     const h = Math.min(256, dims.h);
+    const raw=straightSource(tex);
+    if(raw){
+      const data=new Uint8ClampedArray(4*w*h);
+      writeChannels(raw,dims.w,dims.h,data,w,0,0,w,h);
+      return {w,h,data};
+    }
     const c = create2DCanvas(w, h);
     if (!c) return null;
     const ctx = c.getContext('2d', { willReadFrequently: true }) as
@@ -352,7 +362,7 @@ function drawSourceToAtlas(
 // One linear (non-sRGB) atlas for secondary hits. The table layout matches
 // SurfaceMaterial in surfaceHit.wgsl. Slot zero means no material override.
 const SURFACE_MATERIALS = 256;
-const SURFACE_FLOATS = 40;
+const SURFACE_FLOATS = 52;
 type SurfaceCandidate = { mat: THREE.MeshPhysicalMaterial; triWeight: number; hasUv: boolean };
 interface SurfaceAtlas {
   width: number;
@@ -397,7 +407,30 @@ function buildSurfaceAtlas(catalog: Map<THREE.Material, SurfaceCandidate>, albed
     materials.set([a?.r ?? 1, a?.g ?? 1, a?.b ?? 1, thin ? 1 : 0,
       (tint?.r ?? 1) * scale, (tint?.g ?? 1) * scale, (tint?.b ?? 1) * scale,
       glass && !thin && mat.userData.opticalGlass === true ? 8 : 0], offset);
+    if(sheetOpacity(mat)){
+      materials.set([1,1,1,1,1,1,1,0],offset);
+      if(mat.map){
+        const wrap=(mode:number)=>mode===THREE.ClampToEdgeWrapping?2:mode===THREE.MirroredRepeatWrapping?3:1;
+        materials[offset+7]=16;
+        materials.set([wrap(mat.map.wrapS),wrap(mat.map.wrapT),mat.opacity,0],offset+12);
+      }
+      continue;
+    }
     if (!hasUv) continue;
+    const source=mat.emissiveMap;
+    const layer=source?albedo.texUuidToSlot.get(source.uuid):undefined;
+    if(source && layer!==undefined && source.channel===0 && mat.emissive){
+      const basis=new THREE.Matrix3();
+      if(mat.map&&albedo.texUuidToSlot.has(mat.map.uuid)){
+        if(mat.map.matrixAutoUpdate)mat.map.updateMatrix();
+        basis.copy(mat.map.matrix);
+      }
+      if(Math.abs(basis.determinant())>1e-10){
+        const light=mat.emissive;
+        const intensity=mat.userData?.skipEmissiveNEE?Math.min(mat.emissiveIntensity,1.35):mat.emissiveIntensity;
+        materials.set([light.r*intensity,light.g*intensity,light.b*intensity,layer+1,...uvRows(source,basis.invert())],offset+40);
+      }
+    }
     const normal = mat.normalMapType === THREE.ObjectSpaceNormalMap ? null : mat.normalMap;
     const maps = [normal, mat.roughnessMap, mat.metalnessMap];
     const src = maps.find(tex => tex && getTextureSourceDims(tex));
@@ -681,12 +714,15 @@ function buildAlbedoAtlas(candidates: AtlasCandidate[], maxAtlasDim = ATLAS_MAX_
     (ctx as CanvasRenderingContext2D).imageSmoothingQuality = 'low';
   }
 
+  const direct=new Map<ShelfPlacement,Uint8Array|Uint8ClampedArray>();
   const drawnTiles: ShelfPlacement[] = [];
   for (let i = 0; i < bestPack.placements.length; i++) {
     const p = bestPack.placements[i];
     const ix = p.px + ATLAS_GUTTER_PX;
     const iy = p.py + ATLAS_GUTTER_PX;
-    if (drawSourceToAtlas(ctx, p.item.tex.image, p.item.sw, p.item.sh, ix, iy, p.tw, p.th)) {
+    const raw=straightSource(p.item.tex);
+    if(raw)direct.set(p,raw);
+    if (raw || drawSourceToAtlas(ctx, p.item.tex.image, p.item.sw, p.item.sh, ix, iy, p.tw, p.th)) {
       drawnTiles.push(p);
     }
   }
@@ -701,6 +737,9 @@ function buildAlbedoAtlas(candidates: AtlasCandidate[], maxAtlasDim = ATLAS_MAX_
   }
 
   // Clamp-copy 2-pixel gutters (all 4 edges + all 4 corners) directly on Uint32 RGBA pixels
+  for(const [p,raw] of direct){
+    writeChannels(raw,p.item.sw,p.item.sh,imgData.data,atlasWidth,p.px+ATLAS_GUTTER_PX,p.py+ATLAS_GUTTER_PX,p.tw,p.th);
+  }
   const pixels32 = new Uint32Array(imgData.data.buffer, imgData.data.byteOffset, atlasWidth * atlasHeight);
   const G = ATLAS_GUTTER_PX;
   const atlasRects = new Float32Array(MAX_ATLAS_TEXTURES * 4);
@@ -778,7 +817,14 @@ export function refitDynamicInstances(bvh: GpuSceneBvhData): void {
 
   for (let di = 0; di < dynList.length; di++) {
     const entry = dynList[di];
+
     const off = entry.slot * TLAS_INSTANCE_FLOATS;
+    if(!entry.root.visible){
+      entry.movedThisFrame=inst[off+39]>.5;
+      inst[off+39]=0;
+      continue;
+    }
+    const woke=inst[off+39]<.5;
     entry.root.updateWorldMatrix(true, false);
     const worldMat = entry.root.matrixWorld;
     const we = worldMat.elements;
@@ -800,7 +846,7 @@ export function refitDynamicInstances(bvh: GpuSceneBvhData): void {
       const d = Math.abs(we[i] - pe[i]);
       if (d > maxDiff) maxDiff = d;
     }
-    entry.movedThisFrame = maxDiff > 1e-6;
+    entry.movedThisFrame = woke || maxDiff > 1e-6;
 
     for (let i = 0; i < 16; i++) inst[off + i] = ie[i];
     for (let i = 0; i < 16; i++) inst[off + 16 + i] = we[i];
@@ -850,7 +896,10 @@ export function refitDynamicInstances(bvh: GpuSceneBvhData): void {
       const sx = Math.hypot(m0, m1, m2);
       const sy = Math.hypot(m4, m5, m6);
       const sz = Math.hypot(m8, m9, m10);
-      const maxScale = Math.max(sx, sy, sz);
+      const xy = Math.abs(m0*m4+m1*m5+m2*m6);
+      const xz = Math.abs(m0*m8+m1*m9+m2*m10);
+      const yz = Math.abs(m4*m8+m5*m9+m6*m10);
+      const maxScale = Math.sqrt(Math.max(sx*sx+xy+xz, sy*sy+xy+yz, sz*sz+xz+yz));
       const dynWRadius = Math.max(1e-4, entry.transLocalRadius * maxScale);
 
       if (!hasMergedTrans) {
@@ -933,7 +982,7 @@ export function refitDynamicInstances(bvh: GpuSceneBvhData): void {
   if (hasMergedTrans) {
     bvh.transmissiveBoundsCenter.set(mergedTx, mergedTy, mergedTz);
     bvh.transmissiveBoundsRadius = mergedTr;
-  }
+  } else { bvh.transmissiveBoundsRadius=0; }
 
   if (anyDynEmissive && bvh.emissiveCount > 0) {
     const emiData = bvh.emissiveTriData;
@@ -1000,6 +1049,23 @@ export function commitDynamicPrevMatrices(bvh: GpuSceneBvhData | null): void {
   }
 }
 
+/** Keep the static receiver builder and the instance table in agreement. */
+export function movingRoots(scene: THREE.Scene, roots?: THREE.Object3D | THREE.Object3D[] | null): THREE.Object3D[] {
+  const candidates = Array.isArray(roots) ? [...roots] : roots ? [roots] : [];
+  scene.traverseVisible(obj => {
+    if (obj.userData?.dynamicGI === true && !candidates.includes(obj)) candidates.push(obj);
+  });
+  const selected: THREE.Object3D[] = [];
+  for (const root of candidates) {
+    if (selected.length === MAX_TLAS_INSTANCES - 1) break;
+    if (!root || selected.some(parent => isDescendantOrSelf(root, parent))) continue;
+    root.updateWorldMatrix(true, true);
+    const determinant = root.matrixWorld.determinant();
+    if (Number.isFinite(determinant) && Math.abs(determinant) >= 1e-12) selected.push(root);
+  }
+  return selected;
+}
+
 export function buildGpuSceneBvh(
   scene: THREE.Scene,
   dynamicRootsOrRoot?: THREE.Object3D | THREE.Object3D[] | null,
@@ -1009,18 +1075,7 @@ export function buildGpuSceneBvh(
   const t0 = performance.now();
   scene.updateMatrixWorld(true);
 
-  // Collect up to (MAX_TLAS_INSTANCES - 1 = 15) independent dynamic roots from explicit arg + userData.dynamicGI tags
-  const candidateRoots: THREE.Object3D[] = [];
-  if (Array.isArray(dynamicRootsOrRoot)) {
-    for (const r of dynamicRootsOrRoot) if (r) candidateRoots.push(r);
-  } else if (dynamicRootsOrRoot) {
-    candidateRoots.push(dynamicRootsOrRoot);
-  }
-  scene.traverseVisible((obj) => {
-    if (obj.userData?.dynamicGI === true && !candidateRoots.includes(obj)) {
-      candidateRoots.push(obj);
-    }
-  });
+  const candidateRoots = movingRoots(scene, dynamicRootsOrRoot);
 
   interface DynBucket {
     root: THREE.Object3D;
@@ -1049,13 +1104,7 @@ export function buildGpuSceneBvh(
 
   const dynBuckets: DynBucket[] = [];
   for (const r of candidateRoots) {
-    if (dynBuckets.length >= MAX_TLAS_INSTANCES - 1) break;
-    // Skip nested child roots already covered by a parent dynamic root
-    if (dynBuckets.some((b) => isDescendantOrSelf(r, b.root))) continue;
-    r.updateWorldMatrix(true, true);
     const wm = r.matrixWorld;
-    const det = wm.determinant();
-    if (!Number.isFinite(det) || Math.abs(det) < 1e-12) continue;
     const re = wm.elements;
     const avgScale = (Math.hypot(re[0], re[1], re[2]) + Math.hypot(re[4], re[5], re[6]) + Math.hypot(re[8], re[9], re[10])) / 3.0;
     const scaleSq = avgScale > 1e-6 && Number.isFinite(avgScale) ? avgScale * avgScale : 1.0;
@@ -1093,6 +1142,7 @@ export function buildGpuSceneBvh(
   };
 
   const texCache = new TriTexCache();
+  const opacityContours=contourSetup(scene,maxTriangles,true);
 
   // Pass 1: count static & per-bucket dynamic triangles (including InstancedMesh & SkinnedMesh!) AND collect unique albedo maps
   const surfaceCatalog = new Map<THREE.Material, SurfaceCandidate>();
@@ -1117,7 +1167,7 @@ export function buildGpuSceneBvh(
     const instCount = instMesh ? Math.max(0, instMesh.count) : 1;
     if (instCount === 0) return;
 
-    const geom = mesh.geometry;
+    const contour=opacityContours.get(mesh); const geom = contour ?? mesh.geometry;
     const posAttr = geom.getAttribute('position');
     if (!posAttr) return;
     const uvAttr = geom.getAttribute('uv');
@@ -1137,8 +1187,9 @@ export function buildGpuSceneBvh(
     for (const grp of groups) {
       const rawMat = (Array.isArray(mesh.material) ? matList[grp.materialIndex ?? 0] : mesh.material) as any;
       if (!rawMat || rawMat.visible === false) continue;
-      const trans = typeof rawMat.transmission === 'number' && Number.isFinite(rawMat.transmission) ? rawMat.transmission : 0.0;
-      if (rawMat.opacity !== undefined && rawMat.opacity < 0.25 && trans <= 0.05) continue;
+      const trans = sheetOpacity(rawMat)?1-rawMat.opacity:typeof rawMat.transmission === 'number' && Number.isFinite(rawMat.transmission) ? rawMat.transmission : 0.0;
+      if(forwardAlpha(rawMat)&&!sheetOpacity(rawMat))continue;
+        if (rawMat.opacity !== undefined && rawMat.opacity < 0.25 && trans <= 0.05 && !sheetOpacity(rawMat)) continue;
 
       const end = Math.min(grp.start + grp.count, totalCount);
       const grpTris = Math.max(0, Math.floor((end - grp.start) / 3)) * instCount;
@@ -1191,6 +1242,15 @@ export function buildGpuSceneBvh(
   const staticMaxTris = Math.min(staticRawTris + 16, safeLimit + 65_536);
 
   // Build GPU Albedo Texture Atlas (up to 4096x4096 on desktop GPUs for 4x sharper reflections!)
+  // Prefer the original color textures in a full atlas.
+  for (const {mat,hasUv} of surfaceCatalog.values()) {
+    const tex=mat.emissiveMap;
+    if(!tex || !hasUv || tex.channel!==0 || !mat.emissiveIntensity || !mat.emissive ||
+       (mat.emissive.r+mat.emissive.g+mat.emissive.b)<=0 ||
+       atlasCandidateMap.has(tex.uuid) || atlasCandidateMap.size>=64)continue;
+    const dim=getTextureSourceDims(tex);
+    if(dim)atlasCandidateMap.set(tex.uuid,{tex,sw:dim.w,sh:dim.h,triWeight:0});
+  }
   const atlas = buildAlbedoAtlas(Array.from(atlasCandidateMap.values()), maxAtlasSize);
   const surfaceAtlas = buildSurfaceAtlas(surfaceCatalog, atlas, maxAtlasSize);
 
@@ -1237,11 +1297,14 @@ export function buildGpuSceneBvh(
   const boundsMax = new THREE.Vector3(-Infinity, -Infinity, -Infinity);
 
   let staticTransTriCount = 0;
+  let hasRefractor=false;
   let stMinX = Infinity, stMinY = Infinity, stMinZ = Infinity;
   let stMaxX = -Infinity, stMaxY = -Infinity, stMaxZ = -Infinity;
 
   let staticTriCount = 0;
 
+  const originalMasks:(FullMask&{root?:THREE.Object3D})[]=[];
+  let coverageBudget=32768;
   // Pass 2: extract static + multi-object dynamic geometry (InstancedMesh + SkinnedMesh + vertexColors + alphaTest!)
   scene.traverseVisible((obj) => {
     if (obj.userData?.isProxyOverlay) return;
@@ -1254,7 +1317,7 @@ export function buildGpuSceneBvh(
     const instCount = instMesh ? Math.max(0, instMesh.count) : 1;
     if (instCount === 0) return;
 
-    const geom = mesh.geometry;
+    const contour=opacityContours.get(mesh); const geom = contour ?? mesh.geometry;
     const posAttr = geom.getAttribute('position');
     if (!posAttr) return;
     const normAttr = geom.getAttribute('normal');
@@ -1305,11 +1368,12 @@ export function buildGpuSceneBvh(
         const rawMat = (Array.isArray(mesh.material) ? matList[grp.materialIndex ?? 0] : mesh.material) as any;
         if (!rawMat || rawMat.visible === false) continue;
 
-        const rawTrans = rawMat.transmission;
+        const layer=sheetOpacity(rawMat);const rawTrans = layer?(rawMat.map?1:1-rawMat.opacity):rawMat.transmission;
         const transmission =
           typeof rawTrans === 'number' && Number.isFinite(rawTrans)
             ? Math.min(1.0, Math.max(0.0, rawTrans))
             : 0.0;
+        if(forwardAlpha(rawMat)&&!sheetOpacity(rawMat))continue;
         if (rawMat.opacity !== undefined && rawMat.opacity < 0.25 && transmission <= 0.05) continue;
 
         if (rawMat.color) col.copy(rawMat.color);
@@ -1329,7 +1393,7 @@ export function buildGpuSceneBvh(
         const met = typeof rawMat.metalness === 'number' && Number.isFinite(rawMat.metalness) ? Math.min(1.0, Math.max(0.0, rawMat.metalness)) : 0.0;
         const map: THREE.Texture | null = rawMat.map ?? null;
         const emiMap: THREE.Texture | null = rawMat.emissiveMap ?? null;
-        const rghMap: THREE.Texture | null = rawMat.roughnessMap ?? null;
+        const rghMap: THREE.Texture | null = layer?null:(rawMat.roughnessMap ?? null);
         const metMap: THREE.Texture | null = rawMat.metalnessMap ?? null;
         const useVertexColors = Boolean(rawMat.vertexColors && colorAttr);
         const alphaCutoff =
@@ -1341,7 +1405,7 @@ export function buildGpuSceneBvh(
         const checkAlphaCutout = alphaCutoff > 0.0 && map !== null && uvAttr !== undefined;
 
         const isTransmissive = transmission > 0.05;
-        const rawIor = rawMat.ior;
+        const rawIor = layer?1:rawMat.ior;
         const ior =
           typeof rawIor === 'number' && Number.isFinite(rawIor) && rawIor > 0
             ? Math.min(4.0, Math.max(1.0, rawIor))
@@ -1416,6 +1480,39 @@ export function buildGpuSceneBvh(
         const hasSurfaceMaps = rawMat.normalMap || rghMap || metMap;
         const materialId = uvAttr || isTransmissive || !hasSurfaceMaps ? (rawMat.userData.__bvhMaterialId ?? 0) : 0;
         const surfaceId = mesh.userData.__bvhObjectId * 256 + materialId;
+        if(contour && checkAlphaCutout && materialId && atlasIdx>=0){
+          const geo=mesh.geometry, idx=geo.index, p=geo.attributes.position, u=geo.attributes.uv, n=geo.attributes.normal;
+          const count=(idx?.count??p.count)/3;
+          if(u && count>0 && Number.isInteger(count) && count<=coverageBudget){
+            const geom=new Float32Array(count*12), shade=new Float32Array(count*24);
+            const coord=(k:number)=>idx?idx.getX(k):k;
+            for(let j=0;j<count;j++){
+              const ia=coord(j*3),ib=coord(j*3+1),ic=coord(j*3+2);
+              vA.fromBufferAttribute(p,ia).applyMatrix4(triMat);
+              vB.fromBufferAttribute(p,ib).applyMatrix4(triMat);
+              vC.fromBufferAttribute(p,ic).applyMatrix4(triMat);
+              e1.subVectors(vB,vA); e2.subVectors(vC,vA);
+              nrm.crossVectors(e1,e2).normalize();
+              const base=j*24;
+              vA.toArray(geom,12*j); e1.toArray(geom,12*j+4);e2.toArray(geom,12*j+8);
+              nrm.toArray(shade,base);
+              shade[base+3]=rgh;
+              for(let k=0;k<3;k++){
+                const ix=coord(3*j+k),x=u.getX(ix),y=u.getY(ix);
+                shade[base+12+2*k]=um0*x+um3*y+um6;
+                shade[base+13+2*k]=um1*x+um4*y+um7;
+                if(n){
+                  vN0.fromBufferAttribute(n,ix).applyNormalMatrix(normMat3);
+                  shade[base+20+k]=encodeOctNormalToF32(vN0.x,vN0.y,vN0.z);
+                }
+              }
+              shade[base+18]=atlasIdx; shade[base+19]=flipYFlag?1:-1;
+              shade[base+23]=n?surfaceId:-surfaceId;
+            }
+            originalMasks.push({g:geom,s:shade,root:dynBucket?.root,slot:0,count});
+            coverageBudget-=count;
+          }
+        }
         const needTangent = !!(uvAttr && rawMat.normalMap && surfaceAtlas.materials[materialId * SURFACE_FLOATS + 10] > 0);
         const needRghSample = Boolean(uvAttr && rghMap);
         const needMetSample = Boolean(uvAttr && metMap);
@@ -1556,7 +1653,7 @@ export function buildGpuSceneBvh(
             }
           }
 
-          if (checkAlphaCutout) {
+          if (checkAlphaCutout && !contour) {
             const cuA = (u0 + u1 + u2) * (1 / 3);
             const cvA = (v0uv + v1uv + v2uv) * (1 / 3);
             const maxAlpha = Math.max(
@@ -1581,7 +1678,7 @@ export function buildGpuSceneBvh(
           }
 
           let er = emi.r, eg = emi.g, eb = emi.b;
-          let triRgh = rgh;
+          let triRgh = layer?0:rgh;
           let triMet = met;
           if (needFallbackMapSample || needEmiMapSample || needRghSample || needMetSample) {
             const cu = (u0 + u1 + u2) * (1 / 3);
@@ -1666,6 +1763,7 @@ export function buildGpuSceneBvh(
 
             if (isTransmissive) {
               b.transTriCount++;
+              if(!layer)hasRefractor=true;
               if (mnX < b.tMinX) b.tMinX = mnX;
               if (mnY < b.tMinY) b.tMinY = mnY;
               if (mnZ < b.tMinZ) b.tMinZ = mnZ;
@@ -1684,6 +1782,7 @@ export function buildGpuSceneBvh(
 
             if (isTransmissive) {
               staticTransTriCount++;
+              if(!layer)hasRefractor=true;
               if (mnX < stMinX) stMinX = mnX;
               if (mnY < stMinY) stMinY = mnY;
               if (mnZ < stMinZ) stMinZ = mnZ;
@@ -1751,7 +1850,7 @@ export function buildGpuSceneBvh(
       atlasRects: atlas.atlasRects,
       atlasTexCount: atlas.atlasTexCount,
       surfaceAtlas,
-      transmissiveTriCount: 0,
+      transmissiveTriCount: 0, hasRefractor:false,
       transmissiveBoundsCenter: new THREE.Vector3(0, 0, 0),
       transmissiveBoundsRadius: 0,
       instanceCount: 1,
@@ -1848,7 +1947,7 @@ export function buildGpuSceneBvh(
     const btCount = new Int32Array(maxBinNodes);  // subtree triangle count (tie-breaker for collapse)
     let btNodeCount = 0;
 
-    function buildBinNode(start: number, count: number): number {
+    function buildBinNode(start: number, count: number, preserve = false): number {
       const bIdx = btNodeCount++;
 
       // Compute node tight AABB and centroid AABB
@@ -1879,14 +1978,22 @@ export function buildGpuSceneBvh(
       btCount[bIdx] = count;
 
       // L2-cache-optimal leaf size (<= 4 tris)
-      if (count <= 4) {
+      if (count <= 2) {
         btLeft[bIdx] = -1;
         btRight[bIdx] = -1;
         btMeta[bIdx] = (((count & 0xff) << 24) | ((triBaseOffset + start) & 0x00ffffff)) >>> 0;
         return bIdx;
       }
 
-      // Binned SAH across all 3 axes
+
+      if(preserve || count<=4){
+        const left = Math.floor(count/2);
+        btLeft[bIdx] = buildBinNode(start,left,true);
+        btRight[bIdx] = buildBinNode(start+left,count-left,true);
+        btMeta[bIdx]=0;
+        return bIdx;
+      }
+// Binned SAH across all 3 axes
       let bestAxis = -1;
       let bestSplitPos = 0;
       let bestCost = count * surfaceArea(bMinX, bMinY, bMinZ, bMaxX, bMaxY, bMaxZ);
@@ -1982,13 +2089,15 @@ export function buildGpuSceneBvh(
       }
 
       if (mid <= start || mid >= start + count) {
-        // Fallback median split when count > 8 so leaves never blow up (and always <= 8 <= 255)
-        if (count <= 8) {
-          btLeft[bIdx] = -1;
-          btRight[bIdx] = -1;
-          btMeta[bIdx] = (((count & 0xff) << 24) | ((triBaseOffset + start) & 0x00ffffff)) >>> 0;
-          return bIdx;
-        }
+
+      if(count<=8){
+        const left = Math.floor(count/2);
+        btLeft[bIdx] = buildBinNode(start,left,true);
+        btRight[bIdx] = buildBinNode(start+left,count-left,true);
+        btMeta[bIdx]=0;
+        return bIdx;
+      }
+
         mid = start + (count >> 1);
       }
 
@@ -2038,6 +2147,7 @@ export function buildGpuSceneBvh(
         nodesF32[no + 12 + s] = btMaxX[ci];
         nodesF32[no + 16 + s] = btMaxY[ci];
         nodesF32[no + 20 + s] = btMaxZ[ci];
+        if ((childMeta >>> 24) > 2) throw new Error("Invalid paired BVH leaf");
         nodesU32[no + 24 + s] = childMeta;
       }
       for (let s = nChildren; s < 4; s++) {
@@ -2192,6 +2302,10 @@ export function buildGpuSceneBvh(
     const tcy = hasTrans ? (b.tMinY + b.tMaxY) * 0.5 : 0;
     const tcz = hasTrans ? (b.tMinZ + b.tMaxZ) * 0.5 : 0;
     let transMaxDistSq = 0;
+    const rx=Math.max(.00001,b.tMaxX-tcx);
+    const ry=Math.max(.00001,b.tMaxY-tcy);
+    const rz=Math.max(.00001,b.tMaxZ-tcz);
+    let ellipsoidSq=0;
 
     for (let j = 0; j < b.triCount; j++) {
       const src = perm[j];
@@ -2215,12 +2329,15 @@ export function buildGpuSceneBvh(
         const dx0 = g0 - tcx, dy0 = g1 - tcy, dz0 = g2 - tcz;
         const d0 = dx0 * dx0 + dy0 * dy0 + dz0 * dz0;
         if (d0 > transMaxDistSq) transMaxDistSq = d0;
+        ellipsoidSq=Math.max(ellipsoidSq,(dx0/rx)**2+(dy0/ry)**2+(dz0/rz)**2);
         const dx1 = g0 + g4 - tcx, dy1 = g1 + g5 - tcy, dz1 = g2 + g6 - tcz;
         const d1 = dx1 * dx1 + dy1 * dy1 + dz1 * dz1;
         if (d1 > transMaxDistSq) transMaxDistSq = d1;
+        ellipsoidSq=Math.max(ellipsoidSq,(dx1/rx)**2+(dy1/ry)**2+(dz1/rz)**2);
         const dx2 = g0 + g8 - tcx, dy2 = g1 + g9 - tcy, dz2 = g2 + g10 - tcz;
         const d2 = dx2 * dx2 + dy2 * dy2 + dz2 * dz2;
         if (d2 > transMaxDistSq) transMaxDistSq = d2;
+        ellipsoidSq=Math.max(ellipsoidSq,(dx2/rx)**2+(dy2/ry)**2+(dz2/rz)**2);
       }
 
       const emiLum = 0.2126 * er + 0.7152 * eg + 0.0722 * eb;
@@ -2255,6 +2372,7 @@ export function buildGpuSceneBvh(
       localBoundsMax: b.localMax,
       hasTransmissive: hasTrans,
       transLocalCenter: new THREE.Vector3(tcx, tcy, tcz),
+      photonAxes: hasTrans ? [rx,ry,rz].map(v=>v*Math.sqrt(ellipsoidSq)*1.00001) : null,
       transLocalRadius: hasTrans ? Math.max(1e-4, Math.sqrt(transMaxDistSq)) : 0,
       emissiveCount: 0,
       emissiveMap: new Uint32Array(0),
@@ -2348,9 +2466,13 @@ export function buildGpuSceneBvh(
   instanceUniformData[38] = staticTriCount > 0 ? staticRootBounds.maxZ : 1e7;
   instanceUniformData[39] = staticTriCount > 0 ? 1.0 : 0.0;
 
+  const coverageMasks=originalMasks.flatMap(({root,...m})=>{
+    const slot=root?dynamicInstances.find(entry=>entry.root===root)?.slot:0;
+    return slot===undefined?[]:[{...m,slot}];
+  });
   const firstDyn = dynamicInstances[0] ?? null;
   const bvhData: GpuSceneBvhData = {
-    nodeCount,
+    coverageMasks, nodeCount,
     triCount,
     emissiveCount,
     emissiveTotalPower: totalEmissivePower,
@@ -2367,7 +2489,7 @@ export function buildGpuSceneBvh(
     atlasRects: atlas.atlasRects,
     atlasTexCount: atlas.atlasTexCount,
     surfaceAtlas,
-    transmissiveTriCount: staticTransTriCount + totalDynTransCount,
+    transmissiveTriCount: staticTransTriCount + totalDynTransCount, hasRefractor,
     transmissiveBoundsCenter: staticTransCenter.clone(),
     transmissiveBoundsRadius: staticTransRadius,
     instanceCount: 1 + dynamicInstances.length,
@@ -2506,4 +2628,226 @@ export function buildGaussianHashGrid(hierarchy: GaussianProxyHierarchy): Gaussi
     indices,
     buildMs: performance.now() - t0,
   };
+}
+
+interface ContourPoint { x:number; y:number; a:number; b:number }
+function clipMask(geom:THREE.BufferGeometry,texture:THREE.Texture,cut:number,pixels:ImageData,limit:number){
+ const {data,width:w,height:h}=pixels
+ const uv=geom.attributes.uv
+ const idx=geom.index
+ const faces=(idx?.count??uv.count)/3
+ if(!Number.isInteger(faces)||faces===0||faces>24000)return
+ const stride=w+1
+ const integral=new Uint32Array(stride*(h+1))
+ for(let y=0;y<h;y++){
+   let line=0
+   for(let x=0;x<w;x++){
+     line+=Number(data[(x+y*w)*4+3]>=255*cut)
+     integral[(y+1)*stride+x+1]=integral[y*stride+x+1]+line
+   }
+ }
+ const filled=integral[integral.length-1]
+ if(filled===w*h)return
+ const sample=(x:number,y:number)=>{
+   const i=Math.max(0,Math.min(w-1,x)),j=Math.max(0,Math.min(h-1,y))
+   return data[(i+j*w)*4+3]/255
+ }
+ const mix=(a:number,b:number,t:number)=>a+(b-a)*t
+ const test=(point:ContourPoint)=>{
+   const x=Math.floor(point.x),y=Math.floor(point.y)
+   return mix(mix(sample(x,y),sample(x+1,y),point.x-x),
+              mix(sample(x,y+1),sample(x+1,y+1),point.x-x),point.y-y)-cut
+ }
+ const attrs=Object.entries(geom.attributes)
+ const matrix=texture.matrix.elements
+ const point=(index:number,a:number,b:number)=>{
+   const u=uv.getX(index),v=uv.getY(index)
+   const x=matrix[0]*u+matrix[3]*v+matrix[6]
+   const y=matrix[1]*u+matrix[4]*v+matrix[7]
+   return {x:x*w-.5,y:(texture.flipY?1-y:y)*h-.5,a,b}
+ }
+ const between=(a:ContourPoint,b:ContourPoint,t:number)=>({x:mix(a.x,b.x,t),y:mix(a.y,b.y,t),a:mix(a.a,b.a,t),b:mix(a.b,b.b,t)})
+ const sq=(a:ContourPoint,b:ContourPoint)=>(a.x-b.x)**2+(a.y-b.y)**2
+ const source=(i:number)=>idx?idx.getX(i):i
+ // Cap both work and output. A material that exceeds either budget keeps
+ // the original BLAS. No mesh is emitted partially on overflow.
+ const result=attrs.map(([,attr])=>new Float32Array(3*attr.itemSize*limit))
+ let count=0,visits=0,face=0,overflow=false
+ function emit(a:ContourPoint,b:ContourPoint,c:ContourPoint){
+   const det=(b.a-a.a)*(c.b-a.b)-(c.a-a.a)*(b.b-a.b)
+   if(Math.abs(det)<1.e-10)return
+   if(count>=limit){overflow=true;return}
+   const i=source(face),j=source(face+1),k=source(face+2)
+   for(let z=0;z<attrs.length;z++){
+     const attr=attrs[z][1],out=result[z],n=attr.itemSize
+     const start=count*3*n
+     for(let lane=0;lane<n;lane++){
+       const x=attr.getComponent(i,lane),y=attr.getComponent(j,lane)-x,v=attr.getComponent(k,lane)-x
+       out[start+lane]=x+y*a.a+v*a.b
+       out[start+lane+n]=x+y*b.a+v*b.b
+       out[start+lane+2*n]=x+y*c.a+v*c.b
+     }
+   }
+   count++
+ }
+ function trace(a:ContourPoint,b:ContourPoint,c:ContourPoint,depth:number){
+    if(overflow)return
+    if(++visits>8*limit){overflow=true;return}
+    const minX=Math.max(0,Math.floor(Math.min(a.x,b.x,c.x)))
+    const maxX=Math.min(w,Math.ceil(Math.max(a.x,b.x,c.x))+1)
+    const minY=Math.max(0,Math.floor(Math.min(a.y,b.y,c.y)))
+    const maxY=Math.min(h,Math.ceil(Math.max(a.y,b.y,c.y))+1)
+    const occupied=integral[maxY*stride+maxX]-integral[minY*stride+maxX]-integral[maxY*stride+minX]+integral[minY*stride+minX]
+    if(occupied===0)return
+    if(occupied===(maxX-minX)*(maxY-minY)){emit(a,b,c);return}
+    const ab=sq(a,b),bc=sq(b,c),ca=sq(c,a)
+    if(depth<22&&Math.max(ab,bc,ca)>2.01){
+      let u=a,v=b,t=c
+      if(bc>ab&&bc>=ca){u=b;v=c;t=a}
+      else if(ca>ab&&ca>bc){u=c;v=a;t=b}
+      const half=between(u,v,.5)
+      trace(u,half,t,depth+1)
+      trace(half,v,t,depth+1)
+      return
+    }
+    // Linear alpha across the final subtriangle. Clip the edges in
+    // barycentric coordinates to preserve winding, UVs and all normals.
+    let prev=c,s=test(c)
+    const poly=[]
+    for(const p of [a,b,c]){
+      const q=test(p)
+      if((s>=0)!==(q>=0))poly.push(between(prev,p,s/(s-q)))
+      if(q>=0)poly.push(p)
+      prev=p;s=q
+    }
+    if(poly.length>=3)emit(poly[0],poly[1],poly[2])
+    if(poly.length===4)emit(poly[0],poly[2],poly[3])
+ }
+ for(face=0;face<3*faces;face+=3){
+   const a=point(source(face),0,0),b=point(source(face+1),1,0),c=point(source(face+2),0,1)
+   for(const t of [a,b,c]){
+     if(!(t.x>=-.501&&t.y>=-.501&&t.x<w-.499&&t.y<h-.499))return
+   }
+   trace(a,b,c,0)
+   if(overflow)return
+ }
+ if(!count)return
+ const out=new THREE.BufferGeometry()
+ for(let z=0;z<attrs.length;z++){
+   const [key,attr]=attrs[z]
+   out.setAttribute(key,new THREE.BufferAttribute(result[z].slice(0,count*3*attr.itemSize),attr.itemSize))
+ }
+ return out
+}
+function contourSetup(scene:THREE.Object3D,maxTriangles:number,coarse=false){
+ const read=create2DCanvas,size=getTextureSourceDims,draw=drawSourceToAtlas
+ const selected=new WeakMap<THREE.Object3D,THREE.BufferGeometry>()
+ const images=new WeakMap<THREE.Texture,ImageData|null>()
+ type MaskedMesh=THREE.Mesh<THREE.BufferGeometry,THREE.MeshStandardMaterial & {map:THREE.Texture}>
+ const candidates:MaskedMesh[]=[]
+ let total=0
+ scene.traverseVisible(obj=>{
+    if(!(obj instanceof THREE.Mesh)||!obj.geometry||obj.userData?.skipBvh||obj.userData?.isProxyOverlay)return
+    const g=obj.geometry,m=obj.material
+    total+=Math.ceil((g.index?.count??g.attributes.position?.count??0)/3)*(obj instanceof THREE.InstancedMesh?obj.count:1)
+    if(!m||Array.isArray(m)||!m.visible||!(m.alphaTest>0)||!m.map||m.alphaMap||!(m.opacity>0)||m.alphaHash||
+       m.map.channel!==0||m.map.isVideoTexture||!g.attributes.uv||obj instanceof THREE.SkinnedMesh||
+       obj instanceof THREE.InstancedMesh||obj.morphTargetInfluences?.length||g.groups?.length||
+       g.drawRange.start!==0||Number.isFinite(g.drawRange.count)||m.vertexColors&&g.attributes.color?.itemSize===4)return
+    if(Object.keys(g.attributes).some(k=>!['position','normal','tangent','uv','uv1','color'].includes(k)))return
+    candidates.push(obj as MaskedMesh)
+ })
+ let budget=Math.min(32768,Math.max(0,Math.max(32768,maxTriangles|0)-total))
+ let work=24
+ for(const mesh of candidates){
+    if(budget<32||--work<0)break
+    const g=mesh.geometry,m=mesh.material,t=m.map
+    const n=(g.index?.count??g.attributes.position.count)/3
+    if(n>24000)continue
+    if(t.matrixAutoUpdate)t.updateMatrix()
+    if(coarse){
+      if(m.transparent||('isDataTexture' in t&&(t.type!==THREE.UnsignedByteType||t.format!==THREE.RGBAFormat))||'isCompressedTexture' in t||!Number.isInteger(n)||!n)continue
+      const d=size(t)
+      if(!d)continue
+      // Four existing alpha probes per triangle. Only build a proxy when
+      // they undersample the filtered mask, in transformed texel space.
+      const v=g.attributes.uv,mat=t.matrix.elements
+      const scale=Math.abs(mat[0]*mat[4]-mat[1]*mat[3])*Math.min(128,d.w)*Math.min(128,d.h)
+      const index=(i:number)=>g.index?g.index.getX(i):i
+      let area=0
+      for(let i=0;i<3*n;i+=3){
+        const a=index(i),b=index(i+1),c=index(i+2)
+        const u=v.getX(a),y=v.getY(a)
+        area+=Math.abs((v.getX(b)-u)*(v.getY(c)-y)-(v.getY(b)-y)*(v.getX(c)-u))
+      }
+      if(!(area*.5*scale>4*n))continue
+    }
+    let pixels=images.get(t)
+    if(pixels===undefined){
+      pixels=null
+      const dim=size(t)
+      if(dim){
+        const w=Math.min(dim.w,128),h=Math.min(dim.h,128)
+        const ctx=read(w,h)?.getContext('2d',{willReadFrequently:true}) as CanvasRenderingContext2D|OffscreenCanvasRenderingContext2D|null
+        if(ctx&&draw(ctx,t.image,dim.w,dim.h,0,0,w,h)){
+          try{pixels=ctx.getImageData(0,0,w,h)}catch{}
+        }
+      }
+      images.set(t,pixels)
+    }
+    if(!pixels)continue
+    const output=clipMask(g,t,m.alphaTest/m.opacity,pixels,Math.min(n+budget,24000))
+    if(!output)continue
+    selected.set(mesh,output)
+    budget-=Math.max(0,output.attributes.position.count/3-n)
+ }
+ return selected
+}
+
+function sheetOpacity(m:any){
+   return forwardAlpha(m)&&(!m.map||m.map.channel===0)&&!m.alphaMap&&!m.vertexColors&&m.opacity>0&&(!!m.map||m.opacity<1);
+ }
+ function forwardAlpha(m:any){
+  return !!(m && m.transparent && !m.depthWrite && m.blending===THREE.NormalBlending &&
+    !m.alphaHash && !(m.alphaTest>0) && !(m.transmission>0) && !m.transmissionNode &&
+    (m.isMeshStandardMaterial || m.isMeshBasicMaterial));
+}
+
+function straightSource(tex:THREE.Texture){
+ const image=tex?.image as {width:number,height:number,data?:unknown}|undefined
+ const d=image?.data
+ if(!d||tex.premultiplyAlpha||!(d instanceof Uint8Array||d instanceof Uint8ClampedArray))return
+ const {width:w,height:h}=image!
+ if(!Number.isInteger(w)||!Number.isInteger(h)||w<1||h<1||d.length!==w*h*4)return
+ for(let i=3;i<d.length;i+=4)if(d[i]!==255)return d
+}
+function writeChannels(raw:Uint8Array|Uint8ClampedArray,sw:number,sh:number,dst:Uint8ClampedArray,stride:number,x0:number,y0:number,w:number,h:number){
+ if(sw===w&&sh===h){
+   for(let y=0;y<h;y++)dst.set(raw.subarray(4*y*w,4*(y+1)*w),4*((y+y0)*stride+x0))
+   return
+ }
+ // Integrate the exact rectangular source footprint directly into the
+ // destination. Bounded by the source image, with no large intermediates.
+ const sx=sw/w,sy=sh/h,norm=1/(sx*sy)
+ for(let y=0;y<h;y++){
+   const top=y*sy,bottom=Math.min(sh,(y+1)*sy)
+   for(let x=0;x<w;x++){
+     const left=x*sx,right=Math.min(sw,(x+1)*sx)
+     let red=0,green=0,blue=0,alpha=0
+     for(let j=Math.floor(top);j<bottom;j++){
+       const wy=Math.min(bottom,j+1)-Math.max(top,j)
+       for(let i=Math.floor(left);i<right;i++){
+         const p=(j*sw+i)*4
+         const weight=wy*(Math.min(right,i+1)-Math.max(left,i))
+         red+=weight*raw[p]
+         green+=weight*raw[p+1]
+         blue+=weight*raw[p+2]
+         alpha+=weight*raw[p+3]
+       }
+     }
+     const k=4*((y+y0)*stride+x+x0)
+     dst[k]=Math.round(red*norm);dst[k+1]=Math.round(green*norm)
+     dst[k+2]=Math.round(blue*norm);dst[k+3]=Math.round(alpha*norm)
+   }
+ }
 }

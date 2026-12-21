@@ -1,3 +1,272 @@
+
+@group(0) @binding(28) var<storage,read_write> haloBits:array<u32>;
+var<workgroup> haloMask:array<atomic<u32>,2>;
+fn haloCheck(q:vec2i,p:vec3f,n:vec3f)->bool{
+  let m=textureLoad(geomNormTex,q,0).xyz;
+  let v=textureLoad(worldPosTex,q,0).xyz-p;
+  return dot(n,m)<.92 || max(abs(dot(v,n)),abs(dot(v,m)))>.016;
+}
+fn haloBuild(g:vec2u){
+  let p=vec2i(g);
+  let n=textureLoad(geomNormTex,p,0).xyz;
+  let w=textureLoad(worldPosTex,p,0).xyz;
+  let lane=(g.y&7u)*8u+(g.x&7u);
+  let border=haloCheck(p-vec2i(1,0),w,n)||haloCheck(p-vec2i(0,1),w,n);
+  if(border && min(g.x,g.y)>0u){
+     atomicOr(&haloMask[lane>>5u],1u<<(lane&31u));
+  }
+  workgroupBarrier();
+  if(lane<2u){
+    let tile=(g.y>>3u)*((u32(params.dims.x)+7u)>>3u)+(g.x>>3u);
+    haloBits[tile*2u+lane]=atomicLoad(&haloMask[lane]);
+  }
+}
+
+// Diffuse irradiance from the visible part of a finite spherical source.
+// The unoccluded cap integrates to n.l for unit flux when wholly above
+// the horizon. In the crossing region its projection consists of a unit
+// circle segment and a segment of the projected elliptical cap rim.
+fn diskTail(s:f32)->f32 {
+  // asin(s) - s sqrt(1-s^2), without cancellation for small angular radii.
+  let q=s*s;
+  if(q<.12){return s*q*(.666666667+q*(.2+q*(.107142857+q*(.069444444+q*.049715909))));}
+  return asin(s)-s*sqrt(max(0.,1.-q));
+}
+fn capDiffuse(c:f32, slope:f32, vis:vec3f, solar:bool)->vec3f{
+  if(slope<.0001 || abs(c)>=slope){return vis*max(c,0.);}
+  let r=min(.9999,select(slope,slope*inverseSqrt(1.+slope*slope),solar));
+  let r2=r*r;
+  let plane=max(1.e-7,1.-c*c);
+  let b=sqrt(clamp((r2-c*c)/plane,0.,1.));
+  let x=min(1.,abs(c)*sqrt(max(0.,(1.-r2)/(plane*r2))));
+  let term=max(0.,diskTail(b)/r2-abs(c)*(acos(x)-x*sqrt(max(0.,1.-x*x))));
+  let projected=max(0.,c)+term*INV_PI;
+  // Shadow samples cover a disk in the light's tangent plane and already
+  // count below-horizon directions as blocked. Remove that fraction once.
+  let f=clamp(c*inverseSqrt(plane)/slope,-1.,1.);
+  let fraction=(acos(-f)+f*sqrt(max(0.,1.-f*f)))*INV_PI;
+  return projected*min(vec3f(1.),vis/max(fraction,1.e-5));
+}
+
+
+var<private> pylonCoverage:f32;
+fn aperture(c:vec2i,p:vec3f,n:vec3f,r2:f32,albedo:vec3f)->f32{
+    let scale2=r2/f32(params.dims.y*params.dims.y);
+    let range=vec2i(textureDimensions(worldPosTex))-1;
+    var closing=0.;
+    var color=0.;
+    for(var j=0;j<4;j++){
+      let q=c+vec2i(select(1,0,j%2==1),j%2)*select(-1,1,j>=2);
+      let m=textureLoad(worldNormTex,q,0).xyz;
+      let facing=-dot(m,n);
+      if(facing<.18 || any(q<vec2i(0))||any(q>range)){continue;}
+      let wp=textureLoad(worldPosTex,q,0);
+      let d=wp.xyz-p;
+      let dist2=dot(d,d);
+      let h=dot(d,n)*inverseSqrt(max(1.e-11,dist2));
+      let gate=smoothstep(.18,.58,facing)*smoothstep(0.,.32,h)*(1.-smoothstep(9.,64.,dist2/scale2));
+      let viewFactor=.5*(1.+min(facing,1.));
+      let facingTap=-dot(m,d)*inverseSqrt(max(1.e-11,dist2));
+      let overlap=1.-smoothstep(-.14,.41,facingTap);
+      let score=gate*viewFactor*overlap;
+      if(wp.w>.5 && score>closing){
+        let paint=textureLoad(albedoMetTex,q,0);
+        color=saturate(luma(paint.rgb)*(1.-paint.w));
+        closing=score;
+      }
+    }
+    // Escape fraction of the local diffuse field including repeated
+    // bounces between two opposing facets. Leave direct lighting alone.
+    let f=closing;
+    let retained=(1.-f)*(1.+f*color)/max(.025,1.-f*f*color*saturate(luma(albedo)));
+    return 1.-saturate(retained);
+}
+
+// Integer bits in position.w are visibility flags. Its exact 1/32
+// fraction stores the rigid slot. Normal.w also distinguishes motion
+// and material history. Don't turn a moving silhouette into a fixed join.
+fn jointOwner(a:f32,b:f32,first:f32,second:f32)->bool{
+  return fract(a)==fract(b) && first>=0. && first==second;
+}
+
+// gap points from the shaded sample to the other face. At the intersection,
+// their tangent equations vanish simultaneously. Under perspective the
+// fraction of the projected segment on the first side is b/(a+b), where
+// a and b include both plane distances and clip-space w for each ray.
+fn jointSupport(n:vec3f,m:vec3f,gap:vec3f,eye:vec3f,forward:vec3f,stride:f32,weight:f32)->f32{
+  let bend=1.-dot(n,m);
+  if(weight<=0. || bend<=.3 || bend>=1.8){return 0.;}
+  let h=dot(n,gap);
+  let k=-dot(m,gap);
+  let facing=dot(m,eye-gap);
+  let over=dot(n,eye);
+  let z0=-dot(eye,forward);
+  let z1=dot(gap-eye,forward);
+  if(min(min(over,facing),min(z0,z1))<=0. || h<=0.){return 0.;}
+  let a=h*facing*z0;
+  let b=k*over*z1;
+  if(a+b<=0.){return 0.;}
+  let px=stride*b/(a+b);
+  let near=smoothstep(-.45,.02,px)*(1.-smoothstep(0.,1.08,px));
+  let aligned=smoothstep(.3,.85,bend)*(1.-smoothstep(1.2,1.8,bend));
+  return weight*aligned*near;
+}
+fn jointGain(estimate:f32,contact:f32,cosine:f32)->f32{
+  // The diffuse prior is deliberately weak at grazing angles. A small
+  // normal error there produces a large shift of the projected join.
+  let trust=contact*smoothstep(.08,.46,cosine);
+  // Restrain heavy occlusion at the join. Applying a fixed loss to a
+  // previously bright sample can create a new dark rim. Limit the added
+  // loss to 0.032 before weighting, even when the prior predicts a gain.
+  return estimate+.72*trust*max(-.032,-.155-estimate);
+}
+fn reachCorrection(c:vec2i,p:vec3f,owner:f32,diff:vec3f,total:vec3f,ambientField:vec3f,albedo:vec3f)->f32{
+ let basePlane=textureLoad(geomNormTex,c,0);let N=basePlane.xyz;
+ let V=params.cameraPos.xyz-p;
+ let r2=max(.00001,dot(V,V));
+ let cosine=dot(N,V)*inverseSqrt(r2);
+ if(cosine<=.02 || dot(N,N)<.5){return 0.;}
+ let hi=vec2i(textureDimensions(worldPosTex))-1;
+ let offsets=array<vec2i,8>(vec2i(3,0),vec2i(-3,0),vec2i(0,3),vec2i(0,-3),vec2i(5,5),vec2i(-5,5),vec2i(-5,-5),vec2i(5,-5));
+ var mean=vec4f(0.);
+ var peak=vec3f(0.);
+ var other=vec3f(0.);
+  var incoming=vec4f(0.);
+  var inner=vec4f(0.);
+  var totalW=0.;
+  let Y=vec3f(.2126,.7152,.0722);
+  let mu=dot(ambientField,Y);
+  let divisor=max(1,i32(params.cfg.x));
+ var pairs=0u;var closestPlane=0.;
+  let projectionAxis=vec3f(params.curViewProj[0].w,params.curViewProj[1].w,params.curViewProj[2].w);
+  var seam=0.;
+ for(var i=0;i<8;i++){
+   let q=clamp(c+offsets[i],vec2i(0),hi);
+   let w=textureLoad(worldPosTex,q,0);
+   let nextPlane=textureLoad(geomNormTex,q,0);let m=nextPlane.xyz;
+   let delta=w.xyz-p;
+   let d=dot(delta,delta);
+   let axis=delta*inverseSqrt(max(1.e-8,d));
+   let cover=max(0.,1.-d/(.0064*r2));
+   let turn=clamp(1.-dot(N,m),0.,2.);
+   let h=max(0.,dot(N,axis)-.055);
+   let g=max(0.,-dot(m,axis)-.055);
+   let valid=select(0.,min(1.,turn*2.)*cover,w.w>.5 && dot(m,m)>.5);
+   let pair=vec3f(h,g,h*g)*valid;
+   mean+=vec4f(pair,valid);
+    if(jointOwner(owner,w.w,basePlane.w,nextPlane.w)){seam=max(seam,jointSupport(N,m,delta,V,projectionAxis,select(3.,5.,i>=4),valid));}
+   peak=max(peak,pair);
+   other+=pair.x*vec3f(select(0.,1.,i<4),turn,cover);
+    // A change in visibility removes part of the incoming hemisphere.
+    // Estimate how much outgoing light replaces it on a facing neighbor.
+    // This value only conditions the residual estimate. It is never added
+    // directly to the energy already accounted for by the traced paths.
+
+    if(pair.x>0.0001 && pair.y>0.0001){
+      pairs|=1u<<u32(i);
+      let farN=max(0.,dot(N,V-delta));
+      let nearM=max(0.,dot(m,V-delta));
+      let h0=max(0.,dot(N,delta));
+      let g0=max(0.,-dot(m,delta));
+      let a=g0*farN;
+      let b=h0*nearM;
+      let crossing=a/max(1.e-10,a+b);
+      let projected=select(3.,5.,i>=4)*crossing;
+      closestPlane=max(closestPlane,1.-smoothstep(.76,5.,projected));
+    }
+ }
+
+ if(mean.w>.12){pylonCoverage=aperture(c,p,textureLoad(worldNormTex,c,0).xyz,r2,albedo);}
+ if(mean.x<=0. && peak.z<=0.){return 0.;}
+ while(pairs!=0u){
+   let i=i32(firstTrailingBit(pairs));
+   pairs=pairs&(pairs-1u);
+   let q=clamp(c+offsets[i],vec2i(0),hi);
+   let w=textureLoad(worldPosTex,q,0);
+   let m=textureLoad(geomNormTex,q,0).xyz;
+   let delta=w.xyz-p;
+   let d=dot(delta,delta);
+   let axis=delta*inverseSqrt(max(1.e-8,d));
+   let cover=max(0.,1.-d/(.0064*r2));
+   let turn=clamp(1.-dot(N,m),0.,2.);
+   let h=max(0.,dot(N,axis)-.055);
+   let g=max(0.,-dot(m,axis)-.055);
+   let valid=select(0.,min(1.,turn*2.)*cover,w.w>.5 && dot(m,m)>.5);
+   let pair=vec3f(h,g,h*g)*valid;
+    {
+      let cell=min((q+vec2i(divisor/2))/divisor,vec2i(params.dims.zw)-1);
+      let lambert=textureLoad(albedoMetTex,q,0);
+      let bounce=max(vec3f(0.),textureLoad(indirectTex,cell,0).xyz);
+      let irradiance=textureLoad(directTex,cell,0).xyz;
+      var localLight=vec3f(0.);
+      for(var li=0u;li<min(2u,params.cfg2.x);li++){
+        let lamp=params.lights[li];
+        let spot=lamp.posType.w<.5;
+        let arm=lamp.posType.xyz-select(vec3f(0.),w.xyz,spot);
+        let r=max(.0001,dot(arm,arm));
+        let power=max(0.,dot(arm,m))*inverseSqrt(r)*select(1.,1./max(.08,r),spot);
+        let vis=select(vec3f(saturate(irradiance[li])),saturate(irradiance),params.cfg2.x==1u);
+        localLight+=lamp.colorInt.xyz*vis*(power*INV_PI);
+      }
+      let reflectance=lambert.rgb*max(0.,1.-lambert.w);
+      let receiverY=max(.006,mu);
+      let sourceLight=max(0.,dot(localLight*reflectance,Y));
+      let sourceGi=max(0.,dot(bounce*reflectance,Y));
+      let wall=sourceLight+sourceGi;
+      let weight=pair.z;
+      let balance=(wall-receiverY)/(wall+receiverY);
+      let dist=clamp(sqrt(d/r2)*35.,0.,1.);
+      let facing=clamp(-dot(m,V)*inverseSqrt(r2),-1.,1.);
+      incoming+=weight*vec4f(balance,sourceLight/(wall+receiverY),dot(reflectance,Y),dist);
+      inner+=weight*vec4f(select(0.,balance,i<4),balance*balance,turn*.5,facing);
+      totalW+=weight;
+    }
+
+ }
+ let support=min(1.,peak.z+(1.75/8.)*mean.x)*clamp((cosine-.02)*8.,0.,1.);
+ if(support<=0.){return 0.;}
+ mean*=1./8.;
+ let y=vec3f(.2126,.7152,.0722);
+ let ratio=clamp(dot(y,diff)/(.002+dot(y,total)),0.,1.);
+ let x=array<f32,12>(mean.x*4.,mean.y*4.,mean.z*4.,peak.x,peak.y,peak.z,
+    other.x*.5,other.y*(2./8.),mean.w*2.,min(1.,cosine),ratio,sqrt(max(0.,dot(diff,y))/(.2+max(0.,dot(diff,y)))));
+ let initial=support*1.00000000e+0*(clamp(8.30849707e-2+dot(max(vec4f(0.),vec4f(4.19345170e-1,2.51767933e-1,9.90091503e-1,6.74071848e-1)+x[0]*vec4f(1.73698425e-1,4.13364142e-1,1.87364090e-2,2.10787356e-1)+x[1]*vec4f(1.19711466e-1,-5.64857274e-2,1.94419980e-1,2.47914955e-1)+x[2]*vec4f(1.51463374e-2,7.16529740e-3,-8.05369914e-1,-4.58478153e-1)+x[3]*vec4f(2.98765517e-4,1.94652885e-1,-2.82242715e-1,-2.26953074e-1)+x[4]*vec4f(5.13914004e-2,4.15454000e-1,8.70623663e-2,-1.82680473e-1)+x[5]*vec4f(-4.13312942e-1,3.68670374e-2,-5.86294711e-1,-9.33701515e-1)+x[6]*vec4f(6.96318507e-1,5.74680328e-1,-1.99617878e-1,-1.92471161e-1)+x[7]*vec4f(-6.20789826e-1,-5.47125459e-1,7.58604646e-1,8.15974414e-1)+x[8]*vec4f(-4.73730825e-2,-4.10055257e-2,-3.02654892e-1,-2.75241166e-1)+x[9]*vec4f(-1.40419066e-1,-3.47341001e-1,1.44215450e-1,-3.93426120e-1)+x[10]*vec4f(-9.08555239e-2,-1.56925097e-1,-1.60092604e+0,-3.22741598e-1)+x[11]*vec4f(-4.40667838e-1,-6.16281368e-2,6.94864094e-1,-3.71556073e-1)),vec4f(-3.65686566e-1,-1.74006552e-1,9.64847803e-1,-1.59931612e+0))+dot(max(vec4f(0.),vec4f(1.20801978e-1,-1.16775312e-1,1.13395862e-1,1.62071064e-1)+x[0]*vec4f(-2.39404693e-1,2.13497713e-1,-3.15838784e-1,-3.61527614e-2)+x[1]*vec4f(1.13206066e-1,7.57392198e-2,1.80588954e-3,-2.02592239e-1)+x[2]*vec4f(-2.59467602e-1,2.33448669e-1,-3.63591462e-1,-7.69892856e-2)+x[3]*vec4f(-7.49403059e-1,2.06989989e-1,-2.40218401e-1,-8.20184648e-2)+x[4]*vec4f(-1.77407131e-1,8.16877466e-3,-3.11992228e-1,-1.05045050e-1)+x[5]*vec4f(-1.86147666e+0,-7.04385221e-1,1.88627809e-1,3.15396369e-1)+x[6]*vec4f(5.90300083e-1,1.43209040e-1,-1.46111977e+0,-5.26031673e-1)+x[7]*vec4f(6.72721982e-1,-4.44106281e-1,-5.79206109e-1,4.53509539e-1)+x[8]*vec4f(-5.49597740e-2,-2.54956871e-1,7.47877210e-2,1.69062272e-1)+x[9]*vec4f(9.95123684e-2,-6.60327598e-2,-6.10754132e-1,5.15137687e-2)+x[10]*vec4f(-2.08523631e-1,-4.27611321e-1,6.33172467e-2,-4.58355039e-1)+x[11]*vec4f(5.70159853e-1,1.01363564e+0,8.07268262e-1,8.11093301e-2)),vec4f(-1.13627422e+0,-7.35497713e-1,5.50874889e-1,-2.30489075e-1)),-.53,.30));
+  let v0=vec4f(x[0],x[1],x[2],x[3]);
+  let v1=vec4f(x[4],x[5],x[6],x[7]);
+  let v2=vec4f(x[8],x[9],x[10],x[11]);
+  let norm=1./max(.08,totalW);
+  let v3=incoming*norm;
+  let v4=inner*norm;
+  let v5=vec4f(saturate(dot(albedo,Y)),saturate(sqrt(max(0.,mu)*.8)),saturate(totalW*.5),initial);
+
+var signedChange=6.704100408e-3;
+{var z=vec4f(3.201384246e-1,7.471007705e-1,-2.303046882e-1,2.434865832e-1);
+z+=mat4x4f(vec4f(-2.166712880e-1,-1.474789679e-1,-7.480192184e-2,-7.377105951e-2),vec4f(-2.199589461e-1,4.989439249e-1,3.056077361e-1,7.631517947e-2),vec4f(1.686554253e-1,5.098533630e-1,1.230662912e-1,-2.487282902e-1),vec4f(-2.272367179e-1,-1.731995940e-1,6.459665298e-2,5.301873013e-2))*v0;
+z+=mat4x4f(vec4f(1.592625380e-1,-2.433791310e-1,-4.401952773e-2,-1.597370952e-1),vec4f(4.070238397e-2,-1.189544350e-1,-3.063955605e-1,7.215692103e-2),vec4f(-5.025140047e-1,-4.251160324e-1,1.073756069e-1,6.035691872e-2),vec4f(-3.593686968e-2,6.169069409e-1,6.093567610e-1,5.554428101e-1))*v1;
+z+=mat4x4f(vec4f(4.872371554e-1,1.719038486e-1,-3.446630239e-1,2.323090471e-2),vec4f(2.976061404e-1,-9.710147977e-1,1.644381732e-1,-5.612969398e-1),vec4f(-1.268444210e-1,5.743882656e-1,2.787038982e-1,4.556019604e-1),vec4f(0.000000000e+0,0.000000000e+0,0.000000000e+0,0.000000000e+0))*v2;
+z+=mat4x4f(vec4f(1.351482719e-1,-1.904431283e-1,-9.380404353e-1,-1.048488498e+0),vec4f(8.540382981e-1,7.877466083e-1,1.358075261e+0,1.278039515e-1),vec4f(-1.152418733e+0,-7.152444124e-1,2.820788324e-1,3.112848103e-1),vec4f(3.401371241e-1,-1.271940470e+0,-2.569061518e-1,-3.185699880e-1))*v3;
+z+=mat4x4f(vec4f(2.170406282e-3,-8.212553263e-1,4.473787248e-1,1.496068984e-1),vec4f(1.415049843e-2,7.499477863e-1,-7.621770501e-1,-5.814579129e-1),vec4f(3.984153867e-1,-1.737018377e-1,-1.941646636e-1,-2.290241420e-1),vec4f(-3.585777059e-2,6.946521997e-1,2.386048585e-1,-1.077842861e-1))*v4;
+z+=mat4x4f(vec4f(-4.950092435e-1,-9.513303041e-1,-7.949802279e-2,-2.054797709e-1),vec4f(0.000000000e+0,0.000000000e+0,0.000000000e+0,0.000000000e+0),vec4f(1.071713492e-1,2.686351836e-1,2.093822695e-2,-3.886657953e-1),vec4f(2.469859272e-1,-7.005431652e-1,8.008540869e-1,-3.961990029e-2))*v5;
+signedChange+=dot(max(z,vec4f(0.)),vec4f(4.947749674e-1,-4.894451499e-1,-2.328072488e-1,-2.012660801e-1));}
+{var z=vec4f(-2.413327247e-1,1.627759039e-1,1.723495126e-1,8.815876395e-2);
+z+=mat4x4f(vec4f(-6.348665804e-2,-1.572345644e-1,2.746846974e-1,-1.926052719e-1),vec4f(2.330402285e-1,1.204787493e-1,2.249045670e-1,1.267981678e-1),vec4f(-1.000301093e-1,-2.723992765e-1,5.440273285e-1,-1.825649478e-2),vec4f(6.955063343e-2,-1.039730683e-1,2.110684067e-1,-2.050545067e-2))*v0;
+z+=mat4x4f(vec4f(-2.124161646e-2,3.942463174e-2,1.366098821e-1,5.312531441e-2),vec4f(-7.994191051e-1,4.965070784e-1,3.315607086e-2,2.034800947e-1),vec4f(-6.517127156e-1,1.212240383e-1,1.651576459e-1,4.621683806e-2),vec4f(2.347244918e-1,4.964887202e-1,-2.476582229e-1,3.563244343e-1))*v1;
+z+=mat4x4f(vec4f(-1.525894701e-1,1.196845472e-1,1.008736901e-2,1.400998831e-1),vec4f(3.879234195e-1,-3.006339371e-1,5.155221224e-1,5.064908881e-3),vec4f(7.234207541e-2,1.835332811e-1,-1.370640695e-1,1.299272925e-1),vec4f(0.000000000e+0,0.000000000e+0,0.000000000e+0,0.000000000e+0))*v2;
+z+=mat4x4f(vec4f(-1.013037920e+0,-5.768027902e-1,8.541227579e-1,-6.467179656e-1),vec4f(9.996054769e-1,6.669878960e-1,-4.372032583e-1,1.444256455e-1),vec4f(1.369449794e-1,1.902854294e-1,1.542412490e-1,1.109065339e-1),vec4f(-1.025398001e-1,-1.141066924e-1,8.189686388e-2,-4.653646648e-1))*v3;
+z+=mat4x4f(vec4f(-2.514257133e-1,1.401021481e-1,-2.441303283e-1,1.363770962e-1),vec4f(-3.771186471e-1,-4.335154593e-1,9.343001842e-1,-4.635124207e-1),vec4f(-2.931107581e-1,-1.963706911e-1,1.857423931e-1,-1.223007068e-1),vec4f(1.046199501e-1,6.190747023e-2,-1.942527443e-1,2.446884066e-1))*v4;
+z+=mat4x4f(vec4f(3.714425862e-1,4.217471555e-2,3.563520014e-1,-1.600822955e-1),vec4f(0.000000000e+0,0.000000000e+0,0.000000000e+0,0.000000000e+0),vec4f(-5.219498649e-2,-6.511150301e-2,2.722689211e-1,-1.107719466e-1),vec4f(2.154325247e+0,3.267919719e-1,-3.893848062e-1,-2.346766293e-1))*v5;
+signedChange+=dot(max(z,vec4f(0.)),vec4f(-2.805835903e-1,-1.533909738e-1,1.330669671e-1,-4.541359469e-2));}
+{var z=vec4f(1.123969555e-1,-2.082447410e-1,6.234328747e-1,1.769126654e-1);
+z+=mat4x4f(vec4f(6.128119677e-2,7.277505007e-3,-5.529873371e-1,6.469789147e-2),vec4f(2.638495266e-1,4.593456909e-2,1.043481454e-1,1.805494726e-1),vec4f(-3.148541451e-1,3.049536943e-1,-7.467377186e-1,-2.677092552e-1),vec4f(1.450387686e-1,-3.842247128e-1,-8.967531472e-2,1.027805880e-1))*v0;
+z+=mat4x4f(vec4f(-3.173905239e-2,1.978416890e-1,-1.465042382e-1,6.051894743e-3),vec4f(5.236085057e-1,-6.969168037e-2,-1.079544067e+0,-4.685004950e-1),vec4f(2.389046252e-1,-2.949273884e-1,-3.766186535e-1,-1.711426228e-1),vec4f(2.080435902e-1,-3.347092867e-1,1.896552294e-1,-2.211966217e-1))*v1;
+z+=mat4x4f(vec4f(1.014088318e-1,-3.024564385e-1,4.681289494e-1,-1.123632491e-1),vec4f(-3.033698201e-1,-1.879183808e-3,-8.977040052e-1,-2.346448004e-1),vec4f(1.995479465e-1,-4.290634990e-1,6.702592969e-1,-4.412479103e-1),vec4f(0.000000000e+0,0.000000000e+0,0.000000000e+0,0.000000000e+0))*v2;
+z+=mat4x4f(vec4f(-7.212672830e-1,-1.389815509e-1,-4.106131196e-1,1.435465097e+0),vec4f(7.435648441e-1,-8.435058594e-2,2.832152694e-2,7.724223733e-1),vec4f(4.038201645e-2,1.801716387e-1,-1.474237442e-1,-2.564925849e-1),vec4f(9.125582874e-3,3.741566539e-1,-2.002693415e-1,-4.601348042e-1))*v3;
+z+=mat4x4f(vec4f(2.340683490e-1,-2.671707235e-2,-2.400771379e-1,1.592434645e-1),vec4f(-7.453846931e-1,9.937176853e-2,1.505281180e-1,1.485982299e+0),vec4f(4.159595445e-2,-1.517869383e-1,9.798796475e-2,-1.860844493e-1),vec4f(-1.568643451e-1,-3.403392434e-1,7.847603559e-1,1.656301618e-1))*v4;
+z+=mat4x4f(vec4f(-1.960132569e-1,4.656825066e-1,-5.543732047e-1,6.299934983e-1),vec4f(0.000000000e+0,0.000000000e+0,0.000000000e+0,0.000000000e+0),vec4f(-1.127181798e-1,-1.101447493e-1,-5.788691044e-1,-9.355235100e-2),vec4f(2.970012724e-1,4.634210110e+0,-1.583261490e+0,-8.042285442e-1))*v5;
+signedChange+=dot(max(z,vec4f(0.)),vec4f(-9.807739407e-2,-3.183425665e-1,-4.911526740e-1,5.863668323e-1));}
+let estimate=clamp(initial+support*clamp(signedChange,-.45,.45),-.75,.58)*select(1.,closestPlane*(1.18-.12*closestPlane),totalW>0.);
+  return jointGain(estimate,seam,cosine);
+}
 // Pass 5 (V9 Full-Res Principled BSDF & Volumetric Compositor — Dual-Lobe Clearcoat + Anisotropic Brushed Metal
 //         + Directional L1-SH Surfel Normal-Map Indirect Contrast + Volumetric Sunbeam God Rays + HDRI Sky Dome
 //         + Shadow-Demodulated Direct Shading + Physical Area-Light Direct GGX + 4-Step Contact Micro-Shadows
@@ -28,7 +297,7 @@ struct TaaParams {
   lights:         array<Light, 8>, // 304..559 (256 bytes)
   postTuning:     vec4<f32>,       // 560..575: micro, grain, debug, particle count
   rects:          array<RectFrame, 8>,
-  reflections:    vec4<f32>,       // 832..847: camera motion, recent motion, filter glossy reflections, reserved
+  reflections:    vec4<f32>,       // 832..847: camera motion, recent motion, filter glossy reflections, unchanged visibility bits + camera moved (8)
 };
 
 // LTC integration of a one-sided rectangular source. Table layout and
@@ -108,7 +377,7 @@ struct ParticleLightBlock {
 @group(0) @binding(17) var<storage, read> gaussians: array<Gaussian>;
 @group(0) @binding(18) var<storage, read> hashMeta: array<vec2<u32>>;
 @group(0) @binding(19) var<storage, read> hashIndices: array<u32>;
-@group(0) @binding(20) var<storage, read> causticSmooth: array<vec4<f32>>;
+@group(0) @binding(20) var<storage, read> causticSmooth: array<vec4<u32>>;
 @group(0) @binding(21) var volFogTex: texture_2d<f32>;      // smooth temporal volumetric sunbeam god rays
 @group(0) @binding(22) var envTex: texture_2d<f32>;         // rgba16float HDRI equirectangular environment map
 @group(0) @binding(23) var envSampler: sampler;
@@ -429,39 +698,90 @@ fn evalSkyBackground(uv: vec2<f32>, px: vec2<i32>) -> vec3<f32> {
 }
 
 // O(1) Gaussian Caustic Splat Field Lookup (invoked ONLY when caustics are active -> zero cost & zero voxel seams on opaque scenes!)
-fn queryCausticField(pos: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
-  let cellSize = max(params.tuning.w, 1e-3);
-  let invCell = 1.0 / cellSize;
-  let cell = vec3<i32>(floor(pos * invCell));
-  let nb = normalBucket6(normal);
-  let bucket = hashCell4(cell, nb, params.cfg2.y);
-  let bucketInfo = hashMeta[bucket];
-  let offset = bucketInfo.x;
-  let count = min(bucketInfo.y, 12u);
 
-  var causSum = vec3<f32>(0.0);
-  var causWSum = 0.0;
-  let inv2Sig2 = 1.0 / max(2.0 * cellSize * cellSize * 0.28, 1e-4);
+fn photonAxes(v:vec3f, bucket:u32)->vec3f {
+  if(bucket < 2u){return v.yzx;}
+  if(bucket < 4u){return v.zxy;}
+  return v;
+}
+fn photonKey(p:vec3f, slope:vec2f, xy:vec2i, bucket:u32)->u32 {
+  let depth=p.z+dot(vec2f(xy)-p.xy,slope);
+  let cell=vec3i(xy,i32(floor(depth+.5)));
+  let folded=(cell << vec3u(1)) ^ (cell >> vec3u(31));
+  return max(hashCell4(folded,bucket,0xffffffffu),1u);
+}
+const photonMask=262143u;
+const probes=48u;
+fn photonSlot(key:u32, j:u32)->u32{
+  return (key+j*((key>>16u)|1u))&photonMask;
+}
 
-  for (var i = 0u; i < count; i = i + 1u) {
-    let gIdx = hashIndices[offset + i];
-    let g = gaussians[gIdx];
-    let gNorm = g.normalRgh.xyz;
-    let ndot = dot(normal, gNorm);
-    if (ndot < 0.55) { continue; }
-    let delta = g.posArea.xyz - pos;
-    let planeDist = abs(dot(delta, normal));
-    if (planeDist > cellSize * 0.35) { continue; }
-    let d2 = dot(delta, delta);
-    let w = exp(-d2 * inv2Sig2) * (ndot * ndot);
-    causSum = causSum + causticSmooth[gIdx].rgb * w;
-    causWSum = causWSum + w;
+fn photonLookup(key:u32,w:f32,m:ptr<function,vec3f>)->vec3f{
+  for(var j=0u;j<probes;j++){
+    let record=causticSmooth[photonSlot(key,j)];
+    if(record.w==key){
+      let d=causticSmooth[(photonSlot(key,j))+photonMask+1u];
+      *m+=vec3f(bitcast<vec3i>(d.xyz))*w;
+      return vec3f(record.rgb);
+    }
+    if(record.w==0u){break;}
+    if(j==0u){
+      let mask=causticSmooth[(key&photonMask)+photonMask+1u].w;
+      if((mask & (1u<<((key>>18u)&31u)))==0u){break;}
+    }
   }
+  return vec3f(0.);
+}
+fn waveRead(pos:vec3f,normal:vec3f,m:ptr<function,vec3f>,step:f32,layer:u32)->vec3f{
+  let bucket=normalBucket6(normal);
+  let n=photonAxes(normal,bucket);
+  if(abs(n.z)<.1){return vec3f(0.);}
+  let slope=-n.xy/n.z;
+  let p=photonAxes(pos,bucket)/step;
+  let xy=vec2i(floor(p.xy));
+  let k=fract(p.xy);
+  let a=photonLookup(photonKey(p,slope,xy,bucket+layer),(1.-k.x)*(1.-k.y),m);
+  let b=photonLookup(photonKey(p,slope,xy+vec2i(1,0),bucket+layer),k.x*(1.-k.y),m);
+  let c=photonLookup(photonKey(p,slope,xy+vec2i(0,1),bucket+layer),(1.-k.x)*k.y,m);
+  let d=photonLookup(photonKey(p,slope,xy+vec2i(1,1),bucket+layer),k.x*k.y,m);
+  return mix(mix(a,b,k.x),mix(c,d,k.x),k.y);
+}
 
-  if (causWSum > 1e-5) {
-    return min(causSum / causWSum, vec3<f32>(32.0));
+// A quadratic partition of unity on the receiver plane. Both energy and
+// the incoming first moment share one C1 reconstruction across cell edges.
+fn waveBroad(pos:vec3f,normal:vec3f,m:ptr<function,vec3f>,step:f32)->vec3f{
+  let bucket=normalBucket6(normal);
+  let n=photonAxes(normal,bucket);
+  if(abs(n.z)<.1){return vec3f(0.);}
+  let slope=-n.xy/n.z;
+  let p=photonAxes(pos,bucket)/step;
+  let mid=vec2i(floor(p.xy+.5));
+  let t=p.xy-vec2f(mid);
+  let lo=.5*(.5-t)*(.5-t);
+  let hi=.5*(.5+t)*(.5+t);
+  let centre=.75-t*t;
+  let u=vec3f(lo.x,centre.x,hi.x);
+  let v=vec3f(lo.y,centre.y,hi.y);
+  var rgb=vec3f(0.);
+  for(var y=0;y<3;y++){
+    for(var x=0;x<3;x++){
+      let weight=u[x]*v[y];
+      let xy=mid+vec2i(x-1,y-1);
+      rgb+=weight*photonLookup(photonKey(p,slope,xy,bucket+6u),weight,m);
+    }
   }
-  return vec3<f32>(0.0);
+  return rgb;
+}
+fn queryCausticField(pos:vec3f, normal:vec3f,m:ptr<function,vec3f>)->vec3f{
+  let step=bitcast<f32>(params.cfg2.z);
+  let a=waveRead(pos,normal,m,max(.003,step*.75),0u);
+  if(params.lights[0].posType.w<.5){
+    var wide=false;
+    for(var i=0u;i<params.cfg2.x;i++){wide=wide || params.rects[i].v.w>0. || params.lights[i].posType.w>=.5;}
+    if(!wide){return a;}
+  }
+  let b=waveBroad(pos,normal,m,step*2.0);
+  return a+b;
 }
 
 // V18 O(1) Surfel L1-SH Dominant Incoming Light Direction Lookup (restores full-res 4K normal-map diffuse contrast indoors!)
@@ -646,9 +966,27 @@ fn materialAO(extra: vec4<f32>) -> f32 {
 struct FullResEval {
   litAO: vec4<f32>,
   spec:  vec3<f32>,
+  response: f32,
 };
 
-fn evalFullResLinear(fc: vec2<i32>) -> FullResEval {
+// Last two scalar shadow channels are 5-bit fractions in one exact f16.
+// Decode before interpolation. Interpolating packed channels leaks energy.
+fn unpackLast(v:f32)->vec2f{
+  let p=u32(v);
+  return vec2f(vec2u(p&31u,p>>5u))*(1./31.);
+}
+var<private> dominantGlint:vec4f;
+
+ @group(0) @binding(29) var<storage,read> conicRead:array<vec4u>;
+ fn conicValue(tc:vec2i,offset:vec2f)->f32{
+   let d=params.dims.zw;
+   let it=conicRead[(3u+(params.cfg.w&1u))*d.x*d.y+u32(tc.y)*d.x+u32(tc.x)];
+   if(it.w==0u){return 0.;}
+   let err=unpack2x16float(it.x)+offset.x*unpack2x16float(it.y)+offset.y*unpack2x16float(it.z);
+   let weight=1./(1.+dot(err,err));
+   return min(512.,bitcast<f32>(it.w)*weight*weight);
+ }
+ fn evalFullResLinear(fc: vec2<i32>, split: bool) -> FullResEval {
   let fullW = i32(params.dims.x);
   let fullH = i32(params.dims.y);
   let traceW = i32(params.dims.z);
@@ -658,11 +996,11 @@ fn evalFullResLinear(fc: vec2<i32>) -> FullResEval {
 
   let wp = textureLoad(worldPosTex, c, 0);
   if (wp.w < 0.5) {
-    return FullResEval(vec4<f32>(evalSkyBackground(pixelUV, c), 1.0), vec3<f32>(0.0));
+    return FullResEval(vec4<f32>(evalSkyBackground(pixelUV, c), 1.0), vec3<f32>(0.0), 0.0);
   }
   let wn = textureLoad(worldNormTex, c, 0);
   if (dot(wn.xyz, wn.xyz) < 0.05) {
-    return FullResEval(vec4<f32>(evalSkyBackground(pixelUV, c), 1.0), vec3<f32>(0.0));
+    return FullResEval(vec4<f32>(evalSkyBackground(pixelUV, c), 1.0), vec3<f32>(0.0), 0.0);
   }
 
   let posF = wp.xyz;
@@ -695,14 +1033,26 @@ fn evalFullResLinear(fc: vec2<i32>) -> FullResEval {
   let sheenWeight = select(0.0, clamp(matExtra.a, 0.0, 1.0), !isGlass && !isSSS && matExtra.a > 0.02);
   let iridStrength = select(0.0, clamp(-matExtra.a, 0.0, 1.0), !isGlass && !isSSS && matExtra.a < -0.02);
   let scaleDiv = i32(params.cfg.x);
+  let economy = qr_resolveEconomy && split;
+  // Split outputs consume AO only for raw diagnostics and the environment
+  // lobes below. Micro detail can push roughness over the blend threshold.
+  let needAO = !economy || params.postTuning.z > 0.5 || params.postTuning.x > 0.005 ||
+               met > 0.12 || roughness > 0.56 || clearcoat > 0.02 || sheenWeight > 0.02;
 
   // Exact full-res base F0 + Thin-Film Iridescence (envBRDF/multi-scatter evaluated after V32 effRoughness!)
   let baseF0 = mix(vec3<f32>(dielecF0), albedo, met);
-  let f0 = select(baseF0, mix(baseF0, evalIridescenceThinFilm(ndv, iridStrength, 390.0), iridStrength * 0.85), iridStrength > 0.02);
+  var f0 = baseF0;
+  if (!economy || iridStrength > 0.02) {
+    let film = evalIridescenceThinFilm(ndv, iridStrength, 390.0);
+    f0 = select(baseF0, mix(baseF0, film, iridStrength * 0.85), iridStrength > 0.02);
+  }
   let etaRatio = (1.0 - ior) / (1.0 + ior);
   let f0Glass = vec3<f32>(etaRatio * etaRatio);
 
   // 1. Joint Bilateral Upsample of shadowVis, indirectIrrad, indirect specDemod (and nearest glass fetch!)
+  let distinct = split && (u32(params.reflections.w)&128u)!=0u;
+  var directMore=vec3f(1.);
+  var directLast=vec2f(1.);
   var shadowVis = vec3<f32>(1.0);
   var indirectIrrad = vec3<f32>(0.0);
   var specSample = vec3<f32>(0.0);
@@ -712,9 +1062,14 @@ fn evalFullResLinear(fc: vec2<i32>) -> FullResEval {
   if (scaleDiv == 1) {
     let tc = clamp(c, vec2<i32>(0), maxTC);
     shadowVis = textureLoad(directTex, tc, 0).rgb;
+    if(distinct){
+      let extra=additionalAt(tc);
+      directMore=extra.rgb;
+      directLast=unpackLast(extra.w);
+    }
     indirectIrrad = textureLoad(indirectTex, tc, 0).rgb;
     specSample = textureLoad(specTex, tc, 0).rgb;
-    aoVal = textureLoad(momentsTex, tc, 0).a;
+    if (needAO) { aoVal = textureLoad(momentsTex, tc, 0).a; }
   } else {
     let geomNormF = textureLoad(geomNormTex, c, 0).xyz;
     let planeSigma = max(params.tuning.x, 0.018);
@@ -723,9 +1078,13 @@ fn evalFullResLinear(fc: vec2<i32>) -> FullResEval {
     let t0 = vec2<i32>(floor(tf));
     let frac = clamp(tf - vec2<f32>(t0), vec2<f32>(0.0), vec2<f32>(1.0));
 
+    var extraSum=vec3f(0.);
+    var lastSum=vec2f(0.);
     var diffWSum = 0.0;
     var specWSum = 0.0;
     var visAcc = vec3<f32>(0.0);
+    var visLo = vec3f(1.0);
+    var visHi = vec3f(0.0);
     var indAcc = vec3<f32>(0.0);
     var specAcc = vec3<f32>(0.0);
     var aoAcc = 0.0;
@@ -758,10 +1117,12 @@ fn evalFullResLinear(fc: vec2<i32>) -> FullResEval {
 
         let dTap = textureLoad(directTex, tc, 0).rgb;
         let iTap = textureLoad(indirectTex, tc, 0).rgb;
-        let sTap = textureLoad(specTex, tc, 0).rgb;
-        let aTap = textureLoad(momentsTex, tc, 0).a;
+        let reflected = textureLoad(specTex, tc, 0);
+        let sTap = reflected.rgb;
+        var aTap = 1.0;
+        if (needAO) { aTap = textureLoad(momentsTex, tc, 0).a; }
 
-        if (tWP.w > 0.5) {
+        if (!economy && tWP.w > 0.5) {
           fbDir = fbDir + dTap * wBilin;
           fbInd = fbInd + iTap * wBilin;
           fbAO = fbAO + aTap * wBilin;
@@ -777,7 +1138,7 @@ fn evalFullResLinear(fc: vec2<i32>) -> FullResEval {
           let dGlass = dPix + length(tWP.xyz - posF) * 0.1;
           // At half trace resolution a nearest sample leaves a 2x2
           // staircase inside a bottle. Reject other interfaces and layers.
-          if (params.cfg.z == 2u && abs(tExtra.g - matExtra.g) < 0.01 &&
+          if ((params.cfg.z == 2u || qr_prismWeave) && abs(tExtra.g - matExtra.g) < 0.01 &&
               abs(dot(tWP.xyz - posF, geomNormF)) < 0.002 * camDistF) {
             let w = wx * wy * smoothstep(0.86, 0.995, dot(normF, tWN.xyz));
             glassSum += sTap * w;
@@ -804,6 +1165,15 @@ fn evalFullResLinear(fc: vec2<i32>) -> FullResEval {
             let w = wBilin * pow(gNdot, 16.0) * wPlane;
             if (w > 1e-5) {
               visAcc = visAcc + dTap * w;
+              if(distinct){
+                let extra=additionalAt(tc);
+                extraSum+=extra.rgb*w;
+                lastSum+=unpackLast(extra.a)*w;
+              }
+              if(qr_sharpVis){
+                visLo=min(visLo,dTap);
+                visHi=max(visHi,dTap);
+              }
               indAcc = indAcc + iTap * w;
               aoAcc = aoAcc + aTap * w;
               diffWSum = diffWSum + w;
@@ -816,9 +1186,18 @@ fn evalFullResLinear(fc: vec2<i32>) -> FullResEval {
             let sNdot = mix(max(0.0, dot(normF, tNorm)), gNdot, roughSpecUp);
             let sNormPow = mix(16.0, 8.0, roughSpecUp);
             if (sNdot > 0.05) {
-              let wSpec = wBilin * pow(sNdot, sNormPow) * wPlane;
+              var wSpec = wBilin * pow(sNdot, sNormPow) * wPlane;
+              if(qr_reflectionPath && !isGlass && (!qr_opticalPass || met>0.12)){
+                let optical=roughness<=0.055 && am.a>=0.90 && aniso<=0.05;
+                let materialWeight=1.0-smoothstep(0.03,0.15,abs(tWN.w-roughness));
+                wSpec*=select(0.0,materialWeight,optical==(reflected.a< -0.001));
+              }
               if (wSpec > 1e-5) {
                 specAcc = specAcc + sTap * wSpec;
+    if(!isGlass && met<=.12 && roughness<.24 && abs(tWN.w-roughness)<.065 &&
+        arrayLength(&conicRead)>=5u*params.dims.z*params.dims.w){
+       specAcc+=wSpec*params.lights[0].colorInt.xyz*conicValue(tc,vec2f(c-tfc));
+    }
                 specWSum = specWSum + wSpec;
               }
             }
@@ -827,9 +1206,53 @@ fn evalFullResLinear(fc: vec2<i32>) -> FullResEval {
       }
     }
 
+    // Keep the extra twelve fallback accumulators out of the hot gather.
+    // Only uncovered slivers retry, with the original clamp, tap order,
+    // bilinear floor and separate rejection rule for transmitted specular.
+    if (economy && (diffWSum <= 1e-4 || (!isGlass && specWSum <= 1e-4))) {
+      for (var dy = 0; dy <= 1; dy++) {
+        for (var dx = 0; dx <= 1; dx++) {
+          let tc = clamp(t0 + vec2i(dx, dy), vec2i(0), maxTC);
+          let tfc = min(tc * scaleDiv, vec2i(fullW - 1, fullH - 1));
+          if (textureLoad(worldPosTex, tfc, 0).w <= 0.5) { continue; }
+          let wx = select(1.0 - frac.x, frac.x, dx == 1);
+          let wy = select(1.0 - frac.y, frac.y, dy == 1);
+          let w = max(wx * wy, 0.01);
+          if (diffWSum <= 1e-4) {
+            fbDir += textureLoad(directTex, tc, 0).rgb * w;
+            fbInd += textureLoad(indirectTex, tc, 0).rgb * w;
+            fbAO += textureLoad(momentsTex, tc, 0).a * w;
+            fbW += w;
+          }
+          if (!isGlass && specWSum <= 1e-4 && textureLoad(matExtraTex, tfc, 0).r <= 0.05) {
+            fbSpec += textureLoad(specTex, tc, 0).rgb * w;
+            fbSpecW += w;
+          }
+        }
+      }
+    }
+    if(distinct){
+      if(diffWSum>1.e-4){
+        directMore=extraSum/diffWSum;
+        directLast=lastSum/diffWSum;
+      }else{
+        let extra=additionalAt(clamp(vec2i(round(tf)),vec2i(0),maxTC));
+        directMore=extra.rgb;
+        directLast=unpackLast(extra.w);
+      }
+    }
     if (diffWSum > 1e-4) {
       let inv = 1.0 / diffWSum;
       shadowVis = visAcc * inv;
+      if(qr_sharpVis && !isGlass && scaleDiv>1){
+        // Compensate the extra tent filtering at half resolution, only
+        // where visibility changes steeply on the same receiver. This
+        // bounded symmetric curve fixes 0, 0.5 and 1. Wide penumbrae,
+        // constant visibility, material color and GI pass through.
+        let v=clamp(shadowVis,vec3f(0.0),vec3f(1.0));
+        let amount=0.72*smoothstep(vec3f(0.12),vec3f(0.47),visHi-visLo);
+        shadowVis=mix(v,v*v*(3.0-2.0*v),amount);
+      }
       indirectIrrad = indAcc * inv;
       aoVal = aoAcc * inv;
     } else if (fbW > 1e-4) {
@@ -875,11 +1298,47 @@ fn evalFullResLinear(fc: vec2<i32>) -> FullResEval {
         specSample = fbSpec / fbSpecW;
       }
     }
+
+    if(qr_prismWeave && split && !isGlass && !isSSS && scaleDiv>1 && diffWSum<.25 && met<.9){
+      // Include near corners again with a softer kernel. The normal alone
+      // is insufficient when two sides are parallel and at different depths.
+      var gain=vec4f(0.);
+      let axis=vec2i(floor(tf+.5));
+      for(var y=-1;y<=1;y++){
+        for(var x=-1;x<=1;x++){
+          let tap=axis+vec2i(x,y);
+          if(any(tap<vec2i(0)) || any(tap>maxTC)){continue;}
+          let px=min(tap*scaleDiv,vec2i(fullW-1,fullH-1));
+          let pos=textureLoad(worldPosTex,px,0);
+          let gn=textureLoad(geomNormTex,px,0).xyz;
+          let cos0=clamp(dot(geomNormF,gn),0.,1.);
+          if(pos.w<.5 || cos0<.48){continue;}
+          let d=pos.xyz-posF;
+          let width=clamp(camDistF*1.6*f32(scaleDiv)/f32(fullH),.003,.09);
+          let r2=dot(d,d)/(width*width);
+          let step=vec2f(tap)-tf;
+          let plane=dot(geomNormF,d)/max(.002,width*.31);
+          let w=exp2(-1.35*dot(step,step)-10.*(1.-cos0)-.045*r2)/(1.+plane*plane);
+          gain+=vec4f(textureLoad(indirectTex,tap,0).rgb,1.)*w;
+        }
+      }
+      let fraction=smoothstep(.0005,.012,gain.a)*(1.-smoothstep(.009,.25,diffWSum));
+      indirectIrrad=mix(indirectIrrad,gain.xyz/max(.0001,gain.a),fraction);
+    }
   }
 
+  // During split lighting only, the uncommitted TAA history surface
+  // carries render-grid samples on optical discontinuities.
+  let curvedMetal=qr_filament && (u32(params.reflections.w)&256u)!=0u && roughness>.055 && roughness<select(.30,.41,(u32(params.reflections.w)&1024u)!=0u);
+  if(split && (u32(params.reflections.w)&32u)!=0u && met>=select(.90,.35,curvedMetal && (u32(params.reflections.w)&1024u)!=0u) &&
+     (roughness<=.055 || curvedMetal) && abs(matExtra.r)<=.05 && matExtra.g<=.05){
+    let detail=loadMirrorDetail(c,specSample);
+    specSample=select(detail,mix(specSample,detail,select(.78,.90,(u32(params.reflections.w)&1024u)!=0u)),curvedMetal);
+  }
   // 2. 4-Step Screen-Space Contact Micro-Shadow toward key light L0 (skip in deep shadow or on flat white backdrop!)
   let numLights = min(params.cfg2.x, 8u);
-  let directVis = clamp(shadowVis, vec3<f32>(0.0), vec3<f32>(1.0));
+  let directVis = clamp(contactVisibility(c,shadowVis,split), vec3<f32>(0.0), vec3<f32>(1.0));
+  if(qr_shadowProbe && split){textureStore(rawGiOutTex,c,vec4f(directVis,1.0));}
   let minAlb = min(albedo.r, min(albedo.g, albedo.b));
   let maxAlb = max(albedo.r, max(albedo.g, albedo.b));
   // Neutral untextured photography cyclorama sweep (strictly flat zero-normal-map paper: roughness >= 0.88,
@@ -958,17 +1417,19 @@ fn evalFullResLinear(fc: vec2<i32>) -> FullResEval {
   var directDiffLit = vec3<f32>(0.0);
   var directSpecFull = vec3<f32>(0.0);
   var directGlassSpec = vec3<f32>(0.0);
+  var lightInfluence=0.0;
 
   for (var li = 0u; li < numLights; li = li + 1u) {
     let L = params.lights[li];
     var lDir = vec3<f32>(0.0, 1.0, 0.0);
     var lightFlux = vec3<f32>(0.0);
-
+    var diskSlope=L.colorInt.w;
     if (L.posType.w < 0.5) {
       let toL = L.posType.xyz - posF;
       let d2 = dot(toL, toL);
       let d = sqrt(max(d2, 1e-4));
       lDir = toL / d;
+      diskSlope/=d;
       lightFlux = L.colorInt.xyz / max(d2, 0.08);
     } else {
       let lenL = length(L.posType.xyz);
@@ -986,7 +1447,19 @@ fn evalFullResLinear(fc: vec2<i32>) -> FullResEval {
       lightVis = vec3<f32>(directVis.g);
     } else {
       lightVis = vec3<f32>(directVis.b);
+      if(distinct && li>=3u){
+        if(li>=6u){lightVis=vec3f(directLast[li-6u]);}
+        else{lightVis=vec3f(directMore[li-3u]);}
+      }
     }
+    if((qr_response || qr_trackDetail) && params.tuning.y>0.5 && (u32(params.reflections.w)&(1u<<min(li,2u)))==0u){
+      // A changing lamp can illuminate only the side facing it. Its
+      // *unoccluded* irradiance also catches newly cast shadow interiors.
+      let incidence=max(0.0,dot(shadeNorm,lDir));
+      lightInfluence+=luma(lightFlux*enhAlbedo)*(incidence*INV_PI);
+    }
+    // Reactivity needs the unoccluded irradiance even inside a moving shadow.
+    if (economy && all(lightVis == vec3f(0.0))) { continue; }
     if (L.posType.w < -0.5) {
       let axes = params.rects[li];
       let center = L.posType.xyz - posF;
@@ -1030,16 +1503,36 @@ fn evalFullResLinear(fc: vec2<i32>) -> FullResEval {
       let orgDiff = mix(vec3<f32>(ndl * onFactor), wrapRgb * wrapOn, termMask);
       directDiffLit = directDiffLit + visFlux * (orgDiff * INV_PI);
     }
+    if(L.posType.w==0. && diskSlope>.145 && effRoughness<.49 && ndl<=.0005 && rawNdl>-diskSlope && !isGlass && !(aniso>.05 && met>.25)){
+      let capShade=capLobe(litNorm,viewDir,lDir,effRoughness,f0,L.colorInt.w,diskSlope,vec3f(0.));
+      directSpecFull+=capShade*L.colorInt.rgb*msGain*lightVis;
+    }
+    if(!isOrganicSSS && (!isGlass || transmission<.99)){
+      var directLambert=visFlux*select(0.,ndl,ndl>.0005);
+      if((qr_finiteLight || qr_prismWeave) && !isGlass && diskSlope>.0001 && abs(rawNdl)<diskSlope){
+         directLambert=lightFlux*capDiffuse(rawNdl,diskSlope,lightVis,L.posType.w>.5);
+      }
+      directDiffLit+=directLambert*INV_PI;
+    }
     if (ndl > 0.0005) {
       if (!isGlass || transmission < 0.99) {
-        if (!isOrganicSSS) {
-          // Cycles multi-scatter Oren-Nayar rough diffuse preserves full warm diffuse luminosity!
-          let onFactor = evalOrenNayarFactor(litNorm, viewDir, lDir, effRoughness);
-          directDiffLit = directDiffLit + visFlux * (ndl * onFactor * INV_PI);
-        }
+
         // Gate anisotropic GGX strictly to metallic surfaces (never stretch specular into glossy streaks on dielectric rubber/leather!)
         if (aniso > 0.05 && met > 0.25) {
           directSpecFull = directSpecFull + evalAnisoGGX(litNorm, viewDir, lDir, f0, effRoughness, aniso, tangent) * msGain * visFlux * ndl;
+        } else if((qr_finiteLight || qr_prismWeave) && !isGlass && diskSlope>0.0) {
+
+
+          var localLobe=evalFiniteGGX(litNorm,viewDir,lDir,f0,effRoughness,diskSlope)*msGain*visFlux*ndl;
+          if(L.posType.w==0. && diskSlope>.145 && effRoughness<.49){
+            let unit=evalFiniteGGX(litNorm,viewDir,lDir,f0,effRoughness,diskSlope)*ndl/max(.08,dot(L.posType.xyz-posF,L.posType.xyz-posF));
+            localLobe=capLobe(litNorm,viewDir,lDir,effRoughness,f0,L.colorInt.w,diskSlope,unit)*L.colorInt.rgb*msGain*lightVis;
+          }
+          directSpecFull+=localLobe;
+          if(qr_prismWeave && split && effRoughness>.08 && effRoughness<.48 &&
+             effClearcoat<.01 && sheenWeight<.01 && luma(localLobe)>luma(dominantGlint.rgb)){
+            dominantGlint=vec4f(localLobe,1.+f32(li)+effRoughness);
+          }
         } else {
           directSpecFull = directSpecFull + evalDirectGGX(litNorm, viewDir, lDir, f0, effRoughness) * msGain * visFlux * ndl;
         }
@@ -1055,7 +1548,7 @@ fn evalFullResLinear(fc: vec2<i32>) -> FullResEval {
         }
       }
       if (isGlass) {
-        directGlassSpec = directGlassSpec + evalDirectGGX(normF, viewDir, lDir, f0Glass, effRoughness) * visFlux * ndl;
+        if(params.rects[li].v.w<=0.){directGlassSpec = directGlassSpec + evalDirectGGX(normF, viewDir, lDir, f0Glass, effRoughness) * visFlux * ndl;}
       }
     }
   }
@@ -1093,15 +1586,37 @@ fn evalFullResLinear(fc: vec2<i32>) -> FullResEval {
 
   // 4 & 5. v0.1 Generalized Cycles Multi-Scatter Energy-Conserving Shading (kD = 1 - specBrdfMs) + Clearcoat IBL!
   //        Gives rough metals full Cycles luminosity, keeps matte rubber/marble dry, and lights clearcoat on ANY base roughness!
-  let diffAlbedo = enhAlbedo * (vec3<f32>(1.0) - specBrdfMs) * (1.0 - met) * microReflectance;
+
+  var diffuseLoss=specBrdfMs;
+  let skyPolished=(u32(params.reflections.w)&1024u)!=0u && params.cameraPos.w>.5 && curvedMetal && met>.35 && !isGlass && !isSSS && aniso<.05;
+  if(skyPolished && met<1.){
+    let dielectric=vec3f(dielecF0);
+    diffuseLoss=min(vec3f(1.),envBRDFApprox(dielectric,effRoughness,ndv)*evalMultiScatterGGX(dielectric,effRoughness,ndv));
+  }
+  let diffAlbedo = enhAlbedo * (vec3f(1.)-diffuseLoss) * (1.-met) * microReflectance;
   var causticIrrad = vec3<f32>(0.0);
   if (params.cfg2.z != 0u && !isGlass) {
-    causticIrrad = queryCausticField(posF, normF);
+    var moment=vec3f(0.);
+    let energy=queryCausticField(posF,normF,&moment);
+    causticIrrad=energy*diffAlbedo*(1./65536.);
+    let power=dot(energy,vec3f(.2126,.7152,.0722));
+    if(power>1. && dot(moment,moment)>1.){
+       let spread=clamp(1.-length(moment)/power,0.,1.);
+       let r2=effRoughness*effRoughness;
+       let gloss=sqrt(sqrt(clamp(r2*r2+.5*spread,.0004,1.)));
+       let response=evalDirectGGX(normF,viewDir,normalize(moment),f0,gloss);
+       causticIrrad+=energy*min(vec3f(8.),response*PI)*(1./65536.);
+    }
   }
 
   let directSpecLit = min(directSpecFull, vec3<f32>(160.0));
+  if(qr_prismWeave && split && met>.35 && effRoughness<.49 && effClearcoat<.01 &&
+     sheenWeight<.01 && !isGlass && aniso<.05 && numLights==2u && params.lights[0].posType.w==1. && params.lights[1].posType.w==0.){
+    let code=round(31.*directVis.x*microVis)+32.*round(31.*directVis.y);
+    dominantGlint=vec4f(directSpecLit,-1.-code);
+  }
   var contactAO = 1.0;
-  if (!isGlass) {
+  if (!isGlass && !(split && qr_prismWeave && !isGlass && !isSSS)) {
     let geomNContact = textureLoad(geomNormTex, c, 0).xyz;
     let gnSafe = select(normF, geomNContact, dot(geomNContact, geomNContact) > 0.1);
     let aoN = normalize(mix(gnSafe, smoothNormF, 0.48));
@@ -1113,11 +1628,11 @@ fn evalFullResLinear(fc: vec2<i32>) -> FullResEval {
   // V49.1 Balanced Contact Grounding + Full Specular/Bounce Luminosity:
   // Keeps crisp dark contact seams directly under resting fruit while preserving warm tabletop & belly specular!
   let aoDiffScalar = mix(1.0, aoMap, 0.28) * mix(0.66, 1.0, contactAO);
-  let aoDiffRgb = select(
-    vec3<f32>(aoDiffScalar),
-    mix(vec3<f32>(aoDiffScalar), pow(vec3<f32>(max(aoDiffScalar, 0.04)), vec3<f32>(0.86, 1.03, 1.14)), 0.42),
-    isOrganicSSS
-  );
+  var aoDiffRgb = vec3<f32>(aoDiffScalar);
+  if (!economy || isOrganicSSS) {
+    let tint = pow(vec3<f32>(max(aoDiffScalar, 0.04)), vec3<f32>(0.86, 1.03, 1.14));
+    aoDiffRgb = select(aoDiffRgb, mix(aoDiffRgb, tint, 0.42), isOrganicSSS);
+  }
   let aoSpec = mix(1.0, aoMap, 0.22) * mix(0.68, 1.0, contactAO);
   var indirectDiffLit = indirectIrrad * aoDiffRgb;
 
@@ -1129,7 +1644,8 @@ fn evalFullResLinear(fc: vec2<i32>) -> FullResEval {
   //   - Enclosed rooms & dark leather cushion seams: localGiLum << envHemiLum -> skyEnclosureVis -> 0.0
   //     (eliminates blazing outdoor sky leaks & white flickering pixels inside shadowed interior crevices!)
   var skyEnclosureVis = 1.0;
-  if (params.cameraPos.w > 0.5 && !isGlass && ((met <= 0.12 && roughness > 0.26) || clearcoat > 0.02 || sheenWeight > 0.02 || hasMicroRelief)) {
+  let needsRoughSky = met <= 0.12 && roughness > 0.26 && (!economy || effRoughness > 0.56);
+  if (params.cameraPos.w > 0.5 && !isGlass && (needsRoughSky || clearcoat > 0.02 || sheenWeight > 0.02 || hasMicroRelief)) {
     // Low-light floor (0.008) keeps dim twilight/candlelit HDRI reflections physically vivid instead of crushing to grey!
     let envHemiLum = max(luma(textureSampleLevel(envTex, envSampler, dirToEquirectUV(smoothNormF), 7.0).rgb) * params.envTuning.x, 0.008);
     skyEnclosureVis = clamp((luma(indirectDiffLit) / envHemiLum) * 1.18, 0.0, 1.0);
@@ -1291,13 +1807,168 @@ fn evalFullResLinear(fc: vec2<i32>) -> FullResEval {
     }
     indirectSpecLit = indirectSpecLit * sheenAtten + sheenTint * sheenEnv * (grazSheen * 0.42);
   }
+
+  if(met>0. && qr_prismWeave && !isGlass && params.cameraPos.w<.5 && !qr_direct && (u32(params.reflections.w)&16u)==0u){
+    let Y=vec3f(.2126,.7152,.0722);
+    let irradiance=indirectDiffLit*diffAlbedo*(coatAtten*sheenAtten)+indirectSpecLit;
+    let local=emi+directDiffLit*diffAlbedo*(coatAtten*sheenAtten)+directSpecLit*sheenAtten;
+    let logDiffuse=log(1.+100.*max(0.,dot(irradiance,Y)));
+    let logLight=log(1.+100.*max(0.,dot(local,Y)));
+    let baseReflectance=dot(am.rgb,Y);
+    let cosine=clamp(dot(wn.xyz,viewDir),0.,1.);
+    var correctionLog=1.76833477e-2;
+    correctionLog+=dot(vec4f(2.29615122e-1,-3.20794672e-1,1.82431564e-1,1.95189193e-1),max(vec4f(0.),vec4f(5.45276284e-1,-1.53311193e+0,-4.69548047e-1,-6.18225038e-1)+logDiffuse*vec4f(-5.50884724e-1,3.71475488e-1,-5.98077118e-1,-2.37160042e-1)+logLight*vec4f(3.27331454e-1,1.09006278e-2,8.16702321e-2,6.19525798e-2)+baseReflectance*vec4f(-1.59785020e+0,-7.54641473e-1,2.19227046e-1,8.28315079e-1)+am.a*vec4f(6.57967746e-1,1.22987024e-1,1.34479582e+0,-5.81926927e-2)+wn.w*vec4f(-2.83452451e-1,1.34170759e+0,3.97873402e-1,2.01933479e+0)+cosine*vec4f(6.43681526e-1,5.68859160e-1,2.59599000e-1,-9.16621566e-1)));
+    correctionLog+=dot(vec4f(1.44495472e-1,-4.39655721e-1,1.98579252e-1,-1.32882372e-1),max(vec4f(0.),vec4f(-5.72138131e-1,-1.17454302e+0,-6.54953599e-1,-3.56295019e-1)+logDiffuse*vec4f(4.29495871e-1,-4.27349031e-1,6.62989467e-2,1.16687924e-1)+logLight*vec4f(-3.50937456e-1,-1.25023341e-2,4.16342057e-2,-1.47194058e-1)+baseReflectance*vec4f(2.51595080e-1,-1.94083655e+0,1.54188991e+0,-2.22023487e+0)+am.a*vec4f(-3.30252320e-1,-1.17367208e+0,-1.21943772e+0,-2.93567687e-1)+wn.w*vec4f(-1.43668145e-1,3.50106645e+0,9.30034816e-1,-1.21722329e+0)+cosine*vec4f(6.48144960e-1,4.71235871e-1,-2.33929306e-1,2.38820028e+0)));
+    correctionLog+=dot(vec4f(1.79556400e-1,4.27941859e-1,-9.47674289e-2,-4.13401246e-1),max(vec4f(0.),vec4f(-7.79877305e-2,9.20138717e-1,-1.28274095e+0,1.94614545e-1)+logDiffuse*vec4f(4.14766997e-1,-7.27329910e-1,1.90463394e-1,2.15193212e-1)+logLight*vec4f(6.56794086e-2,5.23740768e-1,3.73316616e-1,-5.11194170e-1)+baseReflectance*vec4f(-7.39556432e-1,-1.20284033e+0,5.50472796e-1,-5.92983663e-1)+am.a*vec4f(-1.95085078e-1,-1.95834458e+0,4.16702956e-1,-1.50011152e-1)+wn.w*vec4f(-1.69645119e+0,-6.35293901e-1,-1.31654394e+0,2.80276608e+0)+cosine*vec4f(5.93534827e-1,5.17937541e-1,1.48201323e+0,-1.96341705e+0)));
+    correctionLog+=dot(vec4f(-2.04367548e-1,4.86282110e-2,-1.74417235e-2,3.61113131e-1),max(vec4f(0.),vec4f(2.34815478e-3,3.49397749e-1,4.19184625e-1,4.66227740e-1)+logDiffuse*vec4f(2.76355982e-1,-1.62423939e-1,-2.81916372e-2,-3.67166340e-1)+logLight*vec4f(1.28338411e-1,8.89312997e-2,1.50983036e-1,-4.25730824e-1)+baseReflectance*vec4f(-2.66650891e+0,-5.77589035e-1,4.43669468e-1,-2.37213597e-1)+am.a*vec4f(-1.08368552e+0,8.67444217e-1,-3.03295821e-1,-7.08118081e-1)+wn.w*vec4f(-2.72737408e+0,-1.60363615e+0,5.98458908e-2,1.87093353e+0)+cosine*vec4f(2.23442101e+0,3.45060438e-1,-4.04214084e-1,-5.94980717e-1)));
+    let bounceFactor=exp2(tanh(correctionLog));
+    indirectSpecLit*=mix(1.,bounceFactor,clamp(met,0.,1.));
+  }
+  if(qr_prismWeave && split && dominantGlint.w==0. && !isGlass && !qr_direct &&
+      effClearcoat<.01 && sheenWeight<.01 && aniso<.05 && numLights==2u &&
+      params.lights[0].posType.w==1. && params.lights[1].posType.w==0.){
+    let bits=1.+round(31.*directVis.x*microVis)+32.*round(31.*directVis.y);
+    dominantGlint=vec4f(directSpecLit+directDiffLit*diffAlbedo,bits/2048.);
+  }
   let opaqueSpec = directSpecLit * sheenAtten + indirectSpecLit;
-  let opaqueLit = emi + ((directDiffLit + indirectDiffLit) * diffAlbedo + causticIrrad * diffAlbedo) * (coatAtten * sheenAtten) + opaqueSpec;
+  var opaqueLit = emi + ((directDiffLit + indirectDiffLit) * diffAlbedo + causticIrrad) * (coatAtten * sheenAtten) + opaqueSpec;
+
+  if(split && qr_prismWeave && !isGlass && !isSSS && met<.995){
+     let scatter=indirectDiffLit * diffAlbedo * (coatAtten * sheenAtten);
+     let correction=reachCorrection(c,posF,wp.w,scatter,opaqueLit,indirectIrrad,albedo);
+
+     opaqueLit+=correction*scatter;
+     if(pylonCoverage>0. && met<.12){
+       opaqueLit-=pylonCoverage*((1.+correction)*scatter+indirectSpecLit);
+     }
+ if(met<.02 && ndv>.05 && !qr_direct && params.cameraPos.w>.5 && (u32(params.reflections.w)&16u)==0u){
+   let Y=vec3f(.2126,.7152,.0722);
+   let base=dot(albedo,Y);
+   let D=scatter*(1.+correction);
+   let S=indirectSpecLit;
+   let key=emi+directDiffLit*diffAlbedo*(coatAtten*sheenAtten);
+   let gloss=directSpecLit*sheenAtten;
+   let power=vec4f(dot(D,Y),dot(S,Y),dot(key,Y),dot(gloss,Y));
+   let a=vec4f(roughness,ndv,aoVal,sqrt(max(0.,base)));
+   let b=.5*log(1.+64.*max(vec4f(0.),power));
+   let c=vec4f(power.y/(.003+power.x+power.y),power.z/(.003+power.x+power.z),.5*log(1.+64.*max(vec2f(0.),power.xz)/(.03+base)));
+   var gain=vec2f(3.667345271e-2,5.068725348e-1);
+let h0=max(vec4f(0.),vec4f(5.089074373e-1,-2.521789074e-1,-1.438047290e-1,-6.166736484e-1)+vec4f(5.409309268e-1,-1.596804261e-1,-1.357941926e-1,9.306164384e-1)*a.x+vec4f(-8.754655719e-1,1.447913498e-1,-2.031228542e-1,4.675657749e-1)*a.y+vec4f(9.087916464e-2,1.251918674e-1,-9.213668108e-2,3.805743158e-1)*a.z+vec4f(1.030417383e-1,-2.652298510e-1,6.458108872e-2,-1.750595868e-1)*a.w+vec4f(-2.787548304e-1,-2.493823469e-1,-1.555111259e-1,5.647823587e-2)*b.x+vec4f(-4.525067508e-1,1.140482724e-1,-1.037022695e-1,6.909157038e-1)*b.y+vec4f(-3.231486678e-1,9.536590427e-2,-2.906078286e-2,3.581330553e-2)*b.z+vec4f(-5.150607824e-1,-2.934501469e-1,1.137338020e-2,2.964629531e-1)*b.w+vec4f(-1.612906903e-1,-1.566702127e-1,-1.294071376e-1,1.249819025e-1)*c.x+vec4f(3.556267619e-1,1.127053574e-1,1.609853804e-1,-5.021313429e-1)*c.y+vec4f(-2.883281112e-1,9.288743883e-2,1.836638600e-1,-4.958267510e-1)*c.z+vec4f(-2.739208639e-1,-1.573981792e-1,-1.858206466e-2,-8.076737635e-3)*c.w);
+gain+=vec2f(dot(h0,vec4f(-6.056013703e-1,-1.753672957e-1,-2.377694398e-1,-2.371552773e-2)),dot(h0,vec4f(-1.796865344e+0,-1.217596605e-1,1.161710992e-1,-2.069688797e+0)));
+let h4=max(vec4f(0.),vec4f(-1.401275396e-1,-9.962643683e-2,5.217083097e-1,-6.313420087e-2)+vec4f(-2.040501237e-1,9.094645828e-2,1.590861380e-1,2.533067465e-1)*a.x+vec4f(-9.176369756e-3,-2.024378777e-1,-2.099021897e-2,2.737610601e-2)*a.y+vec4f(-2.166366577e-1,-1.161333397e-1,-1.264669150e-1,-1.104863510e-1)*a.z+vec4f(-1.463518739e-1,9.606599063e-2,2.697367221e-2,4.961005151e-1)*a.w+vec4f(-1.401464045e-1,-1.382007748e-1,-8.017516732e-1,6.160455942e-2)*b.x+vec4f(-1.439175308e-1,-1.673861220e-2,-5.131087303e-1,4.265765846e-1)*b.y+vec4f(-3.731856123e-2,1.314764917e-1,-5.189619064e-1,-8.808651008e-3)*b.z+vec4f(-1.359596550e-1,1.726887524e-1,1.760863185e+0,-2.566291392e-1)*b.w+vec4f(-1.688609421e-1,1.065475792e-1,-2.363224477e-1,3.224141896e-1)*c.x+vec4f(-1.071632095e-2,-8.171347529e-2,1.405203193e-1,9.261946678e-1)*c.y+vec4f(-2.633717358e-1,-3.263804596e-3,-2.231333554e-1,-6.190185621e-2)*c.z+vec4f(1.094766110e-1,-2.516249120e-1,2.350259013e-2,-1.185561866e-1)*c.w);
+gain+=vec2f(dot(h4,vec4f(2.513306737e-1,7.962966338e-3,9.768505096e-1,-7.670400292e-2)),dot(h4,vec4f(1.961562783e-1,3.551641852e-2,1.067693114e+0,-6.284765601e-1)));
+
+   let gate=1./(1.+base*base*1.275510204e+1);
+   let strength=vec2f(.3,.45)*gain/(1.+abs(gain));
+   opaqueLit+=(D*strength.x+S*strength.y)*(gate*smoothstep(.05,.15,ndv));
+ }
+
+  }
+  if (qr_noGloss) { opaqueLit -= opaqueSpec; }
+  if (qr_minusIS) { opaqueLit -= indirectSpecLit; }
+  if (qr_minusID) { opaqueLit -= indirectDiffLit * diffAlbedo * (coatAtten * sheenAtten); }
+  if (qr_noBounce) { opaqueLit -= indirectDiffLit * diffAlbedo * (coatAtten * sheenAtten); }
+  if (qr_direct || (u32(params.reflections.w)&16u)!=0u) {
+    opaqueLit = emi + directDiffLit * diffAlbedo * (coatAtten * sheenAtten) + directSpecLit * sheenAtten;
+  }
+  if (qr_diffuse) { opaqueLit = indirectDiffLit * diffAlbedo; }
+  if (qr_shadows) { opaqueLit = directVis; }
 
   // 6. Glass Composition: crisp full-res key-light Fresnel GGX glint + unblurred multi-bounce refraction/reflection
   var lit = opaqueLit;
   var outSpec = opaqueSpec;
   if (isGlass) {
+    if(split && qr_prismWeave && scaleDiv>1){
+      let refined=textureLoad(taaHistTex,c,0);
+      if(refined.a<0.){
+        let midRoot=sqrt(max(refined.rgb,vec3f(0.)));
+        let tag=floor(-refined.a*.5);
+        let extent=tag/7.;
+        let strength=saturate(-refined.a-2.*tag);
+        var nearby=vec4f(0.);
+        var sum=vec4f(midRoot,1.);
+        var low=vec2f(1.e8);
+        var peak=vec4f(0.,0.,0.,-1.e8);
+        var window=vec4f(0.);
+        var slopes=vec2f(0.);
+        var offset=vec2f(0.);
+        var square=0.;
+        var count=0.;
+        for(var y=-1;y<=1;y++){
+          for(var x=-1;x<=1;x++){
+            if((x==0 && y==0)){continue;}
+            let at=c+vec2i(x,y);
+            if(any(at<vec2i(0)) || at.x>=fullW || at.y>=fullH){continue;}
+            let value=textureLoad(taaHistTex,at,0);
+            if(value.a>=0. || textureLoad(matExtraTex,at,0).g!=matExtra.g ||
+                   textureLoad(albedoMetTex,at,0).w!=textureLoad(albedoMetTex,c,0).w){continue;}
+            let nn=normalize(textureLoad(worldNormTex,at,0).xyz);
+            let d=textureLoad(worldPosTex,at,0).xyz-posF;
+            let gap=abs(dot(d,nn+rawNormF));
+            let dn=length(nn-rawNormF);
+            if(gap>max(.0004,length(d)*mix(.15,.5,extent)) || dn>.27){continue;}
+            let bend=smoothstep(.001,.013,dn);
+            let width=mix(1.6,.79,smoothstep(.02,.12,dn));
+            let w=bend*exp2(-width*f32(x*x+y*y));
+            let tone=log2(.012+dot(value.rgb,vec3f(.2126,.7152,.0722)));
+            let root=sqrt(max(value.rgb,vec3f(0.)));
+            window+=vec4f(root,tone);
+            let other=floor(-value.a*.5)/7.;
+            nearby+=vec4f(root,1.)*mix(.48,1.,other)*exp2(-.32*f32(x*x+y*y));
+            low=vec2f(min(low.x,tone),min(low.y,max(low.x,tone)));
+            peak=select(peak,vec4f(root,tone),tone>peak.a);
+            slopes+=tone*vec2f(f32(x),f32(y));
+            offset+=vec2f(f32(x),f32(y));
+            square+=tone*tone;
+            count+=1.;
+            sum+=w*vec4f(root,1.);
+          }
+        }
+        var estimate=sum.rgb/sum.a;
+        var unsupported=0.;
+        if(count>=5.){
+          let center=log2(.012+dot(refined.rgb,vec3f(.2126,.7152,.0722)));
+          let mean=(window.a+center)/(count+1.);
+          unsupported=smoothstep(0.,1.,low.y-center)*smoothstep(5.,8.,count);
+          let varSum=max(0.,square+center*center-(count+1.)*mean*mean);
+          let tangent=slopes-mean*offset;
+          let noise=max(0.,varSum-dot(tangent,tangent)*(1.33333/count));
+          let ratio=noise/(varSum+.0025*(count+1.));
+          let blend=.8*(1.-smoothstep(1.,1.6,sum.a))*smoothstep(.28,.65,ratio);
+          estimate=mix(estimate,window.rgb/count,blend);
+          if(count==8.){
+            let edge=smoothstep(.008,.045,varSum)*(1.-smoothstep(.25,.6,ratio));
+            estimate=mix(estimate,midRoot,.21*edge*smoothstep(1.05,1.45,sum.a));
+          }
+        }
+        let filtered=mix(estimate*estimate,refined.rgb,.25);
+        let footprint=(window.rgb-peak.rgb+midRoot)/max(1.,count);
+        if(extent>0.){
+          let key=textureLoad(albedoMetTex,c,0).w;
+          for(var i=0;i<16;i++){
+            let j=(i&3)-2;
+            let delta=select(vec2i(j,-2),vec2i(-2,-j),i>=8)*select(1,-1,(i&4)!=0);
+            let at=c+delta;
+            if(any(at<vec2i(0)) || at.x>=fullW || at.y>=fullH){continue;}
+            let value=textureLoad(taaHistTex,at,0);
+            if(value.a>=0. || textureLoad(matExtraTex,at,0).g!=matExtra.g ||
+                   textureLoad(albedoMetTex,at,0).w!=key){continue;}
+            let nn=normalize(textureLoad(worldNormTex,at,0).xyz);
+            let d=textureLoad(worldPosTex,at,0).xyz-posF;
+            let gap=abs(dot(d,nn+rawNormF));
+            let dn=length(nn-rawNormF);
+            if(gap>max(.0004,length(d)*.5) || dn>.4){continue;}
+            let other=floor(-value.a*.5)/7.;
+            let power=exp2(-.32*f32(4+j*j))*mix(.48,1.,other);
+            nearby+=vec4f(sqrt(max(vec3f(0.),value.rgb)),1.)*power;
+          }
+        }
+        let integrated=(nearby.rgb+midRoot)/(nearby.a+1.);
+        let support=extent*smoothstep(.5,3.,nearby.a);
+        let resolved=mix(mix(filtered,footprint*footprint,unsupported),integrated*integrated,support);
+        specSample=mix(specSample,resolved,strength);
+      }
+    }
     let glassLit = emi + specSample + min(directGlassSpec, vec3<f32>(160.0));
     if (transmission >= 0.99) {
       lit = glassLit;
@@ -1315,7 +1986,7 @@ fn evalFullResLinear(fc: vec2<i32>) -> FullResEval {
   }
 
   let combinedAO = clamp(aoVal * mix(1.0, aoMap, 0.85), 0.05, 1.0);
-  return FullResEval(vec4<f32>(max(lit, vec3<f32>(0.0)), combinedAO), max(outSpec, vec3<f32>(0.0)));
+  return FullResEval(vec4<f32>(max(lit, vec3<f32>(0.0)), combinedAO), max(outSpec, vec3<f32>(0.0)), lightInfluence);
 }
 
 // Ring-clamped exact texel-center Catmull-Rom for MOVING camera (zero 0.5-px shift, zero negative-lobe dots!)
@@ -1370,7 +2041,7 @@ fn main(
     let tx0 = i32(lid % 18u);
     let ty0 = i32(lid / 18u);
     let tc0 = tileOrigin + vec2<i32>(tx0, ty0);
-    let eval0 = evalFullResLinear(tc0);
+    let eval0 = evalFullResLinear(tc0,false);
     tileCol[lid] = eval0.litAO;
     tileSpec[lid] = eval0.spec;
     let wpT0 = textureLoad(worldPosTex, clamp(tc0, vec2<i32>(0), maxFullC), 0);
@@ -1381,7 +2052,7 @@ fn main(
     let tx1 = i32(idx2 % 18u);
     let ty1 = i32(idx2 / 18u);
     let tc1 = tileOrigin + vec2<i32>(tx1, ty1);
-    let eval1 = evalFullResLinear(tc1);
+    let eval1 = evalFullResLinear(tc1,false);
     tileCol[idx2] = eval1.litAO;
     tileSpec[idx2] = eval1.spec;
     let wpT1 = textureLoad(worldPosTex, clamp(tc1, vec2<i32>(0), maxFullC), 0);
@@ -1705,6 +2376,7 @@ fn main(
 // =========================================================================
 @compute @workgroup_size(8, 8, 1)
 fn main_lighting_only(@builtin(global_invocation_id) gid: vec3<u32>) {
+  haloBuild(gid.xy);
   let x = gid.x;
   let y = gid.y;
   let fullW = i32(params.dims.x);
@@ -1712,15 +2384,22 @@ fn main_lighting_only(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (i32(x) >= fullW || i32(y) >= fullH) { return; }
 
   let px = vec2<i32>(i32(x), i32(y));
-  let evalRes = evalFullResLinear(px);
+  let evalRes = evalFullResLinear(px,true);
   let curCol = max(evalRes.litAO.rgb, vec3<f32>(0.0));
   let curAO = evalRes.litAO.a;
   let curSpec = max(evalRes.spec, vec3<f32>(0.0));
+  // Signed postTuning.z on the split path: -1 unused, 0 SSS, 1 raw GI.
+  let writeScratch = !qr_shadowProbe && (!qr_resolveEconomy || params.postTuning.z >= 0.0);
 
   let wp = textureLoad(worldPosTex, px, 0);
+  if(qr_prismWeave && !writeScratch && (u32(params.reflections.w)&512u)!=0u){
+    textureStore(rawGiOutTex,px,dominantGlint);
+  }
   if (wp.w < 0.5) {
     textureStore(finalOutTex, px, vec4<f32>(curCol, 1.0));
-    textureStore(rawGiOutTex, px, vec4<f32>(0.0, 0.0, 0.0, 1.0));
+    if (writeScratch) {
+      textureStore(rawGiOutTex, px, vec4<f32>(0.0, 0.0, 0.0, 1.0));
+    }
     // Sky gets 0.0 reactivity so temporal SR integrates the rotating 24-tap sky bokeh cleanly!
     textureStore(reactiveOutTex, px, vec4<f32>(0.0, 0.0, 0.0, 1.0));
     return;
@@ -1731,7 +2410,7 @@ fn main_lighting_only(@builtin(global_invocation_id) gid: vec3<u32>) {
   let isGlass = matExtra.r > 0.05;
   let roughness = clamp(wn.w, 0.04, 1.0);
 
-  if (params.postTuning.z > 0.5) {
+  if (params.postTuning.z > 0.5 && !qr_shadowProbe) {
     let am = textureLoad(albedoMetTex, px, 0);
     let transmission = select(0.0, clamp(matExtra.r, 0.0, 1.0), isGlass);
     let aoMap = materialAO(matExtra);
@@ -1759,7 +2438,7 @@ fn main_lighting_only(@builtin(global_invocation_id) gid: vec3<u32>) {
       rawInd = select(opaqueInd, mix(opaqueInd, rawSpec, transmission), isGlass);
     }
     textureStore(rawGiOutTex, px, vec4<f32>(max(rawInd, vec3<f32>(0.0)), curAO));
-  } else {
+  } else if (writeScratch) {
     // Exact specular buffer for Pass 6b Separable SSSS (same render resolution R!)
     textureStore(rawGiOutTex, px, vec4<f32>(curSpec, 1.0));
   }
@@ -1778,9 +2457,120 @@ fn main_lighting_only(@builtin(global_invocation_id) gid: vec3<u32>) {
   let response = glint * (0.23 * params.reflections.x + 0.13 * params.reflections.y)
                + satin * params.reflections.y * 0.06;
   let specReactive = select(max(specFrac * sharpSpecMask * 0.22, response), 0.0, isGlass);
-  let globalReactive = clamp(params.tuning.y, 0.0, 0.85);
+  var globalReactive = clamp(params.tuning.y, 0.0, 0.85);
+  // The moving shadow has no screen-space velocity on a fixed floor.
+  // Tell the display filter directly when its occluder could have changed.
+  let recMask=receiverMask(wp);
+  let edited=(recMask&select(103u,39u,qr_fieldCarry))!=0u;
+  if((qr_steady||qr_adaptive||qr_retain) && globalReactive>0.5 && globalReactive<0.7){
+    // Bias the reconstruction towards new observations at partially
+    // occluded light sources. Flat regions retain longer display history.
+    let tc=min(px/i32(params.cfg.x),vec2i(params.dims.zw)-1);
+    let v=clamp(textureLoad(directTex,tc,0).rgb,vec3f(0.0),vec3f(1.0));
+    let uncertainty=v*(1.0-v);
+    globalReactive=mix(0.16,globalReactive,smoothstep(0.0,0.075,max(uncertainty.x,max(uncertainty.y,uncertainty.z))));
+  }
+  if ((qr_contour || qr_stableVis) && globalReactive > 0.5 && globalReactive < 0.7) {
+    // A translating light changes shading, but does not move the geometry.
+    // Keep temporal subpixel coverage at silhouettes. Test both sides of
+    // each discontinuity in world space, independent of the shadow contrast.
+    let limit = vec2i(params.dims.xy) - 1;
+    let eye = wp.xyz - params.cameraPos.xyz;
+    let span = max(0.00001, length(eye) / f32(params.dims.y));
+    var gap = 0.0;
+    for (var i = 0; i < 4; i++) {
+      let delta = vec2i((i & 1) * 4 - 2, (i >> 1) * 4 - 2);
+      let other = textureLoad(worldPosTex, clamp(px + delta, vec2i(0), limit), 0);
+      let separation = abs(dot(other.xyz - wp.xyz, wn.xyz));
+      gap = max(gap, select(5.0 * span, separation, other.w > 0.5));
+    }
+    // At a lit rim some of the shading must still follow the light.
+    var edgeResponse = select(0.08, 0.22, qr_stableVis);
+    if(qr_edges){
+      // Thin rails and slot-like gaps can disappear between diagonal
+      // probes. Include the immediate cardinal footprint of the pixel.
+      for(var d=0;d<4;d++){
+        let step=vec2i(select(0,1,(d&1)==0),d&1)*select(-1,1,d<2);
+        let tap=textureLoad(worldPosTex,clamp(px+step,vec2i(0),limit),0);
+        gap=max(gap,select(5.0*span,abs(dot(tap.xyz-wp.xyz,wn.xyz)),tap.w>0.5));
+      }
+      edgeResponse=0.035;
+      if(qr_response || qr_trackDetail){
+        let sensitivity=smoothstep(0.03,0.55,evalRes.response/max(0.01,luma(curCol)));
+        edgeResponse=mix(0.015,0.18,sensitivity);
+        if(qr_prismEdge || qr_prismPulse){
+          edgeResponse=mix(.015,.60,sensitivity);
+        }
+        globalReactive=mix(0.105,globalReactive,sensitivity);
+        if(qr_trackDetail){
+          // A reflection of an emitter can move even under a fixed view.
+          // Use material bandwidth here, since the previous highlight
+          // also has to leave pixels that no longer have a specular peak.
+          let gloss=1.0-smoothstep(0.29,0.58,roughness);
+          let motion=select(0.0,0.72,(u32(params.reflections.w)&8u)!=0u);
+          globalReactive=mix(globalReactive,0.62,max(gloss,motion));
+          if(qr_prismPulse || qr_lampResponse){
+            // A moving lamp can leave deep shadow even on a face still
+            // visible to the camera. Discard more display history only on
+            // faces that receive significant energy from that lamp.
+            edgeResponse=mix(.025,select(.86,.29,qr_lampResponse),sensitivity);
+            globalReactive=mix(globalReactive,.84,sensitivity);
+            if(qr_prismLocal){
+              edgeResponse=mix(.015,select(.16,.44,motion>0.),sensitivity);
+            }
+          }
+        }
+      }
+    }
+    globalReactive = mix(globalReactive, edgeResponse, smoothstep(1.5 * span, 4.0 * span, gap));
+  }
+  if(qr_trackDetail && globalReactive==0.0 && (u32(params.reflections.w)&8u)!=0u){
+    globalReactive=0.25;
+  }
+  // In the depth-guided resolve, curved metals already get a current
+  // sample on changing silhouettes. Avoid also erasing the entire history
+  // on every metal object whenever an unrelated instance moves.
+  let guide=qr_prismWeave && (u32(params.reflections.w)&512u)!=0u;
+  let metal=textureLoad(albedoMetTex,px,0).a;
+  let curved=guide && roughness>.055 && roughness<.30 && !isGlass && metal>.90;
+  if(edited){
+    // A floor shadow needs new illumination now. A moving object's own
+    // silhouette follows its velocity and can retain subpixel coverage.
+    let followsObject=qr_followSurface && textureLoad(geomNormTex,px,0).w>0.5 &&
+      distance(wp.xyz,textureLoad(prevPosPredTex,px,0).xyz)>0.0004;
+    if(!followsObject){
+      var trigger=select(.70,.35,curved);
+      // An offscreen edit changes shading without invalidating geometric
+      // coverage. Let actual camera or object motion bypass this guard.
+      if(qr_driftCorrection && (recMask&8u)!=0u && (u32(params.reflections.w)&8u)==0u &&
+         textureLoad(geomNormTex,px,0).w==0.0){
+        let n=textureLoad(geomNormTex,px,0).xyz;
+        let limit=vec2i(params.dims.xy)-1;
+        let span=distance(wp.xyz,params.cameraPos.xyz)/f32(params.dims.y);
+        var gap=0.0;
+        for(var i=0;i<4;i++){
+          let d=vec2i(select(1,0,(i&1)==1),i&1)*select(-1,1,i<2);
+          let point=textureLoad(worldPosTex,clamp(px+d,vec2i(0),limit),0);
+          gap=max(gap,select(span*6.0,abs(dot(point.xyz-wp.xyz,n)),point.w>0.5));
+        }
+        trigger=mix(trigger,0.06,smoothstep(span,span*3.0,gap));
+      }
+      globalReactive=max(globalReactive,trigger);
+    }
+  }
+  if((qr_prismFast || qr_prismPair || qr_opticalPass) && (u32(params.reflections.w)&64u)!=0u &&
+     roughness<.45 && !isGlass && metal>.35){
+    globalReactive=max(globalReactive,select(.85,.37,curved));
+  }
   let reactive = clamp(max(max(transReactive, specReactive), globalReactive), 0.0, 0.90);
 
-  textureStore(finalOutTex, px, vec4<f32>(curCol, 1.0));
+  // Carry one bounded signal through the upscaler's existing alpha path.
+  // Distance separates foreground from background. Metalness separates
+  // polished wire from adjacent diffuse surfaces even at similar depths.
+  var coverageGuide=1.;
+  if(guide){
+    coverageGuide=(1.-saturate(metal))*(1.-1./(1.+distance(wp.xyz,params.cameraPos.xyz)));
+  }
+  textureStore(finalOutTex, px, vec4<f32>(curCol, coverageGuide));
   textureStore(reactiveOutTex, px, vec4<f32>(reactive, specReactive, max(transReactive, globalReactive), 1.0));
 }

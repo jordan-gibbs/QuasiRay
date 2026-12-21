@@ -40,6 +40,8 @@ export default defineConfig({
         main: resolve(import.meta.dirname, 'index.html'),
         showcase: resolve(import.meta.dirname, 'showcase.html'),
         sdk: resolve(import.meta.dirname, 'examples/basic/index.html'),
+        court: resolve(import.meta.dirname, 'examples/relighting/court.html'),
+        studio: resolve(import.meta.dirname, 'examples/relighting/studio.html'),
       },
       output: {
         manualChunks(id) {

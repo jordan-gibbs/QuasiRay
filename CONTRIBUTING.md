@@ -30,6 +30,8 @@ npm run test:gpu
 
 This renders through the built SDK, moves a rigid object, switches quality and reads back the final image. It verifies that temporal reconstruction reaches the expected resolution. A machine with only a software adapter may take longer to compile the shaders.
 
+For SDK or shader changes, run `npm run test:release` on a native adapter. See [dynamic lighting checks](docs/relighting.md) for coverage, comparison steps and the optional 1080p replays.
+
 For a camera-motion investigation, run `node tools/motion.cjs Kitchen` and then `node tools/motion.cjs Kitchen --fixed` to compare automatic and fixed exposure. The other scenes are `Camera`, `Loft`, `Lion`, `Wine` and `Still`. The tool writes PNGs and JSON under `artifacts/`. It compares an orbit stop to the same renderer after settling. Do not interpret the difference as error against a physical reference.
 
 For a visual change, include the scene, camera preset, browser, adapter, drawing-buffer dimensions, tier, sampling mode and reproduction steps. Include one moving view and one held view when addressing temporal artifacts. Prefer a small reproduction over a full capture archive.

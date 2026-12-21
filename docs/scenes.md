@@ -2,9 +2,11 @@
 
 These scenes isolate problems that were easy to miss with a stationary camera. Each section gives a change you can try in your own project. Links to localhost assume `npm run dev` on the default port.
 
+These images are frames from QuasiRay’s WebGPU renderer. For the rangefinder and bronze studies, we used a dark backdrop and warm and cool lights to make the material response easier to see. The lab links open the original lighting setups.
+
 ## The kitchen · Break up the highlight before adding more detail
 
-[Orbit the kitchen](https://quasiray.pages.dev/) · [Lighting and placement](../src/scenes/kitchenOrbitScene.ts) · [Fruit finish](../src/scenes/fruitFinish.ts)
+[Orbit the kitchen](https://quasiray.pages.dev/kitchen) · [Lighting and placement](../src/scenes/kitchenOrbitScene.ts) · [Fruit finish](../src/scenes/fruitFinish.ts)
 
 Drag to orbit, hold Shift and drag to pan, and scroll to zoom. Double-click or press Home to reset the view.
 
@@ -18,7 +20,7 @@ The kitchen also gives a useful starting point for scale. It uses an HDR panoram
 
 [Open the camera](http://localhost:5173/?mode=lab&scene=leica-hero) · [Glass preparation](../src/scenes/leicaHeroScene.ts) · [Dielectric trace](../src/experiments/shaders/traceDielectric.wgsl)
 
-![Rangefinder lens and viewfinder](gallery/02-rangefinder.png)
+![Rangefinder lens and viewfinder](gallery/02-rangefinder.webp)
 
 The objective and the flat viewfinder windows shared material information. Their light paths are different. The loader separates closed components from open sheets. The polished solid uses a dedicated path to reduce speckle. The windows use zero thickness and infinite attenuation distance.
 
@@ -39,7 +41,7 @@ Reserve `opticalGlass` for a solid polished optic. Inspect the mesh boundaries i
 
 [Open the loft](http://localhost:5173/?mode=lab&scene=sunlit-loft&preset=5) · [Bottle materials](../src/scenes/sunlitLoftScene.ts) · [Model and textures](../public/assets/sunlit_loft/wine_bottles_01)
 
-![Two bottles with translucent glass and cutout labels](gallery/03-bottles-in-the-loft.png)
+![Two bottles with translucent glass and cutout labels](gallery/03-bottles-in-the-loft.webp)
 
 The labels showed black rectangles when the transparent border was lost. Two label images now carry alpha in PNGs. Follow the glTF image references when converting textures. A JPEG with the same base name can discard that information.
 
@@ -47,7 +49,7 @@ Separate the glass shell from the liquid. The loft uses index of refraction 1.52
 
 ## Glass dragon · Follow the checkered cloth through the glass
 
-[![Amber glass dragon and a checkered backdrop](gallery/06-glass-dragon.png)](gallery/06-glass-dragon.png)
+[![Amber glass dragon and a checkered backdrop](gallery/06-glass-dragon.webp)](gallery/06-glass-dragon.webp)
 
 Follow a check across the dragon’s back to see how refraction bends the pattern. The thin horns stay pale gold while the thicker body turns deep amber. That shift comes from the distance light travels through the glass.
 
@@ -57,7 +59,7 @@ This frame came from the real-time renderer using the [Dragon Attenuation sample
 
 [Open the room](http://localhost:5173/?mode=lab&scene=sunlit-loft) · [Scene setup](../src/scenes/sunlitLoftScene.ts)
 
-![Sunlight and window shadows in the loft](gallery/01-lounge.png)
+![Sunlight and window shadows in the loft](gallery/01-lounge.webp)
 
 The room has a known opening on the negative X wall. For this specific layout the renderer can reject some exterior light rays that cannot pass through the window. Only pass an `interiorAperture` for a room that meets those assumptions. Omit it for an open model or a room with other openings.
 
@@ -67,7 +69,7 @@ If indirect light disappears, temporarily remove the aperture hint, disable auto
 
 | [White studio](http://localhost:5173/?mode=lab&scene=photoscanned-studio) | [Bronze lion](http://localhost:5173/?mode=lab&scene=lion-studio) |
 | --- | --- |
-| ![White studio sculptures](gallery/04-white-studio.png) | ![Grazing highlights on the bronze lion](gallery/05-bronze-detail.png) |
+| ![White studio sculptures](gallery/04-white-studio.webp) | ![Grazing highlights on the bronze lion](gallery/05-bronze-detail.webp) |
 
 In the [studio loader](../src/scenes/photoscannedStudioScene.ts), a texture with roughness data might be a grayscale image or a packed occlusion, roughness and metalness map. Interpreting the red channel as occlusion on a grayscale map can create dark patches. Inspect the file and its glTF bindings first.
 

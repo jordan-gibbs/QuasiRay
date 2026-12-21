@@ -1,6 +1,6 @@
 {
   "name": "quasiray",
-  "version": "0.1.0-alpha.1",
+  "version": "0.2.0-alpha.1",
   "private": true,
   "license": "MIT",
   "repository": {
@@ -26,7 +26,10 @@
     "preview:demo": "vite preview --outDir dist-demo",
     "test": "npm run typecheck && node --test tests/*.test.mjs",
     "check": "npm test && npm run build && node scripts/check-build.mjs",
-    "test:gpu": "npm run build:sdk && node tools/sdk-smoke.mjs"
+    "test:gpu": "npm run build:sdk && node tools/sdk-smoke.mjs && node tools/sdk-matrix.mjs --quick",
+    "test:scans": "npm run build:sdk && node tools/sdk-scans.mjs --sheet",
+    "test:showcase": "npm run build:sdk && npm run prebuild:lab && node tools/sdk-showcase.mjs --preview",
+    "test:release": "npm run check && node tools/sdk-smoke.mjs && node tools/sdk-lifecycle.mjs && node tools/sdk-matrix.mjs --standard --report --sheet && node tools/sdk-matrix.mjs --report --sheet && node tools/sdk-showcase.mjs --preview && node tools/sdk-scans.mjs --sheet"
   },
   "dependencies": {
     "@pmndrs/upscaler": "^0.6.0",

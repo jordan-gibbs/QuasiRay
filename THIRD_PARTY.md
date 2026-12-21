@@ -11,7 +11,7 @@ The [MIT license](LICENSE) covers the original QuasiRay code and documentation. 
 | [three-mesh-bvh](https://github.com/gkjohnson/three-mesh-bvh) | Reference renderer dependency | [MIT](third-party/three-mesh-bvh.LICENSE) |
 | [@pmndrs/upscaler](https://github.com/pmndrs/upscaler) | Temporal reconstruction, including AMD FidelityFX work | [MIT and AMD notices](third-party/pmndrs-upscaler.LICENSE) |
 
-The kitchen demo uses a self-hosted Latin subset of [Google Sans](https://fonts.google.com/specimen/Google+Sans) under the [SIL Open Font License 1.1](src/fonts/OFL.txt).
+The interactive viewer and kitchen use a self-hosted Latin subset of [Google Sans](https://fonts.google.com/specimen/Google+Sans) under the [SIL Open Font License 1.1](src/fonts/OFL.txt).
 
 The SDK keeps Three.js and the upscaler external. Its archive includes the notice for the adapted path tracer code. Build and native test tools are installed separately from their lockfiles. The experimental neural texture modules are disabled. No neural model weights are distributed.
 
@@ -34,4 +34,4 @@ The [standalone kitchen credits](public/assets/still_life/ORBIT_CREDITS.txt) tra
 
 ### Glass dragon
 
-The [glass dragon](docs/gallery/06-glass-dragon.png) is a research render of [Khronos Dragon Attenuation](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/DragonAttenuation). The scan is © 1996 Stanford University Computer Graphics Laboratory. Conversion and cleanup are © 2017 Morgan McGuire, Computer Graphics Archive. Adobe provided the CC0 cloth backdrop. The [Stanford Graphics Library terms](https://github.com/KhronosGroup/glTF-Sample-Assets/blob/main/LICENSES/LicenseRef-Stanford-Graphics.txt) restrict commercial use of the scan and resulting images. The model is excluded from this distribution.
+The [glass dragon](docs/gallery/06-glass-dragon.webp) is a research render of [Khronos Dragon Attenuation](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/DragonAttenuation). The scan is © 1996 Stanford University Computer Graphics Laboratory. Conversion and cleanup are © 2017 Morgan McGuire, Computer Graphics Archive. Adobe provided the CC0 cloth backdrop. The [Stanford Graphics Library terms](https://github.com/KhronosGroup/glTF-Sample-Assets/blob/main/LICENSES/LicenseRef-Stanford-Graphics.txt) restrict commercial use of the scan and resulting images. The model is excluded from this distribution.

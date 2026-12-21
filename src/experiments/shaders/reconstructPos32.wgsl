@@ -142,23 +142,40 @@ fn main(
       var gN = crossN * inverseSqrt(l2);
       if (dot(gN, fallbackN) < 0.0) { gN = -gN; }
       // V52.1 Reject 45-deg cross-corner finite-difference normals (cos(45)=0.707) at 90-deg wall corners & thin moldings!
-      if (dot(gN, fallbackN) >= 0.78) {
+
+      let planeAgreement=dot(gN,fallbackN);
+      var accept=planeAgreement>=.9994;
+      if(!accept && planeAgreement>=.78){
+        // Inspect only the two taps used to form this normal, and only
+        // when the candidate deviates from the interpolated normal.
+        let ax=px+vec2i(select(1,-1,lenL2<lenR2),0);
+        let ay=px+vec2i(0,select(1,-1,lenU2<lenD2));
+        let nx=textureLoad(worldNormTex,ax,0).xyz;
+        let ny=textureLoad(worldNormTex,ay,0).xyz;
+        let agree=min(dot(nx,fallbackN),dot(ny,fallbackN));
+        accept=agree>=.7071;
+      }
+      if(accept){
         geomN = gN;
       }
     }
   }
 
-  // Exact Per-Object Rigid-Body Motion Vector Prediction for actively moving/rotating dynamic TLAS instances:
-  // Zero cost when static (numMovingDyn == 0); O(1) rotated OBB check when rotating/moving!
+  // Bounding boxes overlap at floor contacts and through openings. For
+  // tagged opaque fragments use the raster winner to select its transform.
   var predPrevPos = pC.xyz;
   var dynSlotId = 0.0;
   let numDyn = min(params.dims.z, 15u);
   if (numDyn > 0u) {
+    let tag = textureLoad(matExtra, px, 0).r;
+    let known = qr_rasterSlots && abs(tag)<=0.05;
+    let owner = round(tag*1024.0);
     let eps = vec3<f32>(0.0025);
     for (var di = 0u; di < numDyn; di = di + 1u) {
       let inst = params.dynInsts[di];
+      if (known && owner!=inst.localMinId.w) { continue; }
       let localP = (inst.invCurModel * vec4<f32>(pC.xyz, 1.0)).xyz;
-      if (all(localP >= inst.localMinId.xyz - eps) && all(localP <= inst.localMaxAct.xyz + eps)) {
+      if (known || (all(localP >= inst.localMinId.xyz - eps) && all(localP <= inst.localMaxAct.xyz + eps))) {
         predPrevPos = (inst.prevModel * vec4<f32>(localP, 1.0)).xyz;
         dynSlotId = inst.localMinId.w;
         break;
@@ -176,7 +193,18 @@ fn main(
     }
   }
 
-  textureStore(worldPos32Out, px, pC);
+  // XYZ is always the world point. W is zero for sky and positive for
+  // surfaces. Encode the swept visibility bits above 1 in the opt-in
+  // path. Consumers of position use xyz with an explicit homogeneous 1.
+  let flags=casterMask(pC.xyz) | fieldMask(pC.xyz,geomN);
+
+  // Under raster slots the opaque material tag is slot/1024. Values outside
+  // [1,15] are not trackable opaque meshes. W was 1 + integer visibility
+  // flags. A 1/32 fraction fits exactly and both integer casts and nearest
+  // rounding still recover every flag. Sky stays 0.
+  let tag=textureLoad(matExtra,px,0).r;
+  let owner=select(0.,round(tag*1024.),qr_rasterSlots && tag>0. && tag<=15./1024.);
+  textureStore(worldPos32Out, px, vec4f(pC.xyz,1.+f32(flags)+owner/32.));
   // Preserve positive motion slots. Negative, exactly representable fp16
   // keys prevent history from crossing glass, labels and subsurface meshes.
   // Object IDs are integers in [1,2048]. Signed glass material IDs are
@@ -184,6 +212,7 @@ fn main(
   var historyKey = dynSlotId;
   if (dynSlotId == 0.0) {
     let mat = textureLoad(matExtra, px, 0);
+    if (qr_keepId && abs(mat.r)<=0.05) { historyKey=round(mat.r*1024.0); }
     if (mat.r < -0.05) { historyKey = -mat.b; }
     if (mat.r > 0.05) {
       let id = textureLoad(albedoMet, px, 0).a;
@@ -194,5 +223,9 @@ fn main(
   }
   textureStore(geomNormOut, px, vec4<f32>(geomN, historyKey));
   textureStore(prevPosPredOut, px, vec4<f32>(predPrevPos, 1.0));
-  textureStore(velocityOut, px, vec4<f32>(velNdc, 0.0, 0.0));
+  // XY remains unjittered NDC velocity. Z measures the change in the actual
+  // viewing ray (chord length). Camera rotation alone produces no change.
+  let v0 = normalize(params.cameraPos.xyz - pC.xyz);
+  let v1 = normalize(params.prevCameraPos.xyz - predPrevPos);
+  textureStore(velocityOut, px, vec4<f32>(velNdc, distance(v0, v1), 0.0));
 }

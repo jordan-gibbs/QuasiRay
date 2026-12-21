@@ -18,7 +18,8 @@ await build({
     target: 'es2022',
     outDir: out,
     emptyOutDir: true,
-    rolldownOptions: { external: [/^three(?:\/|$)/, /^@pmndrs\/upscaler\//] },
+    // Do not embed source module paths in the standalone package.
+    rolldownOptions: { experimental: { attachDebugInfo: 'none' }, external: [/^three(?:\/|$)/, /^@pmndrs\/upscaler\//] },
   },
 });
 
