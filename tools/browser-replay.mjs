@@ -12,10 +12,12 @@ import { makeCourt, Space, LightBalls, fitView, openingView, seedCourt, skyMap,
 const output=document.querySelector('output')
 const options=new URLSearchParams(location.search)
 const rigid=options.has('rigid'),lights=options.has('lights')
+const columnOnly=!lights && options.has('column')
 const sky=options.has('daylight')?'daylight':'dusk'
 const look=courtLooks[sky]
 const scans=options.has('scans')
-const label=scans?'Five scans · Two lenses':sky+' · '+(rigid?'Movable shell':'Fixed shell')+(lights?' · Light motion only':'')
+const label=scans?'Five scans · Two lenses':sky+' · '+(rigid?'Movable shell':'Fixed shell')+
+  (lights?' · Light motion only':columnOnly?' · Moving column and lights':'')
 const fail=e=>{output.textContent='Replay failed. '+e.message;console.error(e)}
 const display=lines=>{output.textContent=lines.join('\n')}
 
@@ -26,12 +28,12 @@ function courtReplay(width,height){
   fitView(camera,width/height)
   openingView(camera,target)
   seedCourt(balls,camera,target)
-  const move=courtMotion(world,camera,target)
+  const move=courtMotion(world,camera,target,{columnOnly})
   const roots=[...world.objects.values()]
   if(rigid)roots.push(world.shell)
   return {scene:world.scene,camera,
     settings:{hdri:skyMap(),hdriExposure:look.exposure,dynamicObjects:roots,bloom:{strength:.022},lensOptics:{vignette:.18}},
-    description:lights?'Three bouncing lights':'Moving camera, glass, column and three lights',
+    description:lights?'Three bouncing lights':columnOnly?'Moving column and three lights':'Moving camera, glass, column and three lights',
     move(i,total){
       if(!lights)move(i,total)
       balls.advance(.5/60)

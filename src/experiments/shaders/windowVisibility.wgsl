@@ -86,7 +86,7 @@ fn prepareOptics(id:vec2u,lane:u32,glass:bool,request:bool){
   // The mode is uniform. All lanes, including padding, reach both
   // barriers in capture mode. A replay never allocates or synchronizes.
   let mode=(params.lightMotion.x>>12u)&3u;
-  if(mode==0u){return;}
+  if(mode==0u || (!glass && (params.lightMotion.w>>16u)!=0u)){return;}
   let dims=(params.dims.zw+7u)/8u;
   let tile=id.x/8u+(id.y/8u)*dims.x;
   let channel=select(1u,0u,glass);
@@ -113,6 +113,28 @@ fn prepareOptics(id:vec2u,lane:u32,glass:bool,request:bool){
   if(glass){opticalSlot=pixel;}else{receiverSlot=pixel;}
 }
 
+// A moved opaque can remove the original hit, separate a contact, or
+// enter the segment before the recorded endpoint (including a sky miss).
+// Re-test only the changed slots. No traversal order or tint is cached.
+fn reusableSegment(p:vec3f,d:vec3f,record:vec4u,edits:u32)->bool{
+  if(record.x==0u){return false;}
+  if(record.x!=0xffffffffu){
+    let slot=(record.x>>24u)&15u;
+    if((edits&(1u<<slot))!=0u || (record.x&0x10000000u)!=0u){return false;}
+  }
+  let inv=safeInvDir(d);
+  let far=bitcast<f32>(record.y)+.0001;
+  var mask=edits;
+  while(mask!=0u){
+    let i=firstTrailingBit(mask);
+    let hi=params.instances[i].aabbMaxActive;
+    if(hi.w>.5 && intersectAABB(p,inv,0.,far,params.instances[i].aabbMinRoot.xyz,hi.xyz)<1.e29){
+      return false;
+    }
+    mask&=mask-1u;
+  }
+  return true;
+}
 fn traceOpticalHit(p:vec3f,d:vec3f,t:f32,media:GlassMedia)->HitInfo{
   let inverse=media.outer.w/media.inner.w;
   criticalCosine2=1.-inverse*inverse;
@@ -122,7 +144,16 @@ fn traceOpticalHit(p:vec3f,d:vec3f,t:f32,media:GlassMedia)->HitInfo{
   opticalNext++;
   let replay=(params.lightMotion.x&8192u)!=0u;
   opticalRecord=vec4u(0u);
-  if(canStore && replay){opticalRecord=opticalPool.entries[slot];}
+  if(canStore && replay){
+    opticalRecord=opticalPool.entries[slot];
+    let edits=params.lightMotion.w>>16u;
+    if(edits!=0u && !reusableSegment(p,d,opticalRecord,edits)){
+      // The rest of the path may take different branches and use a
+      // different number of intersections. Trace its entire suffix.
+      opticalRecord=vec4u(0u);
+      opticalSlot=0u;
+    }
+  }
   let hit=traceOpticalSurface(p,d,t,120.,false);
   if(canStore && !replay){opticalPool.entries[slot]=opticalRecord;}
   criticalCosine2=0.;
@@ -407,6 +438,14 @@ fn opticalEmitter(path:GlassPath,b:OpticalRay)->vec4f{
   }
   return value;
 }
+// evalGeomNormal and lensFootprint use these four neighbors. A moving
+// opaque silhouette must not change the primary ray under a cached path.
+// Require an all-glass stencil both at capture and during partial replay.
+fn glassInterior(c:vec2i)->bool{
+  if(any(c<=vec2i(0)) || any(c+1>=vec2i(params.dims.zw))){return false;}
+  return min(min(textureLoad(matExtraTex,c+vec2i(1,0),0).r,textureLoad(matExtraTex,c-vec2i(1,0),0).r),
+             min(textureLoad(matExtraTex,c+vec2i(0,1),0).r,textureLoad(matExtraTex,c-vec2i(0,1),0).r))>.05;
+}
 fn opticalDetail(c:vec2i,material:vec4f,wn:vec4f,wp:vec4f,am:vec4f)->vec3f{
   let ray=normalize(wp.xyz-params.cameraPos.xyz);
   let n=normalize(wn.xyz);
@@ -426,8 +465,16 @@ fn opticalDetail(c:vec2i,material:vec4f,wn:vec4f,wp:vec4f,am:vec4f)->vec3f{
   // direction or radius change starts all three sun connections afresh.
   let sunSlot=opticalSlot+64u*opticalDepth;
   opticalSun=vec4u(0xffffffffu);
-  if(opticalSlot>0u && (params.lightMotion.x&16384u)!=0u){
-    opticalSun=opticalPool.entries[sunSlot];
+  let partial=(params.lightMotion.w>>16u)!=0u;
+  if(opticalSlot>0u){
+    if((params.lightMotion.x&8192u)==0u){
+      opticalSun.w=u32(glassInterior(c));
+    }else{
+      let old=opticalPool.entries[sunSlot];
+      if(partial && (old.w==0u || !glassInterior(c))){opticalSlot=0u;}
+      if((params.lightMotion.x&16384u)!=0u){opticalSun=old;}
+      opticalSun.w=old.w;
+    }
   }
   var ghost:InternalReflection;
   for(var branch=0u;branch<3u;branch++){
@@ -470,7 +517,7 @@ fn opticalDetail(c:vec2i,material:vec4f,wn:vec4f,wp:vec4f,am:vec4f)->vec3f{
       result+=remaining*lensRadiance(path,params.lights[0].posType.xyz,branch,remaining,true);
     }
   }
-  if(opticalSlot>0u){opticalPool.entries[sunSlot]=opticalSun;}
+  if(opticalSlot>0u && !partial){opticalPool.entries[sunSlot]=opticalSun;}
   return clamp(result*params.tuning.y,vec3f(0.),vec3f(65000.));
 }
 
@@ -549,6 +596,11 @@ fn traceWindows(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocatio
   var m=vec4f(0.);
   if(valid){m=textureLoad(matExtraTex,c,0);}
   prepareOptics(id.xy,lane,true,m.r>.05);
+  // A later disocclusion may reveal a pixel that never traced a path in
+  // this tile. Clear its eligibility before any early return on capture.
+  if(opticalSlot>0u && (params.lightMotion.x&4096u)!=0u){
+    opticalPool.entries[opticalSlot+64u*opticalDepth].w=0u;
+  }
   if(!valid || m.r<=.05){return;}
   let area=atomicLoad(&opticalPool.visible);
   let detail=1.-smoothstep(f32(fullOpticalArea),PI*335.*335.,f32(area));

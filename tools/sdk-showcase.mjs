@@ -63,8 +63,9 @@ const width=1920,height=1080
 // Both runs require real queue completion and record every frame, even stalls.
 const daylight=process.argv.includes('--daylight')
 const mixed=process.argv.includes('--mixed'),lights=process.argv.includes('--lights')
-assert(Number(daylight)+Number(mixed)+Number(lights)<=1,'Choose only one replay mode')
-const single=mixed||lights
+const columnOnly=process.argv.includes('--column')
+assert(Number(daylight)+Number(mixed)+Number(lights)+Number(columnOnly)<=1,'Choose only one replay mode')
+const single=mixed||lights||columnOnly
 const pace=process.argv.includes('--pace')
 const pollBackoff=process.argv.includes('--poll-backoff')
 const profile=process.argv.includes('--profile')
@@ -164,8 +165,8 @@ async function run(){
           continue
         }
         const arm=camera.position.clone().sub(target)
-        const move=mixed?courtMotion(world,camera,target):null
-        const poses=single?[mixed?'mixed':'lights']:studio?['key','lights']:['orbit','lights']
+        const move=mixed||columnOnly?courtMotion(world,camera,target,{columnOnly}):null
+        const poses=single?[mixed?'mixed':columnOnly?'column':'lights']:studio?['key','lights']:['orbit','lights']
         for(const pose of poses){
           if(pose==='lights' && !single){
             if(studio){

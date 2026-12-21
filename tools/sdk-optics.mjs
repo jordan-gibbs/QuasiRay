@@ -6,6 +6,7 @@ import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
 import {pathToFileURL} from 'node:url'
 import {QuasiRayRenderer,setLightSphere} from '../dist-sdk/index.js'
+import {BoxGeometry,Mesh,MeshStandardMaterial} from 'three/webgpu'
 import {gpuTarget} from './gpu-target.mjs'
 import {fixture} from './lighting-fixtures.mjs'
 import {opticalShape,shapes} from './optical-shapes.mjs'
@@ -119,6 +120,39 @@ function checkSpheres(engine,label){
   assert(!data.subarray(offset).some(x=>x!==0),'Stale glass volume on '+label)
 }
 
+// Camera-facing silhouette, transmitted rays, and objects disappearing
+// while another one continues to move. The first box starts over the lens
+// to exercise pixels that had no stored path when the pool was allocated.
+function occluders(scene){
+  function box(x,z,color){
+    const mesh=new Mesh(new BoxGeometry(.31,1.85,.22),new MeshStandardMaterial({color}))
+    mesh.userData.dynamicGI=true
+    mesh.position.set(x,.95,z)
+    scene.add(mesh)
+    return mesh
+  }
+  const near=box(coverage?1.9:.4,1.1,0xd01d38),far=box(-1.48,-1.24,0x15b87c)
+  // Start above the native budget, then occlude enough glass to switch
+  // grids while old tiles are still present and the camera is fixed.
+  if(coverage)near.scale.x=2.8
+  return frame=>{
+    if(frame>=7 && frame<=17){
+      near.position.x=.4+Math.sin((frame-6)*.55)*1.24
+      near.visible=frame!==10 && frame!==11
+      if(frame<=12)far.position.x+=.33
+      if(frame===14)far.visible=false
+      if(frame===16)far.visible=true
+      return true
+    }
+    if(frame>=46 && frame<=54){
+      far.rotation.y+=.21
+      far.position.x-=.21
+      return true
+    }
+    return false
+  }
+}
+
 async function replay(gpu,renderer,forceFresh) {
   const Renderer=forceFresh?controlRenderer:QuasiRayRenderer
   const hashes=[],areas=[]
@@ -127,6 +161,8 @@ async function replay(gpu,renderer,forceFresh) {
   try {
     for(const name of cases){
       const f=varied?opticalShape(name):fixture(name)
+      const move=name==='clear-glass'?occluders(f.scene):null
+      let editedSlots=0,switchedToNative=false
       // Exercise all eight slots, including the shared final channel, across
       // hide, wake, source removal and the transition back to one light.
       if(name==='moving-glass'){
@@ -178,6 +214,7 @@ async function replay(gpu,renderer,forceFresh) {
       const radius=f.source.userData.shadowRadius
       const lamp=f.emitters[0],power=lamp?.intensity,localRadius=lamp?.userData.shadowRadius
       for(let frame=0;frame<frames;frame++){
+        const partial=move?.(frame)
         lamp?.position.set(Math.sin(frame*.17)*1.34,1.4+.32*Math.cos(frame*.3),1.12)
         // Keep glass paths fixed while changing finite visibility and power.
         if(lamp){
@@ -238,14 +275,31 @@ async function replay(gpu,renderer,forceFresh) {
         if(replay)replayed++
         if(forceFresh || frame>=edits || name==='plaster' || [0,20,23,27,28,29,30,34,38,41,45,56].includes(frame)){
           assert(!replay,'Stale surface path on '+label)
+        }else if(partial){
+          const mask=new Uint32Array(engine.scratchTraceAb,4284,1)[0]>>>16
+          assert(replay && mask!==0,'No partial replay on '+label)
+          // The second box stops moving before the first one. Any path
+          // that touched either one must still be validated against both.
+          if(frame===7){
+            assert((mask&(mask-1))!==0,'Expected two moving roots on '+label)
+            editedSlots=mask
+          }
+          if(frame<=17)assert.equal(mask,editedSlots,'Lost a changed root on '+label)
+          else assert.equal(mask&(mask-1),0,'Stale edit mask after recapture on '+label)
+          assert(!(flags&16384),'Sun reused across opaque motion on '+label)
+        }else if(move && (frame===18 || frame===55)){
+          assert.equal((flags>>12)&3,1,'Missing recapture after opaque motion on '+label)
         }else if([4,5,6,8,11,18,61].includes(frame)){
           assert(replay,'No path reuse on '+label)
           assert.equal(!!(flags&16384),![4,6,11].includes(frame),'Unexpected sun visibility reuse on '+label)
         }
-        if(probe && (frame===2 || frame===8 || frame>=edits)){
+        if(probe && (frame===2 || frame===6 || partial || frame>=edits)){
           const area=await probe.read(engine,label)
           assert(area>=0&&area<=width*height,'Bad optical count on '+label)
-          if(frame===8)assert.equal(area,areas.at(-1),'Lighting changed coverage on '+label)
+          if(frame===6)assert.equal(area,areas.at(-1),'Lighting changed coverage on '+label)
+          if(move && frame===6)assert(area>352566,'Expected initial coarse glass on '+label)
+          if(partial && area>0 && area<225000)switchedToNative=true
+          if(move && frame===17)assert(switchedToNative,'Missing partial reveal on '+label)
           areas.push(area)
         }
         const pixels=await gpu.pixels()

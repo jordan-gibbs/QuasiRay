@@ -309,6 +309,8 @@ export class HybridGaussianPtEngine {
   private traceWindows?: ScenePipeline;
   private windowPipeline?: ScenePipeline;
   private opticalValid=false;
+  // Opaque TLAS slots changed since the glass paths were captured.
+  private opticalEdits=0;
   private opticalDepthKey=0;
   private readonly opticalProjection=new THREE.Matrix4();
   private readonly layerCoverage:boolean;
@@ -1876,9 +1878,16 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
   /** v1.0 Zero-Rebuild (<0.15 ms) Multi-Object 16-Instance Dynamic TLAS Refit! */
   public refitDynamicScene(): void {
     if (!this.bvhData || this.bvhData.dynamicInstances.length === 0) return;
-    this.opticalValid=false;
     refitDynamicInstances(this.bvhData);
     for (const entry of this.bvhData.dynamicInstances) {
+      // A refit may update several roots, including one below the motion
+      // threshold. Track every edit relative to the immutable capture.
+      const active=entry.slot*TLAS_INSTANCE_FLOATS+39;
+      if(this.opticalValid && (this.instanceUniformData[active]!==this.bvhData.instanceUniformData[active] ||
+          !entry.curModelMatrix.equals(entry.prevModelMatrix))){
+        if(entry.hasTransmissive)this.opticalValid=false;
+        else this.opticalEdits|=1<<entry.slot;
+      }
       this.world.moved(this.instanceUniformData, this.bvhData.instanceUniformData, entry.slot, entry.movedThisFrame);
     }
     this.instanceCount = this.bvhData.instanceCount;
@@ -2775,22 +2784,29 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
       // Only centered native samples have deterministic primary glass paths.
       // Test exact transforms, including edits below the motion thresholds.
       const capture=refineGlass && this.nativeFootprints &&
-        !geometryMoved && !particlesActive && !hardReset && (this.nativeVisibilityBuffer?.size ?? 0)>32 &&
+        !particlesActive && !hardReset && (this.nativeVisibilityBuffer?.size ?? 0)>32 &&
         maxMatDiff===0 && this.prevCamPos.equals(camPos) && this.hasPrevViewProj &&
         this.bvhData?.dynamicInstances.every(obj=>!obj.root.visible || obj.curModelMatrix.equals(obj.root.matrixWorld));
       // glassBudget uses bits 8..12 and bit 4. An aperture also changes
       // which visibility estimator is appropriate at the exit surface.
       const depthKey=(traceFlags&0x1f10)|(this.interiorAperture?1:0);
-      const replay=this.opticalValid && depthKey===this.opticalDepthKey && this.opticalProjection.equals(jitteredProj);
-      opticalMode=capture ? (replay?2:1) : 0;
-      if(capture)this.opticalProjection.copy(jitteredProj);
+      // During opaque motion keep the original paths, validating individual
+      // segments on the GPU. Refresh the whole pool when motion stops, so
+      // newly uncovered pixels and sun receivers get a complete history.
+      const replay=this.opticalValid && depthKey===this.opticalDepthKey && this.opticalProjection.equals(jitteredProj) &&
+        (geometryMoved ? this.opticalEdits!==0 : this.opticalEdits===0);
+      const movingGlass=geometryMoved && this.bvhData?.dynamicInstances.some(obj=>obj.hasTransmissive && obj.movedThisFrame);
+      opticalMode=capture && !movingGlass ? (replay?2:1) : 0;
+      if(opticalMode!==2)this.opticalEdits=0;
+      if(opticalMode===1)this.opticalProjection.copy(jitteredProj);
       this.opticalDepthKey=depthKey;
-      this.opticalValid=!!capture;
+      this.opticalValid=opticalMode!==0;
       new Uint32Array(ab, 4272, 4).set([
         (this.diskFilter && (!geometryMoved || mixedEdit) && !particlesActive ? unchangedShadows : 0) | (separate?256:0) | (groupLobes?1024:0) | (useReflectionLinks?0x80000000:0) | (finiteVisibility?2048:0) |
-          (additionalMask<<16) | (opticalMode<<12) | (opticalMode===2 && fixedSun?16384:0),
+          (additionalMask<<16) | (opticalMode<<12) | (opticalMode===2 && !this.opticalEdits && fixedSun?16384:0),
         lightChanged !== 0 && !propOnly && sourceMotion ? 1 : 0,
-        this.diskFilter && lightChanged === 2 && !propOnly ? 1 : 0, this.recoveringDisks | (causticsActive?256:0) | (stableGlass?512:0) | (causticMask===0?1024:0) | (refineGlass?2048:0),
+        this.diskFilter && lightChanged === 2 && !propOnly ? 1 : 0,
+        this.recoveringDisks | (causticsActive?256:0) | (stableGlass?512:0) | (causticMask===0?1024:0) | (refineGlass?2048:0) | (this.opticalEdits<<16),
       ]);
       if(this.solar){
         // visit.hi.w is reserved for the per-frame native contact phase.
