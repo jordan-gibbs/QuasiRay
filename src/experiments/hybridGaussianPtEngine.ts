@@ -1159,15 +1159,15 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     this.causticResolvePipeline = new ScenePipeline(device, 'HybridCausticResolveV9', causticModule, 'resolveCaustics');
 
     const pair = (constants?: Record<string, number>): [ScenePipeline, ScenePipeline] => [
-      new ScenePipeline(device, 'HybridTraceEvenV15', traceModule, 'mainEven', constants),
-      new ScenePipeline(device, 'HybridTraceOddV15', traceModule, 'mainOdd', constants)
+      new ScenePipeline(device, 'Trace reflections', traceModule, 'tracePhase', { ...constants, traceGloss: 1 }),
+      new ScenePipeline(device, 'Trace lighting', traceModule, 'tracePhase', constants)
     ];
     this.traceFull = pair();
     this.traceOpaque = this.weave ? pair({ opaqueBounceOnly: 1 }) : this.traceFull;
     this.glass = new ScenePipeline(device, 'TraceGlass', glassModule, 'main');
     this.legacyTaa = new ScenePipeline(device, 'HybridUpsampleTaaV10', legacyModule, 'main');
 
-    // Start the two longest jobs before the BVH has been built. This is only
+    // Start compiling both trace stages before building the BVH. This is only
     // a queue hint. The uploaded triangle counts select the actual pipelines,
     // including after any scene change or material edit.
     let likelyGlass = !this.weave || !initialScene;
@@ -3339,7 +3339,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
       pass.end();
     }
 
-    // Pass 2 (V15.5): Zero-Barrier Single-Pass Half-Width Checkerboard Split (0 GPU drain stalls, 1x G-Buffer read!)
+    // Both trace stages use the same padded queue and checkerboard mapping.
     {
       const halfW = Math.ceil(this.traceW / 2);
       const wgX = useRayQueue ? Math.ceil(halfW / 16) * 2 : Math.ceil(halfW / 8);
@@ -3372,46 +3372,10 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
         pass.dispatchWorkgroups(wgX,wgY,2);
         pass.end();
       }
-      const pair = this.tracePair();
-      const traceEvenPipeline = pair[0].get(), traceOddPipeline = pair[1].get();
-      const bgEven = this.getBg(`p2e_${this.hasTransmissive}_${gActiveIdx}_${gCur}_${tRead}`, () =>
-        this.device.createBindGroup({
-          layout: traceEvenPipeline.getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: { buffer: this.traceUniformBuf } },
-            { binding: 1, resource: this.getView(curWorldPosTex) },
-            { binding: 2, resource: this.getView(worldNormGPU) },
-            { binding: 3, resource: this.getView(albedoMetGPU) },
-            { binding: 4, resource: this.getView(matExtraGPU) },
-            { binding: 5, resource: this.getView(this.albedoAtlasTex!) },
-            { binding: 6, resource: this.atlasSampler },
-            { binding: 22, resource: this.getView(this.surfaceAtlasTex!) },
-            { binding: 23, resource: { buffer: this.surfaceMaterialsBuf! } },
-            { binding: 24, resource: this.getView(emissiveGPU) },
-            { binding: 7, resource: { buffer: this.bvhNodesBuf! } },
-            { binding: 8, resource: { buffer: this.triGeomBuf! } },
-            { binding: 9, resource: { buffer: this.triShadeBuf! } },
-            { binding: 10, resource: { buffer: gOut } },
-            { binding: 11, resource: { buffer: this.hashMetaBuf! } },
-            { binding: 12, resource: { buffer: this.hashIndicesBuf! } },
-            { binding: 14, resource: { buffer: this.candResBuf! } },
-            { binding: 15, resource: this.getView(this.rawDirectTex!) },
-            { binding: 16, resource: this.getView(this.rawSpecTex!) },
-            { binding: 17, resource: this.getView(this.rawEmiNeeTex!) },
-            { binding: 18, resource: this.getView(this.hdriGpu.texture) },
-            { binding: 19, resource: this.hdriGpu.sampler },
-            { binding: 21, resource: this.getView(curGeomNormTex) },
-            { binding: 25, resource: this.getView(this.traceJobs!) },
-            { binding: 26, resource: this.getView(this.tempIndPair![tRead]) },
-            { binding: 27, resource: this.getView(visibilityInput) },
-            { binding: 28, resource: this.getView(this.tempSpecPair![tRead]) },
-            ...(this.localCaster?[{binding:30,resource:{buffer:this.surfelUniformBuf}}]:[]),
-          ],
-        })
-      );
-      const bgOdd = this.getBg(`p2o_${this.hasTransmissive}_${gActiveIdx}_${gCur}_${tRead}`, () =>
-        this.device.createBindGroup({
-          layout: traceOddPipeline.getBindGroupLayout(0),
+      const [reflection, lighting] = this.tracePair();
+      const bindTrace = (pipeline: GPUComputePipeline, stage: string) =>
+        this.getBg(`p2_${stage}_${this.hasTransmissive}_${gActiveIdx}_${gCur}_${tRead}`, () => this.device.createBindGroup({
+          layout: pipeline.getBindGroupLayout(0),
           entries: [
             { binding: 0, resource: { buffer: this.traceUniformBuf } },
             { binding: 1, resource: this.getView(curWorldPosTex) },
@@ -3444,18 +3408,23 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
             { binding: 28, resource: this.getView(this.tempSpecPair![tRead]) },
             ...(this.localCaster?[{binding:30,resource:{buffer:this.surfelUniformBuf}}]:[]),
           ],
-        })
-      );
+        }));
+      const reflections = reflection.get(), lights = lighting.get();
+      const reflectionGroup = bindTrace(reflections, 'reflection');
+      const lightingGroup = bindTrace(lights, 'lighting');
       const pass = enc.beginComputePass({
-        label: 'HybridTraceV15Split',
+        label: 'Hybrid reflection and lighting',
         timestampWrites: this.profiler.timestampWritesFor('2. Opaque/SSS Trace + RIS + TLAS'),
       });
-      pass.setPipeline(traceEvenPipeline);
-      pass.setBindGroup(0, bgEven);
+      // The first dispatch writes the reflected radiance into the first
+      // vec4 of each candidate. The second reads it before filling that
+      // reservoir. Separate dispatches order the storage accesses on GPU.
+      pass.setPipeline(reflections);
+      pass.setBindGroup(0, reflectionGroup);
       pass.dispatchWorkgroups(wgX, wgY, 2);
-      pass.setPipeline(traceOddPipeline);
-      pass.setBindGroup(0, bgOdd);
-      pass.dispatchWorkgroups(wgX, wgY);
+      pass.setPipeline(lights);
+      pass.setBindGroup(0, lightingGroup);
+      pass.dispatchWorkgroups(wgX, wgY, 2);
       pass.end();
     }
 
