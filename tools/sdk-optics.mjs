@@ -86,6 +86,16 @@ function areaProbe(device){
   }
 }
 
+// A candidate hit reads transmission from TriGeom.e2.w before it
+// fetches TriShade. Verify the duplicated field after BLAS packing.
+function checkTransmission(bvh,name){
+  const {triCount,triGeomData,triShadeData}=bvh
+  for(let i=0;i<triCount;i++){
+    assert.equal(triGeomData[i*12+11],triShadeData[i*24+11],
+      'Transmission mismatch in '+name+' triangle '+i)
+  }
+}
+
 async function replay(gpu,renderer,forceFresh) {
   const Renderer=forceFresh?controlRenderer:QuasiRayRenderer
   const hashes=[],areas=[]
@@ -114,6 +124,7 @@ async function replay(gpu,renderer,forceFresh) {
       gi.settings.maxPathBounces=12
       gi.settings.hdriExposure=.27
       const engine=gi.engine
+      if(!forceFresh)checkTransmission(engine.bvhData,name)
       const radius=f.source.userData.shadowRadius
       for(let frame=0;frame<frames;frame++){
         f.emitters[0]?.position.set(Math.sin(frame*.17)*1.34,1.4+.32*Math.cos(frame*.3),1.12)

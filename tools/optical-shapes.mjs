@@ -4,7 +4,7 @@
 import * as T from 'three/webgpu'
 import {fixture} from './lighting-fixtures.mjs'
 
-export const shapes=['knot','sheets','carafe','crystal']
+export const shapes=['knot','sheets','carafe','crystal','glass-first','backing-first']
 export function opticalShape(name){
   const f=fixture('moving-glass')
   const ball=f.model.children[0],material=ball.material
@@ -29,6 +29,20 @@ export function opticalShape(name){
       pane.rotation.y+=z*.25
       f.model.add(pane)
     }
+  }else if(name==='glass-first' || name==='backing-first'){
+    // The dielectric exit and its opaque backing share a plane. Reverse
+    // insertion order to exercise both tie orders in mixed BVH leaves.
+    ball.geometry=new T.BoxGeometry(1.5,1.25,.5)
+    ball.position.y=.625
+    material.ior=1.62
+    const backing=new T.Mesh(new T.BoxGeometry(1.5,1.25,.125),
+      new T.MeshStandardMaterial({color:0xe35c24,roughness:.45}))
+    backing.rotation.copy(ball.rotation)
+    backing.position.copy(ball.position)
+    backing.translateZ(-.3125)
+    f.model.add(backing)
+    if(name==='backing-first')f.model.add(ball)
+    f.model.scale.set(1.06,1.12,.85)
   }else if(name==='carafe'){
     const profile=[
       [0,.08],[.38,.08],[.51,.19],[.49,.86],[.24,1.09],[.17,1.44],

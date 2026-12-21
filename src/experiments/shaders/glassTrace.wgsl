@@ -204,76 +204,54 @@ fn traceOpticalSurface(orig:vec3f, dir:vec3f, tMin:f32, tMaxIn:f32, visibilityOn
               return block;
             }
           }else{
-          if(ha.hit){
-            let tri=ha;
-            let tid=firstTri+0u;
-            let material=triShade[tid];
-            let solid=material.emissiveTrans.w<=.05;
-            let leaving=!solid && dot(material.normalRgh.xyz,rDir)>0.;
-            var total=false;
-            if(leaving && criticalCosine2>0. && (u32(abs(material.vNormPack.w))&255u)==exitId){
-              var n=material.normalRgh.xyz;
-              if(instIdx!=0u){
-                let im=params.instances[instIdx].invMatrix;
-                n=vec3f(dot(im[0].xyz,n),dot(im[1].xyz,n),dot(im[2].xyz,n));
+            // Test each actual hit once and preserve leaf order. Only a
+            // second hit still inside the updated contact interval can win.
+            let validB=hb.hit && triCount>1u;
+            if(ha.hit || validB){
+              var second=!ha.hit;
+              loop{
+                let t=select(ha.t,hb.t,second);
+                let tid=firstTri+u32(second);
+                // The BVH stores the same transmission in both records.
+                // Opaque candidates need no shading fetch for the tie test.
+                let solid=select(a.e2.w,b.e2.w,second)<=.05;
+                var leaving=false;
+                var total=false;
+                if(!solid){
+                  let material=triShade[tid];
+                  leaving=dot(material.normalRgh.xyz,rDir)>0.;
+                  if(leaving && criticalCosine2>0. && (u32(abs(material.vNormPack.w))&255u)==exitId){
+                    var n=material.normalRgh.xyz;
+                    if(instIdx!=0u){
+                      let im=params.instances[instIdx].invMatrix;
+                      n=vec3f(dot(im[0].xyz,n),dot(im[1].xyz,n),dot(im[2].xyz,n));
+                    }
+                    let projected=dot(n,dir);
+                    total=projected*projected<=criticalCosine2*dot(n,n);
+                  }
+                }
+                if(solid){nearestSolid=min(nearestSolid,t);}
+                let tie=abs(t-actual)<=contactEps;
+                var take=t<actual;
+                if(tie && didHit){
+                  if(opaque && leaving){take=total;}
+                  if(solid && !opaque && bestT>actual){take=!critical;}
+                }
+                if(take){
+                  actual=t;
+                  opaque=solid;
+                  critical=total;
+                  bestT=min(tMaxIn,t+select(0.,contactEps,leaving || (solid && criticalCosine2>0.)));
+                  bestTri=tid;
+                  bestInst=instIdx;
+                  bestU=select(ha.u,hb.u,second);
+                  bestV=select(ha.v,hb.v,second);
+                  didHit=true;
+                }
+                if(second || !validB || hb.t>=bestT){break;}
+                second=true;
               }
-              let projected=dot(n,dir);
-              total=projected*projected<=criticalCosine2*dot(n,n);
             }
-            if(solid){nearestSolid=min(nearestSolid,tri.t);}
-            let tie=abs(tri.t-actual)<=contactEps;
-            var take=tri.t<actual;
-            if(tie && didHit){
-              if(opaque && leaving){take=total;}
-              if(solid && !opaque && bestT>actual){take=!critical;}
-            }
-            if(take){
-                actual=tri.t;
-                opaque=solid;
-                critical=total;
-                bestT=min(tMaxIn,tri.t+select(0.,contactEps,leaving || (solid && criticalCosine2>0.)));
-                bestTri = tid;
-                bestInst = instIdx;
-                bestU = tri.u;
-                bestV = tri.v;
-                didHit = true;
-            }
-          }
-          if(hb.hit && triCount>1u && hb.t<bestT){
-            let tri=hb;
-            let tid=firstTri+1u;
-            let material=triShade[tid];
-            let solid=material.emissiveTrans.w<=.05;
-            let leaving=!solid && dot(material.normalRgh.xyz,rDir)>0.;
-            var total=false;
-            if(leaving && criticalCosine2>0. && (u32(abs(material.vNormPack.w))&255u)==exitId){
-              var n=material.normalRgh.xyz;
-              if(instIdx!=0u){
-                let im=params.instances[instIdx].invMatrix;
-                n=vec3f(dot(im[0].xyz,n),dot(im[1].xyz,n),dot(im[2].xyz,n));
-              }
-              let projected=dot(n,dir);
-              total=projected*projected<=criticalCosine2*dot(n,n);
-            }
-            if(solid){nearestSolid=min(nearestSolid,tri.t);}
-            let tie=abs(tri.t-actual)<=contactEps;
-            var take=tri.t<actual;
-            if(tie && didHit){
-              if(opaque && leaving){take=total;}
-              if(solid && !opaque && bestT>actual){take=!critical;}
-            }
-            if(take){
-                actual=tri.t;
-                opaque=solid;
-                critical=total;
-                bestT=min(tMaxIn,tri.t+select(0.,contactEps,leaving || (solid && criticalCosine2>0.)));
-                bestTri = tid;
-                bestInst = instIdx;
-                bestU = tri.u;
-                bestV = tri.v;
-                didHit = true;
-            }
-          }
           }
           if (sp == 0) { break; }
           sp = sp - 1;
