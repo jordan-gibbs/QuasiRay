@@ -6,7 +6,7 @@ import { Space } from '../space'
 import { ballColors,LightBalls } from '../lightBalls'
 import { setupStudio,lightStudio,studioFill,focus } from './scene'
 import { fitStudio,openStudio,dropStudio } from './motion'
-import { courtLooks, lightCourt, makeCourt, skyMap, type World } from '../world'
+import { courtLooks, lightCourt, makeCourt, skyMap, World } from '../world'
 import { dropTrio, fitView, openingView, seedCourt } from '../court/motion'
 import { Loading } from './loading'
 import { orbControls } from './interaction'
@@ -303,16 +303,33 @@ async function main(){
     orbit.enabled=false
     const prepare=loading.begin(studio(),!started,!prepared)
     await new Promise(requestAnimationFrame)
-    const nextWorld=studio()?await setupStudio(n=>loading.assets(n)):makeCourt()
-    if(disposed||failed){nextWorld.dispose();return}
-    prepare()
+    const nextWorld=studio()?new World():makeCourt()
     const hdri=studio()?studioFill():skyMap()
-    if(started){
-      await display.changeScene(nextWorld,hdri)
-      balls.dispose()
-      space.dispose()
-      world.dispose()
-    }else await display.init(nextWorld,fail,hdri)
+    const loadScene=studio()?async()=>{
+      await setupStudio(nextWorld,n=>{if(!disposed && !failed)loading.assets(n)})
+      // A device error can end startup while model requests are in flight.
+      if(disposed||failed){
+        if(first)nextWorld.dispose()
+        return
+      }
+      prepare()
+    }:undefined
+    if(!loadScene)prepare()
+    try{
+      if(first){
+        await display.init(nextWorld,fail,hdri,loadScene)
+      }else{
+        await loadScene?.()
+        if(disposed||failed){nextWorld.dispose();return}
+        await display.changeScene(nextWorld,hdri)
+        balls.dispose()
+        space.dispose()
+        world.dispose()
+      }
+    }catch(error){
+      nextWorld.dispose()
+      throw error
+    }
     if(disposed||failed){nextWorld.dispose();return}
     world=nextWorld
     space=new Space(world)

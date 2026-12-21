@@ -132,15 +132,17 @@ export class QuasiRayRenderer {
     this.setBloom(options.bloom?.strength ?? 0, options.bloom?.threshold);
   }
 
-  public async init(): Promise<void> {
+  /** Optionally populate the scene while common pipelines compile. The first
+   * call owns loading. All concurrent callers wait for the same upload. */
+  public async init({ loadScene }: { loadScene?: (scene: THREE.Scene) => Promise<void> } = {}): Promise<void> {
     if (this.disposed) throw new Error('QuasiRayRenderer has been disposed.');
-    return this.pendingInit ??= this.initialize().catch(error => {
+    return this.pendingInit ??= this.initialize(loadScene).catch(error => {
       this.dispose();
       throw error;
     });
   }
 
-  private async initialize(): Promise<void> {
+  private async initialize(loadScene?: (scene: THREE.Scene) => Promise<void>): Promise<void> {
     if (!this.renderer.hasInitialized()) await this.renderer.init();
     if (this.disposed) throw new Error('Renderer disposed during initialization.');
     const device = (this.renderer.backend as { device?: GPUDevice }).device;
@@ -161,22 +163,27 @@ export class QuasiRayRenderer {
     const size = this.renderer.getDrawingBufferSize(this.drawSize);
     this.setSize(size.width, size.height);
     const environment = this.options.hdri ? this.setHdri(this.options.hdri) : Promise.resolve();
+    // Keep decoding and network I/O off the shader critical path. Do not
+    // traverse partial geometry for either BVH upload or material warmup.
+    const assets = loadScene ? Promise.resolve().then(() => {
+      if (!this.disposed) return loadScene(this.scene);
+    }) : Promise.resolve();
     if (this.dynamicLighting) {
       // Queue common shaders first. The CPU can now upload the scene while
       // those compile. Its real triangle counts select the trace pair.
       const engine = this.engine, pipelines = this.pipelines;
-      const geometry = Promise.resolve().then(() => {
+      const geometry = assets.then(() => {
         if (this.disposed) return;
         this.rebuildScene();
         return engine.prepareScenePipelines(this.settings.upscaleMode ?? 'tsr-quality');
       });
-      const materials = environment.then(() => {
+      const materials = Promise.all([environment, assets]).then(() => {
         if (!this.disposed) pipelines.primeMaterials(this.scene, this.camera);
       });
       await Promise.all([engine.ready, geometry, materials]);
     } else {
       const reconstruction = this.engine.prepareScenePipelines(this.settings.upscaleMode ?? 'tsr-quality');
-      await Promise.all([this.engine.ready, environment, reconstruction]);
+      await Promise.all([this.engine.ready, environment, assets, reconstruction]);
       if (!this.disposed) this.rebuildScene();
     }
     if (this.disposed) throw new Error('Renderer disposed during initialization.');

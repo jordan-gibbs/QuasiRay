@@ -94,7 +94,22 @@ async function exercise(gpu, lighting) {
       }
     }
     try {
-      await Promise.all([gi.init(),gi.init()])
+      // Start empty and finish with real glass. The provisional trace pair
+      // must never choose the shading for the uploaded scene.
+      const children=[...scene.children]
+      scene.remove(...children)
+      let calls=0
+      async function loadScene(target){
+        calls++
+        assert.equal(target,scene)
+        await new Promise(resolve=>setImmediate(resolve))
+        assert.equal(gi.getStats().triangles,0)
+        assert.equal(masks.length,0,'Material warmup saw the incomplete scene')
+        target.add(...children)
+      }
+      await Promise.all([gi.init({loadScene}),gi.init({loadScene}),gi.init()])
+      assert.equal(calls,1)
+      assert(gi.getStats().triangles>0)
       assert.equal(source.layers.mask,layer)
       assert.equal(gi.getStats().qualityMode,'auto')
       // Starting on legacy TAA and switching as the upscaler finishes
@@ -220,10 +235,27 @@ async function exercise(gpu, lighting) {
   assert.deepEqual(gpu.errors,[])
 }
 
+async function failedLoad(gpu) {
+  const renderer=gpu.newRenderer()
+  const {scene,camera,dispose}=fixture('plaster')
+  const background=scene.background
+  const gi=new QuasiRayRenderer(renderer,scene,camera,{lighting:'dynamic',hdri:'studio'})
+  try {
+    const loadScene=async()=>{throw Error('Missing model')}
+    const first=gi.init({loadScene})
+    await Promise.all([first,gi.init()].map(p=>assert.rejects(p,/Missing model/)))
+    await assert.rejects(gi.init(),/disposed/)
+    assert.equal(scene.background,background)
+    assert.equal(scene.environment,null)
+    assert.deepEqual(gpu.errors,[])
+  } finally {gi.dispose();renderer.dispose();dispose()}
+}
+
 async function run() {
   const gpu = await gpuTarget(384,256,{timestamps:false})
   try {
     for(const mode of ['standard','dynamic']) await exercise(gpu,mode)
+    await failedLoad(gpu)
   } finally { gpu.dispose() }
 }
 run().then(()=>process.exit(0),err=>{console.error(err);process.exit(1)})

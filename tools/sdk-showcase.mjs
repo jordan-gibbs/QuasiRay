@@ -20,7 +20,7 @@ import {DataTexture} from 'three/webgpu'
 import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js'
 
 
-async function scanStudio(setupStudio){
+async function scanStudio(setupStudio,world){
   globalThis.self={...globalThis.self,URL}
   globalThis.document??={createElement:()=>createCanvas(2,2)}
   globalThis.createImageBitmap=async blob=>{
@@ -30,7 +30,7 @@ async function scanStudio(setupStudio){
     return c
   }
   const parser=new GLTFLoader()
-  const studio=await setupStudio(()=>{},{
+  const studio=await setupStudio(world,()=>{},{
     async loadAsync(url){
       const bytes=await readFile(new URL('../public'+url,import.meta.url))
       return parser.parseAsync(bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.length),'')
@@ -55,7 +55,6 @@ async function scanStudio(setupStudio){
     }
   })
   if(textures.size<12)throw Error('Some scan textures are missing ('+textures.size+')')
-  return studio
 }
 const width=1920,height=1080
 // Optional offline control. Sleep briefly inside the timed region while
@@ -70,6 +69,12 @@ const pace=process.argv.includes('--pace')
 const pollBackoff=process.argv.includes('--poll-backoff')
 const profile=process.argv.includes('--profile')
 const startup=process.argv.includes('--startup')
+const serialAssets=process.argv.includes('--serial-assets')
+const studioOnly=process.argv.includes('--studio')
+const assetDelay=Number(process.env.ASSET_DELAY_MS??0)
+assert(Number.isSafeInteger(assetDelay)&&assetDelay>=0&&assetDelay<=60000&&(!assetDelay||startup),
+  'ASSET_DELAY_MS simulates 0–60000 ms of model latency in --startup only')
+assert(!(studioOnly&&(daylight||single)),'Choose a court or a studio trajectory')
 const compare=process.argv.includes('--compare-motion')
 const reference=process.env.QUASIRAY_REFERENCE
 if(compare){
@@ -107,11 +112,25 @@ async function run(){
   // serialized outside the timing mode and retain only digests.
   async function play(entry,check){
     const {QuasiRayRenderer}=await import(entry)
-    for(const studio of (daylight||single)?[false]:[false,true]){
+    for(const studio of studioOnly?[true]:(daylight||single)?[false]:[false,true]){
       const name=studio?'studio':daylight?'daylight':'court'
       const start=performance.now()
-      const world=studio?await scanStudio(s.setupStudio):s.makeCourt()
-      const space=new s.Space(world),balls=new s.LightBalls(space)
+      const world=studio?new s.World():s.makeCourt()
+      // Older SDKs load the full scene before init. The candidate should
+      // render the same first frame when preparation and loading overlap.
+      const overlap=studio && entry===current && !serialAssets
+      let space,balls,assetMs
+      const setup=async()=>{
+        const begin=performance.now()
+        if(studio){
+          if(assetDelay)await new Promise(done=>setTimeout(done,assetDelay))
+          await scanStudio(s.setupStudio,world)
+        }
+        space=new s.Space(world)
+        balls=new s.LightBalls(space)
+        if(studio)assetMs=Math.round(performance.now()-begin)
+      }
+      if(!overlap)await setup()
       const camera=new PerspectiveCamera(40,width/height,.035,100),target=new Vector3()
       if(studio){
         s.fitStudio(camera,width/height)
@@ -142,11 +161,13 @@ async function run(){
       }
       try{
         const beginInit=performance.now()
-        await gi.init()
+        if(overlap)await gi.init({loadScene:setup})
+        else await gi.init()
         const initMs=Math.round(performance.now()-beginInit)
         gi.notifyLightChanged()
         await draw('initial')
         const firstFrameMs=Math.round(performance.now()-beginInit)
+        const totalFirstMs=Math.round(performance.now()-start)
         // Read after the first queue drain. A warm image alone could hide
         // a different first-frame grid, exposure or missing scene light.
         const initial=startup?capture(gpu,await gpu.pixels(),name+'-first'):undefined
@@ -160,7 +181,8 @@ async function run(){
         assert.equal(grid.renderW,width);assert.equal(grid.renderH,height)
         assert.equal(grid.traceW,640);assert.equal(grid.traceH,360)
         if(startup){
-          console.log(JSON.stringify({name,arch,grid,initMs,firstFrameMs,initial,sixth:first}))
+          console.log(JSON.stringify({name,arch,grid,initMs,firstFrameMs,totalFirstMs,assetMs,
+            assetDelayMs:studio?assetDelay:0,overlap,initial,sixth:first}))
           assert.deepEqual(gpu.errors,[])
           continue
         }
@@ -212,7 +234,7 @@ async function run(){
             ...(profile?{initMs,firstFrameMs}:{})}))
         }
       }finally{
-        gi.dispose();renderer.dispose();balls.dispose();space.dispose();world.dispose()
+        gi.dispose();renderer.dispose();balls?.dispose();space?.dispose();world.dispose()
       }
     }
   }

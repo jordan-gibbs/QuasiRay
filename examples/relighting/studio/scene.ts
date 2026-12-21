@@ -107,8 +107,7 @@ export function studioFill():HdriEnvData {
 export const focus:Vec=[.45,1.12,.28]
 export const scale=10
 
-export async function setupStudio(onAsset:(n:number)=>void,loader:Pick<GLTFLoader,'loadAsync'>=new GLTFLoader()){
-  const world=new World()
+export async function setupStudio(world:World,onAsset:(n:number)=>void,loader:Pick<GLTFLoader,'loadAsync'>=new GLTFLoader()){
   let count=0
   const [board,...food]=await Promise.all(scans.map(async item=>{
     const loaded=await scan(item,loader)

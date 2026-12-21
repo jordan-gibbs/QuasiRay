@@ -1,8 +1,8 @@
 // The browser exposes completion, not a compile percentage. Estimate the
 // current stage from previous successful runs on this device. The last few
 // percent are reserved for real GPU completion, including the first frames.
-type Stage='assets'|'shaders'|'switch'|'warm'
-const seconds:Record<Stage,number>={assets:4,shaders:21,switch:2,warm:1}
+type Stage='assets'|'shaders'|'studio'|'switch'|'warm'
+const seconds:Record<Stage,number>={assets:4,shaders:21,studio:21,switch:2,warm:1}
 export class Loading {
   private timer=0
   private start=0
@@ -33,6 +33,12 @@ export class Loading {
   begin(studio:boolean,first:boolean,compiling:boolean){
     this.panel.hidden=false
     this.bar.value=0
+    // The first studio visit overlaps downloads and shader preparation.
+    // Measure their combined duration once instead of adding two estimates.
+    if(studio && first){
+      this.set('studio','Loading fruit and preparing lighting…',.96,this.secondsFor('warm'))
+      return ()=>{this.step.textContent='Preparing lighting…'}
+    }
     const compile=first||compiling?'shaders':'switch'
     const next=this.secondsFor(compile)+this.secondsFor('warm')
     const share=studio?this.secondsFor('assets')/(next+this.secondsFor('assets')):0
@@ -42,6 +48,10 @@ export class Loading {
     }
   }
   assets(n:number){
+    if(this.stage==='studio'){
+      this.step.textContent='Preparing lighting · '+n+' / 4 models loaded'
+      return
+    }
     this.step.textContent='Loading fruit and board · '+n+' / 4'
     this.bar.value=Math.max(this.bar.value,n/4*this.to)
   }

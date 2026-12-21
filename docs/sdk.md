@@ -84,22 +84,26 @@ Call `gi.notifyLightChanged()` once after stopping, removing or recoloring a lig
 
 ## Bring your own model
 
-Load the geometry and maps before `init()`. The initial scene must contain visible triangles. Start with a self-contained GLB and standard or physical materials.
+If your scene is already populated, use `await gi.init()`. For a GLB that still needs to download, use `await gi.init({ loadScene })` in the setup above with a loader like this one. QuasiRay starts preparing WebGPU pipelines while the loader adds geometry and maps to the same scene. The loader must resolve with visible triangles in the scene.
 
 ```ts
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 
-const { scene: model } = await new GLTFLoader().loadAsync('/models/chair.glb');
-scene.add(model);
-const bounds = new THREE.Box3().setFromObject(model);
-const center = bounds.getCenter(new THREE.Vector3());
-const radius = Math.max(0.01, bounds.getBoundingSphere(new THREE.Sphere()).radius);
-camera.position.copy(center).addScaledVector(new THREE.Vector3(0, 0.4, 3.8), radius);
-camera.near = radius / 100;
-camera.far = radius * 100;
-camera.lookAt(center);
-camera.updateProjectionMatrix();
+async function loadScene(target: THREE.Scene) {
+  const { scene: model } = await new GLTFLoader().loadAsync('/models/chair.glb');
+  target.add(model);
+  const bounds = new THREE.Box3().setFromObject(model);
+  const center = bounds.getCenter(new THREE.Vector3());
+  const radius = Math.max(0.01, bounds.getBoundingSphere(new THREE.Sphere()).radius);
+  camera.position.copy(center).addScaledVector(new THREE.Vector3(0, 0.4, 3.8), radius);
+  camera.near = radius / 100;
+  camera.far = radius * 100;
+  camera.lookAt(center);
+  camera.updateProjectionMatrix();
+}
 ```
+
+QuasiRay calls the first initialization request's loader once. Concurrent calls wait for the same initialization. Finish adding meshes and setting up materials before the loader resolves. The renderer then builds the acceleration structures and prepares the material passes for the loaded geometry. A rejected loader rejects initialization and disposes the SDK renderer. The application owns the scene and its assets.
 
 If the SDK is already running, call `gi.rebuildScene()` after adding the model. Rebuilds extract geometry and textures on the CPU and upload new GPU data. Batch your edits. Keep camera motion in the render loop.
 
