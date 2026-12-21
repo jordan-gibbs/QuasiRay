@@ -52,6 +52,43 @@ function summarizeChanges(width,height,channel) {
   return {mean:+(sum/(width*height)).toFixed(4),p99:p,maxBlock:+strongest.toFixed(3),over12:large,x:ax,y:ay}
 }
 
+// Monitor every draw, including those between reference checkpoints.
+// The strongest jump is a single transition. Overshoot tracks each
+// channel's largest excursion beyond its first and last values, even if
+// different parts of the image peak on different draws.
+export function settlingTrace(width,height){
+  assert(Number.isSafeInteger(width)&&width>0&&Number.isSafeInteger(height)&&height>0)
+  const size=width*height*4
+  const first=new Uint8Array(size),last=new Uint8Array(size)
+  const low=new Uint8Array(size),high=new Uint8Array(size)
+  let frames=0,worstStep
+  return {
+    push(pixels){
+      assert(pixels instanceof Uint8Array && pixels.length===size)
+      if(!frames){
+        first.set(pixels)
+        low.set(pixels)
+        high.set(pixels)
+      }else{
+        const step=localDrift(last,pixels,width,height)
+        if(!worstStep||step.maxBlock>worstStep.maxBlock)worstStep={from:frames,to:frames+1,...step}
+        for(let i=0;i<size;i++){
+          low[i]=Math.min(low[i],pixels[i])
+          high[i]=Math.max(high[i],pixels[i])
+        }
+      }
+      last.set(pixels)
+      frames++
+    },
+    summary(){
+      assert(frames>=2)
+      const overshoot=summarizeChanges(width,height,i=>Math.max(
+        high[i]-Math.max(first[i],last[i]),Math.min(first[i],last[i])-low[i]))
+      return {frames,worstStep,overshoot}
+    }
+  }
+}
+
 export function localDrift(a,b,width,height) {
   assert(width*height*4===a.length&&a.length===b.length)
   return summarizeChanges(width,height,i=>Math.abs(a[i]-b[i]))

@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { localDrift, localOvershoot, measureReplay } from '../tools/measure-replay.mjs'
+import { localDrift, localOvershoot, measureReplay, settlingTrace } from '../tools/measure-replay.mjs'
 import { browserIntervals, captureFrame, gpuTimings } from '../tools/gpu-timings.mjs'
 import { WebGPUTimestampProfiler } from '../src/metrics/gpuTimer.ts'
 
@@ -122,6 +122,31 @@ test('settling permits in-range changes but identifies both bright and dark puls
   assert.deepEqual(localOvershoot(b,frame,a,2,1),expected)
   assert.equal(localOvershoot(a,b,b,2,1).maxBlock,0)
   assert.throws(()=>localOvershoot(a,frame.subarray(4),b,2,1))
+})
+
+test('settling distinguishes one-frame jumps from the largest excursions between checkpoints',()=>{
+  const trace=settlingTrace(1,1)
+  const frame=new Uint8Array(4)
+  assert.throws(()=>trace.push(frame.subarray(1)))
+  // Reuse the input to simulate a readback pool. The second channel
+  // dips on draw 3, after the red spike on draw 2. Ignore alpha.
+  for(const px of [[10,90,8,0],[100,80,9,255],[20,20,10,0],[30,50,11,255]]){
+    frame.set(px)
+    trace.push(frame)
+  }
+  const {frames,worstStep,overshoot}=trace.summary()
+  assert.equal(frames,4)
+  assert.deepEqual(worstStep,{from:2,to:3,mean:47,p99:47,maxBlock:47,over12:1,x:0,y:0})
+  assert.deepEqual(overshoot,{mean:33.3333,p99:33,maxBlock:33.333,over12:1,x:0,y:0})
+})
+
+test('steady drift has no overshoot even when total change is large',()=>{
+  const trace=settlingTrace(1,1)
+  trace.push(new Uint8Array(4))
+  assert.throws(()=>trace.summary())
+  for(const value of [10,20,30])trace.push(new Uint8Array(4).fill(value))
+  assert.equal(trace.summary().overshoot.maxBlock,0)
+  assert.equal(trace.summary().worstStep.maxBlock,10)
 })
 
 test('a flicker at the screen edge is measured using only pixels inside the frame',()=>{

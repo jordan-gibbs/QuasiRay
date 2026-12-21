@@ -1256,19 +1256,25 @@ let support=smoothstep(1.,6.,reedW);
 let noise=scaleErr+0.08*(sedgeRay+observation)+.003;
 let mismatch=extra/noise;
 let limit=1./(1.+mismatch*mismatch);
-// Under a broad sky, the current neighborhood already supports the
-// area-light check. With a concentrated environment, dark rays may
-// simply have missed a softbox. Require disagreement among receivers
-// and a matching surface whose previous illumination was also lower.
-// Only use the old value for confidence. The color follows live rays.
+// A dark observation may just have missed a softbox. Short first-hit
+// distances on several same-surface rays also indicate a nearby blocker.
+// Use the distances already gathered for AO to reduce the weight of a
+// bright cache entry. A single ray or a missing observation cannot do so.
+let shortHits=smoothstep(1.,3.,aoNeighCnt)*
+    (1.-smoothstep(.12,.61,aoNeighSum/max(1.,aoNeighCnt)));
+let contactTrust=.55*shortHits*smoothstep(1.,3.,mismatch);
 let broadArea=(params.cfg.y&(1u<<17u))!=0u;
 let concentratedArea=(params.cfg.y&(1u<<24u))!=0u;
-var evidence=select(0.,1.,broadArea);
+var evidence=select(contactTrust,1.,broadArea);
+// For a concentrated environment, the earlier brightness of a matching
+// surface can confirm conflicting receivers. Only reuse confidence here.
 if(concentratedArea && matched && !resetHistory){
     let history=luma(histInd)/max(.01,histW);
     let prevGap=(estimate-history)/(.004+.10*estimate+.35*scaleErr);
     let variation=smoothstep(.08,.30,patchMoments.z);
-    evidence=variation*priorMatchSupport*smoothstep(1.5,3.5,min(mismatch,prevGap));
+    // Keep current contact evidence when the first history sample arrives.
+    // Replacing it here can brighten a contact again on the second draw.
+    evidence=max(evidence,variation*priorMatchSupport*smoothstep(1.5,3.5,min(mismatch,prevGap)));
 }
 let reliability=select(1.,mix(1.,limit,(.4+.6*support)*evidence),!cosineSample && !noProposal);
 
@@ -1277,7 +1283,10 @@ let reliability=select(1.,mix(1.,limit,(.4+.6*support)*evidence),!cosineSample &
 // Keep the original prior at reveals with poor support, across high
 // variance, or where a ray may have missed a concentrated light.
 let rayConfidence=select(0.,confidence*(1.-smoothstep(.36,1.1,relativeSpread)),cosineSample);
-let freshWeight=(1.-.52*rayConfidence)*reliability*(select(1.,1./(1.+.65*sampleAge),movingSource));
+// Under broad illumination, trust consistent fresh rays more when the
+// prior exceeds them by more than the neighborhood's sampling error.
+let rayTrust=.52+.35*smoothstep(.4,1.8,mismatch);
+let freshWeight=(1.-rayTrust*rayConfidence)*reliability*(select(1.,1./(1.+.65*sampleAge),movingSource));
 curIndirect=mix(curIndirect,prior.xyz,freshWeight*saturate(sedgeMix+sgGate*clamp(sgY0,-.45,.45)));
 curIndirect*=1.+freshWeight*sgGate*clamp(sgY1,-.076,.076);
 

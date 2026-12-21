@@ -15,11 +15,13 @@ import {pathToFileURL} from 'node:url'
 import {scenes} from './load-showcase.mjs'
 import {gpuTarget} from './gpu-target.mjs'
 import {receiverPattern,contactBand} from './light-response.mjs'
-import {localDrift} from './measure-replay.mjs'
+import {localDrift,settlingTrace} from './measure-replay.mjs'
 const s=await scenes(),w=960,h=540
 const poses=[6,18,27,35,51,70]
 const name=process.argv[2]||'open',generate=process.argv.includes('--generate')
 const startup=process.argv.includes('--startup')
+const settle=process.argv.includes('--settle')
+assert(!settle||startup,'Use --settle with --startup')
 const poseArg=process.argv.find(arg=>arg.startsWith('--pose='))
 const pose=poseArg?Number(poseArg.slice(7)):poses[0]
 assert(!poseArg||startup,'Choose --pose only with --startup')
@@ -184,9 +186,13 @@ async function glassMask(){
  }finally{read.destroy()}
 }
 
-async function score(index,mode,frame) {
+async function readColor() {
  const rgb=await gpu.pixels()
  if(gpu.bgra)for(let i=0;i<rgb.length;i+=4){const v=rgb[i];rgb[i]=rgb[i+2];rgb[i+2]=v}
+ return rgb
+}
+async function score(index,mode,frame) {
+ const rgb=await readColor()
  const ref=await sharp(out+'/cycles-'+index+'.png').removeAlpha().raw().toBuffer()
  if(process.argv.includes('--preview') && (startup?frame===1||frame===64:index===35||index===70)){
    await sharp(rgb,{raw:{width:w,height:h,channels:4}}).removeAlpha().png()
@@ -275,13 +281,23 @@ async function opening(){
  // Keep the full-frame convergence metric separate from the masked
  // error against Cycles. Drift alone cannot detect a stable bias.
  const checkpoints=[1,2,4,6,12,24,64]
+ const trace=settle?settlingTrace(w,h):null
  const pixels=[]
  let count=0
  gi.notifyLightChanged()
  for(const frame of checkpoints){
+  if(trace){
+    while(count+1<frame){
+      await draw(1)
+      trace.push(await readColor())
+      count++
+    }
+  }
   await draw(frame-count)
   count=frame
-  pixels.push(await score(pose,'startup',frame))
+  const color=await score(pose,'startup',frame)
+  trace?.push(color)
+  pixels.push(color)
  }
  assert.deepEqual(gpu.errors,[])
  for(const [i,row] of rows.entries()){
@@ -289,8 +305,10 @@ async function opening(){
   console.log(JSON.stringify({name,pose,frame:row.frame,mae:row.mae,glass:row.glass?.mae,
     slope:row.slope,meanDrift:row.drift.mean,maxBlock:row.drift.maxBlock,over12:row.drift.over12}))
  }
+ const settling=trace?.summary()
+ if(settling)console.log('Settling',JSON.stringify(settling))
  fs.writeFileSync(out+'/'+prefix+compare+'-startup-'+pose+'.json',
-   JSON.stringify({name,rigid,studio,areaKey:!!panel,adapter:gpu.adapter,sdk:checksum(entry),reference,rows},null,2))
+   JSON.stringify({name,rigid,studio,areaKey:!!panel,adapter:gpu.adapter,sdk:checksum(entry),reference,rows,settling},null,2))
 }
 async function motionReplay(){
  gi.notifyLightChanged();gi.resetHistory();await draw(39)
