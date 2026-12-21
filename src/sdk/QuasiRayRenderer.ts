@@ -153,7 +153,7 @@ export class QuasiRayRenderer {
     this.governor = new HardwareGovernor(this.hwClass.initialTier);
     this.governor.setMode(this.options.quality ?? 'auto');
     this.engine = new HybridGaussianPtEngine(device, this.dynamicLighting,
-      this.dynamicLighting ? { variant: 'prismWeave' } : undefined, this.scene);
+      this.dynamicLighting ? { variant: 'prismWeave' } : undefined, loadScene ? undefined : this.scene);
     this.engine.profiler.calibrateForAdapter(name);
     this.pipelines = new LabPipelines(this.renderer, { liveOnly: true, rasterSlot: this.engine.rasterSlot });
     this.pipelines.setToneMapper(this.toneMappingMode);
@@ -180,7 +180,12 @@ export class QuasiRayRenderer {
       const materials = Promise.all([environment, assets]).then(() => {
         if (!this.disposed) pipelines.primeMaterials(this.scene, this.camera);
       });
-      await Promise.all([engine.ready, geometry, materials]);
+      // If shared work finishes first, overlap the default opaque pair
+      // with the rest of the download. Never inspect the partial scene.
+      const shared = engine.ready.then(() => {
+        if (loadScene && !this.disposed && !engine.bvhData) return engine.prepareOpaqueTraces();
+      });
+      await Promise.all([shared, geometry, materials]);
     } else {
       const reconstruction = this.engine.prepareScenePipelines(this.settings.upscaleMode ?? 'tsr-quality');
       await Promise.all([this.engine.ready, environment, assets, reconstruction]);

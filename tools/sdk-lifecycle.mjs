@@ -66,7 +66,7 @@ function checkPreparedMaterials(gi, allMaterials) {
   }
 }
 
-async function exercise(gpu, lighting) {
+async function exercise(gpu, lighting, delayed=false) {
   const {scene,camera,model,source,dispose} = fixture('clear-glass')
   const background = scene.background = new Color(0x242526)
   const renderer = gpu.newRenderer()
@@ -94,14 +94,24 @@ async function exercise(gpu, lighting) {
       }
     }
     try {
-      // Start empty and finish with real glass. The provisional trace pair
-      // must never choose the shading for the uploaded scene.
+      // Load glass into an initially empty scene. The shared pipelines
+      // can compile while both material variants wait for the model.
       const children=[...scene.children]
       scene.remove(...children)
-      let calls=0
+      let calls=0, uploadedAtReady
       async function loadScene(target){
         calls++
         assert.equal(target,scene)
+        if(lighting==='dynamic'){
+          const engine=gi.engine
+          for(const pipeline of [...engine.traceOpaque,...engine.traceFull,engine.glass]){
+            assert(!pipeline.current&&!pipeline.pending,'Speculated before the shared work began')
+          }
+          uploadedAtReady=engine.ready.then(()=>!!engine.bvhData)
+          // Hold back the model until the compiler is idle. No wall-clock
+          // delay or assumption about the driver's shader cache is needed.
+          if(delayed)await engine.ready
+        }
         await new Promise(resolve=>setImmediate(resolve))
         assert.equal(gi.getStats().triangles,0)
         assert.equal(masks.length,0,'Material warmup saw the incomplete scene')
@@ -109,6 +119,13 @@ async function exercise(gpu, lighting) {
       }
       await Promise.all([gi.init({loadScene}),gi.init({loadScene}),gi.init()])
       assert.equal(calls,1)
+      if(lighting==='dynamic'){
+        assert(gi.engine.traceFull.every(p=>p.current),'Glass trace stages missing after loading')
+        const speculative=!(await uploadedAtReady)
+        if(delayed)assert(speculative,'Expected to exercise the slow asset path')
+        assert(gi.engine.traceOpaque.every(p=>!!p.current===speculative&&!p.pending),
+          'Opaque traces should start only when shared work finishes before upload')
+      }
       assert(gi.getStats().triangles>0)
       assert.equal(source.layers.mask,layer)
       assert.equal(gi.getStats().qualityMode,'auto')
@@ -122,6 +139,11 @@ async function exercise(gpu, lighting) {
       assert.equal(source.layers.mask,layer)
       if(lighting==='dynamic')assert.deepEqual(masks,[0,0],'Geometry warmup differed from first draw')
     } finally {renderer.render=render}
+    if(delayed){
+      assert.deepEqual(gpu.errors,[])
+      console.log('Passed delayed glass initialization and first draw')
+      return
+    }
     const {renderW,renderH}=gi.getStats().resolution
     await draw(3)
     const grid=gi.getStats().resolution
@@ -255,6 +277,7 @@ async function run() {
   const gpu = await gpuTarget(384,256,{timestamps:false})
   try {
     for(const mode of ['standard','dynamic']) await exercise(gpu,mode)
+    await exercise(gpu,'dynamic',true)
     await failedLoad(gpu)
   } finally { gpu.dispose() }
 }

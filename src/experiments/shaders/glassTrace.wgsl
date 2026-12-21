@@ -614,8 +614,7 @@ fn shadeThroughGlass(path: GlassPath, sunDir: vec3<f32>, px: vec2<u32>, frame: u
     if (nl > 0.0 && dot(h.geomNormal, light.dir) > 0.0) {
       // As in the reference, a direct connection from an interior hit
       // cannot cross another solid refractor. That path needs a new bounce.
-      let block = traceSurface(origin, light.dir, 0.0001, light.maxT, true);
-      if (block.hit) { continue; }
+      if (binaryVisibility(origin, light.dir, 0.0001, light.maxT) == 0.) { continue; }
       let flux = light.flux * nl;
       directDiff += flux * INV_PI;
       directSpec += evalDirectGGX(n, view, light.dir, f0, r) * flux;

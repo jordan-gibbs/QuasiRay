@@ -70,6 +70,8 @@ const pollBackoff=process.argv.includes('--poll-backoff')
 const profile=process.argv.includes('--profile')
 const startup=process.argv.includes('--startup')
 const serialAssets=process.argv.includes('--serial-assets')
+const asyncScene=process.argv.includes('--async-scene')
+assert(!asyncScene || (startup&&!serialAssets),'Use --async-scene with --startup and without --serial-assets')
 const studioOnly=process.argv.includes('--studio')
 const assetDelay=Number(process.env.ASSET_DELAY_MS??0)
 assert(Number.isSafeInteger(assetDelay)&&assetDelay>=0&&assetDelay<=60000&&(!assetDelay||startup),
@@ -118,7 +120,7 @@ async function run(){
       const world=studio?new s.World():s.makeCourt()
       // Older SDKs load the full scene before init. The candidate should
       // render the same first frame when preparation and loading overlap.
-      const overlap=studio && entry===current && !serialAssets
+      const overlap=studio ? (entry===current || asyncScene) && !serialAssets : asyncScene
       let space,balls,assetMs
       const setup=async()=>{
         const begin=performance.now()
@@ -130,7 +132,7 @@ async function run(){
         balls=new s.LightBalls(space)
         if(studio)assetMs=Math.round(performance.now()-begin)
       }
-      if(!overlap)await setup()
+      if(!studio || !overlap)await setup()
       const camera=new PerspectiveCamera(40,width/height,.035,100),target=new Vector3()
       if(studio){
         s.fitStudio(camera,width/height)
@@ -143,6 +145,19 @@ async function run(){
           const {angle,elevation,power}=s.courtLooks.daylight
           s.lightCourt(world,'daylight',angle,elevation,power)
         }else s.seedCourt(balls,camera,target)
+      }
+      // Present the same court to the SDK as an asynchronous model. Only
+      // its availability changes. Keep the rig, geometry order and camera.
+      let loadScene=setup
+      if(!studio && overlap){
+        const children=world.scene.children.slice()
+        world.scene.remove(...children)
+        loadScene=async scene=>{
+          const begin=performance.now()
+          if(assetDelay)await new Promise(done=>setTimeout(done,assetDelay))
+          scene.add(...children)
+          assetMs=Math.round(performance.now()-begin)
+        }
       }
       const renderer=gpu.newRenderer()
       const gi=new QuasiRayRenderer(renderer,world.scene,camera,{
@@ -161,7 +176,7 @@ async function run(){
       }
       try{
         const beginInit=performance.now()
-        if(overlap)await gi.init({loadScene:setup})
+        if(overlap)await gi.init({loadScene})
         else await gi.init()
         const initMs=Math.round(performance.now()-beginInit)
         gi.notifyLightChanged()
@@ -182,7 +197,7 @@ async function run(){
         assert.equal(grid.traceW,640);assert.equal(grid.traceH,360)
         if(startup){
           console.log(JSON.stringify({name,arch,grid,initMs,firstFrameMs,totalFirstMs,assetMs,
-            assetDelayMs:studio?assetDelay:0,overlap,initial,sixth:first}))
+            assetDelayMs:(studio||overlap)?assetDelay:0,overlap,initial,sixth:first}))
           assert.deepEqual(gpu.errors,[])
           continue
         }

@@ -414,7 +414,7 @@ fn completeLensDisk(o:vec3f,d:vec3f,u:vec3f,v:vec3f,lo:f32,hi:f32,mask:vec4u)->f
     let rank=start+lensRank(free,ranks[k>>1u]);
     let pt=sign*(vec2f(sx[1][line],sy[1][line])+(f32(rank)-7.5)*vec2f(sx[0][line],sy[0][line]));
     let ray=d+u*pt.x+v*pt.y;
-    if(!traceSurface(o,ray,lo,hi,true).hit){visible+=countOneBits(free);}
+    if(binaryVisibility(o,ray,lo,hi)>0.){visible+=countOneBits(free);}
   }
   return f32(visible)/128.;
 }

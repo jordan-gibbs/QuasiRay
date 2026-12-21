@@ -1183,10 +1183,10 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     this.glass = new ScenePipeline(device, 'TraceGlass', glassModule, 'main');
     this.legacyTaa = new ScenePipeline(device, 'HybridUpsampleTaaV10', legacyModule, 'main');
 
-    // Start compiling both trace stages before building the BVH. This is only
-    // a queue hint. The uploaded triangle counts select the actual pipelines,
-    // including after any scene change or material edit.
-    let likelyGlass = !this.weave || !initialScene;
+    // With a complete scene, start both trace stages before the BVH build.
+    // An asynchronous load can add or remove glass. Give the upload a
+    // chance to select the pair while the shared passes compile.
+    let likelyGlass = !this.weave;
     if (!likelyGlass) initialScene?.traverseVisible(obj => {
       if (likelyGlass || !(obj as THREE.Mesh).isMesh) return;
       const m = (obj as THREE.Mesh).material;
@@ -1194,7 +1194,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
         (mat as THREE.MeshPhysicalMaterial)?.transmission > 0.05);
     });
     const initialPair = likelyGlass ? this.traceFull : this.traceOpaque;
-    const initialPaths = Promise.all([
+    const initialPaths = this.weave && !initialScene ? Promise.resolve() : Promise.all([
       initialPair[0].prepare(), initialPair[1].prepare(),
       likelyGlass ? this.glass.prepare() : undefined,
       this.weave ? undefined : this.legacyTaa.prepare(),
@@ -1439,6 +1439,12 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
       refreshStride: this.refreshStride,
       mode: this.activeUpscaleMode,
     };
+  }
+
+  /** Fill idle compiler time during a long asset download. Scene upload
+   * still selects the actual trace pair, even if glass arrives later. */
+  public async prepareOpaqueTraces(): Promise<void> {
+    await Promise.all(this.traceOpaque.map(pass => pass.prepare()));
   }
 
   private tracePair() { return this.hasTransmissive ? this.traceFull : this.traceOpaque; }
@@ -3958,11 +3964,13 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
               {binding:16,resource:this.getView(receiver?this.rawEmiNeeTex!:this.rawSpecTex!)});
             if(trace || stage==='guide')entries.push({binding:2,resource:this.getView(worldNormGPU)});
             if(stage==='guide')entries.push({binding:4,resource:this.getView(matExtraGPU)});
+            // A projected disk and its fallback rays only read geometry.
             if(trace)entries.push(
+              {binding:9,resource:{buffer:this.bvhNodesBuf!}},
+              {binding:10,resource:{buffer:this.triGeomBuf!}});
+            if(stage==='sample')entries.push(
               {binding:5,resource:this.getView(this.albedoAtlasTex!)},
               {binding:6,resource:this.atlasSampler},
-              {binding:9,resource:{buffer:this.bvhNodesBuf!}},
-              {binding:10,resource:{buffer:this.triGeomBuf!}},
               {binding:11,resource:{buffer:this.triShadeBuf!}},
               {binding:23,resource:{buffer:this.surfaceMaterialsBuf!}});
             if(!receiver)entries.push({binding:26,resource:{buffer:rRead}});
