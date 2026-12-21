@@ -62,9 +62,9 @@ fn mirrorDetail(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocat
   let c=vec2i(gid.xy);
   // Adjacent pixels can enter the glossy footprint. Invalidate the history
   // slot before any early return so hidden geometry cannot leave a sample.
-  let nativeMetal=qr_filament && params.transBounds.z<0.;
-  let local=nativeMetal || params.transBounds.w>.5 || ((params.counts2.z&0x2000u)!=0u && params.tuning.w>.5 && params.transBounds.x>0.);
-  let refineMetal=qr_filament && (params.transBounds.z>0. || local);
+  let local=params.transBounds.w>.5 || ((params.counts2.z&0x2000u)!=0u && params.tuning.w>.5 && params.transBounds.x>0.);
+  // Leave native glossy samples from the trace pass intact on mirror frames.
+  let refineMetal=qr_filament && params.transBounds.z>=0. && (params.transBounds.z>0. || local);
   if(refineMetal){textureStore(rawSpecOut,c,vec4f(0.));}
   let wn=textureLoad(worldNormTex,c,0);
   let gloss=refineMetal && wn.w>.055 && wn.w<select(.30,.41,local);
@@ -114,12 +114,6 @@ fn mirrorDetail(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocat
   var sun=normalize(vec3f(.3,.9,.3));
   if(count>0u && params.lights[0].posType.w>=.5 && length(params.lights[0].posType.xyz)>.001){
     sun=normalize(params.lights[0].posType.xyz);
-  }
-  if(gloss && nativeMetal){
-    let spec=evalIndirectSpecular(origin,n,gn,v,ndv,r,am.w,f0,demod,x.g,sun,vec2u(c),
-      params.counts.z,count,params.counts2.x,true);
-    textureStore(rawSpecOut,c,vec4f(storeSpecular(spec.rgb,demod,r),-2.-dist));
-    return;
   }
   if(qr_opticalPass){
     // The trace grid already follows glass and nested conductor paths.

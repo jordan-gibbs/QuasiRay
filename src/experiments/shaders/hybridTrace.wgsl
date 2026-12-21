@@ -2112,9 +2112,24 @@ fn evalIndirectSpecular(
 override traceGloss: bool = false;
 
 @compute @workgroup_size(8, 8, 1)
-fn tracePhase(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocation_index) laneIndex: u32) {
+fn tracePhase(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocation_index) laneIndex: u32,
+              @builtin(num_workgroups) groups:vec3u) {
   traversalLane = laneIndex;
-  let work = traceJob(gid.xy, gid.z);
+  // The one-layer dispatch reuses the compiled reflection kernel without
+  // touching the checkerboard jobs, reservoirs or trace-grid history.
+  let nativeMetal=traceGloss && groups.z==1u && params.transBounds.z<0.;
+  var work=gid;
+  if(nativeMetal){
+    if(any(gid.xy>=params.dims.zw)){return;}
+    let c=vec2i(gid.xy);
+    textureStore(rawSpecOut,c,vec4f(0.));
+    let r=textureLoad(worldNormTex,c,0).w;
+    if(r<=.055 || r>=.41 || textureLoad(albedoMetTex,c,0).w<=.35){return;}
+    let extra=textureLoad(matExtraTex,c,0);
+    if(abs(extra.r)>.05 || extra.g>.05){return;}
+  }else{
+    work=traceJob(gid.xy,gid.z);
+  }
   // Z separates the diffuse and direct-light checkerboards. The scheduler
   // can move a job from the second checkerboard to diffuse sampling.
   let diffusePhase = gid.z == 0u || loomSingle;
@@ -2123,16 +2138,17 @@ fn tracePhase(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocati
   let tx = work.x;
   let ty = work.y;
   let traceW = params.dims.x;
-  let traceH = params.dims.y;
-  if (tx >= traceW || ty >= traceH) { return; }
-  if (traceGloss) { initConic(ty * traceW + tx, work.z); }
+  if (!nativeMetal) {
+    if (tx >= traceW || ty >= params.dims.y) { return; }
+    if (traceGloss) { initConic(ty * traceW + tx, work.z); }
+  }
   if ((work.z & 0x40000000u) != 0u) {
     if (!traceGloss) { carryLighting(work); }
     return;
   }
 
   let flatIdx = ty * traceW + tx;
-  let scaleDiv = params.counts.w;
+  let scaleDiv = select(params.counts.w,1u,nativeMetal);
   let sx = min(tx * scaleDiv, params.dims.z - 1u);
   let sy = min(ty * scaleDiv, params.dims.w - 1u);
   let fullCoord = vec2<i32>(i32(sx), i32(sy));
@@ -2222,8 +2238,12 @@ fn tracePhase(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocati
     conicShare = 0.;
     let spec4 = evalIndirectSpecular(
       origin, worldNorm, geomNorm, viewDir, ndv, roughness, metalness, f0, fresnelDemod,
-      matExtra.g, sunDir, px, frame, numLights, numEmi, false
+      matExtra.g, sunDir, px, select(frame,params.counts.z,nativeMetal), numLights, numEmi, nativeMetal
     );
+    if(nativeMetal){
+      textureStore(rawSpecOut,fullCoord,vec4f(storeSpecular(spec4.rgb,fresnelDemod,roughness),-2.-camDist));
+      return;
+    }
     if (correctionPacket.w != 0u && correctionRoom()) {
       candidateRes[correctionStart() + flatIdx] = correctionPacket;
     }

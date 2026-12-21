@@ -2762,7 +2762,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     // other lighting, gather one ray per native polished metal pixel.
     const nativeMetal=!!(this.mirrorPipeline && this.opticalPass && div>1 && useSplitLighting &&
       this.nativeFootprints && !particlesActive && this.hasLocalPolish && !localPolish && !skyGuide);
-    const refineMirrors=this.mirrorPipeline && div>1 && (this.hasMirror || fineGloss || nativeMetal);
+    const refineMirrors=this.mirrorPipeline && div>1 && (this.hasMirror || fineGloss);
     const separate=!!this.additionalPipeline && numLights>3 && useSplitLighting;
     // Count visible polished interfaces on the GPU before tracing their
     // native rays. A union of glass bounds includes empty space, hidden
@@ -3517,7 +3517,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
         pass.end();
       }
       const [reflection, lighting] = this.tracePair();
-      const bindTrace = (pipeline: GPUComputePipeline, stage: string) =>
+      const bindTrace = (pipeline: GPUComputePipeline, stage: string, specOutput = this.rawSpecTex!) =>
         this.getBg(`p2_${stage}_${this.hasTransmissive}_${gActiveIdx}_${gCur}_${tRead}`, () => this.device.createBindGroup({
           layout: pipeline.getBindGroupLayout(0),
           entries: [
@@ -3540,7 +3540,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
             { binding: 13, resource: { buffer: this.emissiveBuf! } },
             { binding: 14, resource: { buffer: this.candResBuf! } },
             { binding: 15, resource: this.getView(this.rawDirectTex!) },
-            { binding: 16, resource: this.getView(this.rawSpecTex!) },
+            { binding: 16, resource: this.getView(specOutput) },
             { binding: 17, resource: this.getView(this.rawEmiNeeTex!) },
             { binding: 18, resource: this.getView(this.hdriGpu.texture) },
             { binding: 19, resource: this.hdriGpu.sampler },
@@ -3570,6 +3570,18 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
       pass.setBindGroup(0, lightingGroup);
       pass.dispatchWorkgroups(wgX, wgY, 2);
       pass.end();
+      if(nativeMetal){
+        // Reuse the compiled reflection traversal. One Z group addresses
+        // the native grid directly, two groups run the scheduled jobs above.
+        // The uncommitted history slot is free until lighting resolve reads it.
+        const detail=bindTrace(reflections, 'metal_'+taaWrite, this.taaHistPair![taaWrite]);
+        const polish=enc.beginComputePass({label:'Native polished metal',
+          timestampWrites:this.profiler.timestampWritesFor('2a. Native polished metal')});
+        polish.setPipeline(reflections);
+        polish.setBindGroup(0,detail);
+        polish.dispatchWorkgroups(Math.ceil(this.fullW/8),Math.ceil(this.fullH/8));
+        polish.end();
+      }
     }
 
     // Pass 2b. Trace only glass and tagged light paths.
