@@ -192,22 +192,6 @@ fn capRead(p:vec2i,sample:i32)->vec4f{
  return vec4f(normalize(n),select(v.w,0.,v.w>.49));
 }
 fn brightness(x:vec3f)->f32{return max(x.r,max(x.g,x.b));}
-fn lobe(pos:vec3f,n:vec3f,r:f32,light:u32)->f32{
-  let axis=coverage.emitters[2u*light];
-  let d=axis.xyz-select(pos,vec3f(0.),axis.w>.5);
-  let dist2=max(dot(d,d),1.e-6);
-  let inv=inverseSqrt(dist2);
-  let L=d*inv;
-  let V=normalize(coverage.eye.xyz-pos);
-  let radius=coverage.emitters[2u*light+1u].w*select(inv,1.,axis.w>.5);
-  let irradiance=max(dot(n,L),0.)/select(max(.08,dist2),1.,axis.w>.5);
-
-  let base=evalFiniteGGX(n,V,L,vec3f(1.),r,radius).x*irradiance;
-  if(axis.w==0. && radius>.145){
-    return capLobe(n,V,L,r,vec3f(1.),coverage.emitters[2u*light+1u].w,radius,vec3f(base)).x;
-  }
-  return base;
-}
 // Reconstruct small metal surfaces in the current frame, including those
 // for which the center sample falls on the wall. The four projected normals
 // and a neighboring sample of the material travel separately from color.
@@ -275,9 +259,10 @@ fn bandResolve(p:vec2i,size:vec2i,base:vec3f)->vec3f {
       reference=tap[i].w;
     }
   }
-  if(reference==0.){
-    return glintResolve(p,size,base);
-  }
+  // A zero tag carries no metal roughness. It cannot identify a matching
+  // highlight at any of the four sites. Keep the depth-resolved surface
+  // instead of treating unmatched neighbours as the entire background.
+  if(reference==0.){return base;}
   let z=depth4(p);
   let sx=vec4f(-.125,.375,-.375,.125);
   let sy=vec4f(-.375,-.125,.125,.375);
@@ -358,96 +343,4 @@ fn bandResolve(p:vec2i,size:vec2i,base:vec3f)->vec3f {
   let result=.25*sum;
   let influence=max(strength,smoothstep(.045,.2,contrast));
   return mix(base,result,select(1.,influence,count==4));
-}
-fn glintResolve(p:vec2i,size:vec2i,base:vec3f)->vec3f{
-  if(coverage.eye.w<.5 || coverage.relight.w<.5){return base;}
-  let map=coverage.rawFromDisplay;
-  let uv=(vec2f(p)+.5)*map.xy+map.zw-.5;
-  let middle=vec2i(floor(uv+.5));
-  let limit=vec2i(textureDimensions(color));
-  if(any(middle<vec2i(2)) || any(middle+2>=limit)){return base;}
-  // Choose a well-conditioned, nearby sample from the visible lobe.
-  var center=middle;
-  var peak=0.;
-  var reference=vec4f(0.);
-  let anchor=vec2i(floor(uv));
-  for(var i=0;i<4;i++){
-    let q=anchor+vec2i(i&1,i>>1);
-    let h=textureLoad(dominant,q,0);
-    let t=vec2f(q)-uv;
-    let e=select(brightness(h.xyz)/(1.+2.*dot(t,t)),0.,h.a>0. && h.a<1.);
-    if(e>peak){peak=e;center=q;reference=h;}
-  }
-  if(peak<.04 || reference.w<1.){return base;}
-  let rough=fract(reference.w);
-  let light=u32(reference.w)-1u;
-  let hit=textureLoad(points,center,0);
-  let wn=textureLoad(shadeNormals,center,0);
-  if(light>=8u || hit.w<.5 || dot(wn.xyz,wn.xyz)<.25){return base;}
-  let P=hit.xyz;
-  let N=normalize(wn.xyz);
-  let eye=coverage.eye.xyz-P;
-  let pitch=length(eye)/f32(size.y);
-  let test=dot(normalize(eye),N);
-  if(test<.04){return base;}
-  let radiance=textureLoad(color,center,0).rgb;
-  let fraction=brightness(reference.rgb)/max(.001,brightness(radiance));
-  let weight=smoothstep(.04,.25,peak)*smoothstep(.35,.8,fraction);
-  if(weight<.01){return base;}
-  // Share the already computed visibility and material response. Only the
-  // direct lobe is integrated at sample frequency. Treat a different layer
-  // as a different source even if it is also shiny.
-  let pitch2=pitch*pitch;
-  var details=vec4f(0.);
-  var behind=vec4f(0.);
-  var change=0.;
-  for(var j=-1;j<=1;j++){
-    for(var i=-1;i<=1;i++){
-      let q=center+vec2i(i,j);
-      let W=textureLoad(points,q,0);
-      let delta=W.xyz-P;
-      let dn=textureLoad(shadeNormals,q,0);
-      let k=vec2f(q)-uv;
-      let falloff=exp2(-dot(k,k)*1.7);
-      let C=textureLoad(color,q,0).rgb;
-      if(W.w<.5 || dot(delta,delta)>144.*pitch2 || dot(dn.xyz,N)<.94 ||
-         abs(dot(delta,N+dn.xyz))>.15*pitch || abs(wn.w-dn.w)>.03){
-        behind+=vec4f(C,1.)*falloff;
-        continue;
-      }
-      let h=textureLoad(dominant,q,0);
-      let other=select(C,max(C-h.xyz,vec3f(0.)),u32(h.a)==light+1u);
-      details+=vec4f(other,1.)*falloff;
-      change=max(change,length(dn.xyz-N));
-    }
-  }
-  if(details.w<.00001){return base;}
-  let z=depth4(p);
-  let h0=lobe(P,N,rough,light);
-  if(h0<.0001){return base;}
-  let residual=details.rgb/details.w;
-  let bg=behind.rgb/max(.0001,behind.w);
-  let sx=vec4f(-.125,.375,-.375,.125);
-  let sy=vec4f(-.375,-.125,.125,.375);
-  var sum=vec3f(0.);
-  for(var i=0;i<4;i++){
-    let st=(vec2f(p)+.5+vec2f(sx[i],sy[i]))/vec2f(size);
-    let r=coverage.inverseVP*vec4f(st*vec2f(2.,-2.)+vec2f(-1.,1.),1.-z[i],1.);
-    let X=r.xyz/max(.000001,r.w);
-    let step=(X-P)/pitch;
-    let cap=capRead(p,i);
-    let nn=select(-cap.xyz,cap.xyz,dot(eye,cap.xyz)>0.);
-    if(z[i]<1.e-7 || dot(step,step)>144. || abs(dot(step,N))>.9 ||
-       abs(cap.w-rough)>.05 || dot(nn,N)<.90){
-      if(behind.w<.0001){return base;}
-      change=1.;
-      sum+=bg;
-    }else{
-      change=max(change,length(nn-N));
-      let f=lobe(X,nn,rough,light)/h0;
-      sum+=residual+reference.rgb*min(f,8.);
-    }
-  }
-  let tight=smoothstep(.04,.32,change/max(.0025,rough*rough));
-  return mix(base,.25*sum,weight*tight);
 }

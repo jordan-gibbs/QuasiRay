@@ -154,6 +154,27 @@ async function groundMask(){
  }finally{read.destroy()}
 }
 
+// Use the same transmission threshold as the native glass pass. Read the
+// raster winner so an object hidden behind an opaque surface is excluded.
+async function glassMask(){
+ const engine=gi.engine
+ if(!engine.hasTransmissive)return null
+ const texture=engine.cachedGbufRefs[4]
+ assert(texture.width===w && texture.height===h && texture.format==='rgba16float')
+ const device=gpu.device
+ const read=device.createBuffer({size:w*h*8,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ})
+ try{
+   const cmd=device.createCommandEncoder()
+   cmd.copyTextureToBuffer({texture},{buffer:read,bytesPerRow:w*8},[w,h])
+   device.queue.submit([cmd.finish()])
+   await read.mapAsync(GPUMapMode.READ)
+   const material=new Uint16Array(read.getMappedRange())
+   const mask=new Uint8Array(w*h)
+   for(let p=0;p<mask.length;p++)mask[p]=T.DataUtils.fromHalfFloat(material[p*4])>.05
+   return mask
+ }finally{read.destroy()}
+}
+
 async function score(index,mode) {
  const rgb=await gpu.pixels()
  if(gpu.bgra)for(let i=0;i<rgb.length;i+=4){const v=rgb[i];rgb[i]=rgb[i+2];rgb[i+2]=v}
@@ -173,6 +194,8 @@ async function score(index,mode) {
  // Compare the *change* in illumination between poses as well. Constant
  // material or exposure errors are otherwise liable to hide lag.
  const floor=contact?await groundMask():null
+  const glass=await glassMask()
+  let nGlass=0,sumGlass=0,squareGlass=0,sharedGlass=0,errorGlass=0
  // At 540p the first two pixels are already scored in rim. Extend
  // out to about 16 pixels, keeping the outer transition separate.
  const band=contact?contactBand(floor,w,h,14):null
@@ -192,12 +215,14 @@ async function score(index,mode) {
     const a=p*4+c,b=p*3+c
     const d=rgb[a]-ref[b]
     m+=Math.abs(d);q+=d*d;n++;bias[c]+=d
+    if(glass?.[p]){sumGlass+=Math.abs(d);squareGlass+=d*d;nGlass++}
     if(floor?.[p]===1){sumGround+=Math.abs(d);nGround++;signed+=d}
     if(floor?.[p]===2){sumRim+=Math.abs(d);nRim++}
     if(band?.[p]){sumBand+=Math.abs(d);squareBand+=d*d;biasBand+=d;nBand++}
     if(shared){
       const observed=rgb[a]-previous.rgb[a],target=ref[b]-previous.ref[b]
       change+=Math.abs(observed-target);signal+=Math.abs(target);count++
+      if(glass?.[p]&&previous.glass?.[p]){errorGlass+=Math.abs(observed-target);sharedGlass++}
       if(floor?.[p]===1&&previous.floor[p]===1){
         const error=Math.abs(observed-target)
         errorGround+=error;sharedGround++
@@ -218,6 +243,10 @@ async function score(index,mode) {
  assert(n>0&&nWall>0)
  const motion=count?{change:change/count,signal:signal/count,response:dot/Math.max(1,power)}:null
  rows.push({index,mode,mae:m/n,rmse:Math.sqrt(q/n),upper:mWall/nWall,bias:bias.map(v=>v*3/n),slope:Math.sqrt(edge/nSlope),motion})
+  if(nGlass){
+    rows.at(-1).glass={pixels:nGlass/3,mae:sumGlass/nGlass,rms:Math.sqrt(squareGlass/nGlass)}
+    if(sharedGlass)motion.glassChange=errorGlass/sharedGlass
+  }
  if(contact){
    assert(nGround>1000&&nRim>0&&(!previous||sharedGround>1000))
    rows.at(-1).rim={pixels:nRim/3,mae:sumRim/nRim}
@@ -229,7 +258,7 @@ async function score(index,mode) {
    rows.at(-1).floor={pixels:nGround/3,mae:sumGround/nGround,pattern}
    if(previous)motion.floorChange=errorGround/sharedGround
  }
- previous={mode,rgb,ref,ballsMask,floor,band}
+ previous={mode,rgb,ref,ballsMask,floor,band,glass}
 }
 try{
  await gi.init()
@@ -249,8 +278,11 @@ try{
   const matches=rows.filter(r=>r.mode===mode)
   const get=fn=>+(matches.reduce((sum,r)=>sum+fn(r),0)/matches.length).toFixed(3)
   const transitions=matches.slice(1).map(r=>r.motion)
+  const glassViews=matches.filter(r=>r.glass),glassPairs=transitions.filter(v=>v.glassChange!=null)
   const avg=k=>+(transitions.reduce((sum,v)=>sum+v[k],0)/transitions.length).toFixed(4)
   console.log(JSON.stringify({name,rigid,automatic,studio,areaKey:!!panel,compare,mode,mae:get(r=>r.mae),upper:get(r=>r.upper),
+    ...(glassViews.length?{glassMae:+(glassViews.reduce((sum,r)=>sum+r.glass.mae,0)/glassViews.length).toFixed(4)}:{}),
+    ...(glassPairs.length?{glassChange:+(glassPairs.reduce((sum,v)=>sum+v.glassChange,0)/glassPairs.length).toFixed(4)}:{}),
     rms:get(r=>r.rmse),slope:get(r=>r.slope),bias:[0,1,2].map(i=>get(r=>r.bias[i])),
     ...(contact?{ground:get(r=>r.floor.mae),floorPattern:get(r=>r.floor.pattern.rms),rim:get(r=>r.rim.mae),groundChange:avg('floorChange'),
       band:get(r=>r.band.mae),bandRms:get(r=>r.band.rms),bandBias:get(r=>r.band.bias),bandChange:avg('bandChange')}:{}),

@@ -1,63 +1,3 @@
-fn lensDiskRadiance(transmitted:bool,path:GlassPath,sun:vec3f,internal:bool)->vec3f{
-  let h=path.surface;
-  if(!h.hit){return glassEndpoint(path,sun);}
-  let p=h.pos+h.geomNormal*.0002;
-  let n=h.normal;
-  let r=clamp(h.roughness,.04,1.);
-  let v=-path.dir;
-  let color=sampleHitAlbedo(h);
-  let f0=mix(surfaceDielectricF0(h),color,h.metalness);
-  let diffuse=(1.-envBRDFApprox(f0,r,max(.001,dot(n,v))))*color*(1.-h.metalness);
-  if(internal && r>.24 && h.metalness<.06){
-    let total=lensBounce(h,true);
-    if(total.w>.95){
-      return path.weight*(h.emissive+total.rgb*(diffuse+envBRDFApprox(f0,r,max(.001,dot(n,v)))));
-    }
-  }
-  var outgoing=h.emissive;
-  for(var i=0u;i<min(params.counts.x,8u);i++){
-    let area=params.lights[i].posType.w< -0.5;
-    let light=glassLightAt(i,h.pos,select(vec2f(0.),vec2f(.5),area));
-    let nl=dot(n,light.dir);
-    if(nl<=0. || dot(h.geomNormal,light.dir)<=0.){continue;}
-    let lamp=params.lights[i];
-    var visibility=-1.;
-    if(i==0u && opticalSun[opticalBranch]!=0xffffffffu){
-      visibility=bitcast<f32>(opticalSun[opticalBranch]);
-    }else{
-      let radius=lamp.colorInt.w;
-      if(lamp.posType.w>=.5 && radius>0. && radius<.3 && nl>radius+.002 &&
-          dot(h.geomNormal,light.dir)>radius+.002 && params.aperturePadding[0].w<.5){
-        visibility=diskVisibility(p,light.dir,radius,.0001,light.maxT,true,i==0u);
-      }
-      if(visibility<0.){
-        visibility=binaryVisibility(p,light.dir,.0001,light.maxT);
-      }
-      if(i==0u && lamp.posType.w>=.5){opticalSun[opticalBranch]=bitcast<u32>(visibility);}
-    }
-    if(visibility>0.){
-      outgoing+=visibility*light.flux*nl*(diffuse*INV_PI+evalDirectGGX(n,v,light.dir,f0,r));
-    }
-  }
-  let bounce=lensBounce(h,false);
-  var indirect=vec3f(0.);
-  if(bounce.w<.999){
-  for(var j=0u;j<4u;j++){
-    let u=vec2f((f32(j)+.5)*.25,fract(.137+.381966*f32(j)));
-    let dir=sampleCosineHemisphere(u,n);
-    let other=traceClosestHit(p,dir,.0001,120.);
-    if(!other.hit){
-      indirect+=evalEnvRadiance(dir,sun);
-    }else{
-      let cached=queryGaussianCacheIrrad(other.pos,other.normal);
-      indirect+=other.emissive+sampleHitAlbedo(other)*cached.rgb*(1.-other.metalness);
-    }
-  }
-  }
-
-    let gloss=envBRDFApprox(f0,r,max(.001,dot(n,v)))*evalMultiScatterGGX(f0,r,max(.001,dot(n,v)));
-    return path.weight*(outgoing+(diffuse+gloss)*mix(indirect*.25,bounce.rgb,bounce.w));
-}
 // The pixel footprint is estimated only inside one optical surface.
 // Keep two independent derivatives. Collapsing to a single diagonal
 // causes a line viewed through the bevel to change with pixel parity.
@@ -141,8 +81,6 @@ var<private> opticalNext:u32;
 // pixels. This limits storage only, never the number of traced bounces.
 const opticalDepth=4u;
 const opticalStride=opticalDepth+1u;
-var<private> opticalSun:vec4u;
-var<private> opticalBranch:u32;
 
 fn prepareOptics(id:vec2u,lane:u32,glass:bool,request:bool){
   // The mode is uniform. All lanes, including padding, reach both
@@ -525,11 +463,11 @@ fn opticalDetail(c:vec2i,material:vec4f,wn:vec4f,wp:vec4f,am:vec4f)->vec3f{
       let unresolved=all(path.weight<=vec3f(0.));
       spread=select(ambiguity*smoothstep(.025,.1,sqrt(width2)),1.,unresolved);
     }
-    opticalBranch=branch;
     let emitter=opticalEmitter(path,directBeam);
     result+=weight*path.weight*emitter.rgb;
     if(emitter.a<1.){
-      result+=weight*(1.-emitter.a)*lensDiskRadiance(branch==1u,path,params.lights[0].posType.xyz,branch==2u);
+      let remaining=weight*(1.-emitter.a);
+      result+=remaining*lensRadiance(path,params.lights[0].posType.xyz,branch,remaining,true);
     }
   }
   if(opticalSlot>0u){opticalPool.entries[sunSlot]=opticalSun;}

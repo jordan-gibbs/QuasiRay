@@ -851,7 +851,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,@builtin(local_invocation_
     // For coated optics the barrel is lit from the cache. A second
       // stochastic continuation here would add fireflies to a sharp image.
       if (polished || thin) {
-        radiance += weight * lensRadiance(path,sunDir,branch==2u);
+        radiance += weight * lensRadiance(path,sunDir,branch,weight,false);
       } else if (optical) {
         radiance += weight * glassEndpoint(path, sunDir);
       } else {
@@ -1008,7 +1008,54 @@ fn secondaryBounce(point:vec3f,n:vec3f,full:bool)->vec4f{
   return vec4f(sum.rgb*((1.-amount)/max(sum.w,1.e-6)),smoothstep(.025,.32,sum.w));
 }
 
-fn lensRadiance(path:GlassPath,sun:vec3f,internal:bool)->vec3f{
+// Integrate the visibility of a local light at a secondary surface. The
+// centre and two staggered hexagons have mean squared radius 1/2, as
+// does a uniform disk. Fixed sites avoid a new noise sequence in glass.
+fn lensLocalVisibility(p:vec3f,light:GlassLightSample,radius:f32,sphere:bool,peak:f32)->f32{
+  // peak bounds how much this connection can contribute before tone
+  // mapping. Fade from the centre ray to avoid popping on small edits.
+  let strength=smoothstep(1./128.,3./128.,peak);
+  let dist=light.maxT+.001;
+  if(strength==0.){
+    return binaryVisibility(p,light.dir,.0001,light.maxT-select(0.,radius,sphere));
+  }
+  // Rotate the horizontal plane onto the emitter axis without switching
+  // tangent axes as a moving light approaches vertical.
+  let d=light.dir;
+  let a=select((1.-d.y)/max(1.e-18,dot(d.xz,d.xz)),1./max(1.,1.+d.y),d.y>=0.);
+  let u=vec3f(1.-d.x*d.x*a,-d.x,-d.x*d.z*a);
+  let v=cross(d,u);
+  let sites=array<vec2f,13>(
+    vec2f(0.),
+    vec2f(.75,.4330127),vec2f(0.,.8660254),vec2f(-.75,.4330127),
+    vec2f(-.75,-.4330127),vec2f(0.,-.8660254),vec2f(.75,-.4330127),
+    vec2f(.5773503,0.),vec2f(.2886751,.5),vec2f(-.2886751,.5),
+    vec2f(-.5773503,0.),vec2f(-.2886751,-.5),vec2f(.2886751,-.5)
+  );
+  let scale=select(radius/dist,min(1.,radius/dist),sphere);
+  var centre=0.;
+  var visible=0.;
+  for(var i=0u;i<13u;i++){
+    let xy=sites[i];
+    let q=xy*scale;
+    // A sphere subtends a disk in sine space. End its segment at the
+    // near surface, so a blocker inside the light cannot cast a shadow.
+    let axial=select(1.,sqrt(max(0.,1.-dot(q,q))),sphere);
+    let ray=d*axial+q.x*u+q.y*v;
+    let limit=dist*axial-select(0.,radius*sqrt(1.-dot(xy,xy)),sphere)-.001;
+    visible+=binaryVisibility(p,ray,.0001,limit);
+    if(i==0u){centre=visible;}
+    // Refine only a partially occluded disk.
+    if(i==6u && (visible==0. || visible==7.)){return centre;}
+  }
+  return mix(centre,visible/13.,strength);
+}
+
+// Both ray grids shade the same optical endpoints. Only the native grid
+// owns reusable per-pixel sun visibility. Local emitters always use their
+// current position and power, even when the underlying glass path is reused.
+var<private> opticalSun:vec4u;
+fn lensRadiance(path:GlassPath,sun:vec3f,branch:u32,throughput:vec3f,nativeGrid:bool)->vec3f{
   let h=path.surface;
   if(!h.hit){return glassEndpoint(path,sun);}
   let p=h.pos+h.geomNormal*.0002;
@@ -1018,7 +1065,7 @@ fn lensRadiance(path:GlassPath,sun:vec3f,internal:bool)->vec3f{
   let color=sampleHitAlbedo(h);
   let f0=mix(surfaceDielectricF0(h),color,h.metalness);
   let diffuse=(1.-envBRDFApprox(f0,r,max(.001,dot(n,v))))*color*(1.-h.metalness);
-  if(internal && r>.24 && h.metalness<.06){
+  if(branch==2u && r>.24 && h.metalness<.06){
     let total=lensBounce(h,true);
     if(total.w>.95){
       return path.weight*(h.emissive+total.rgb*(diffuse+envBRDFApprox(f0,r,max(.001,dot(n,v)))));
@@ -1030,10 +1077,29 @@ fn lensRadiance(path:GlassPath,sun:vec3f,internal:bool)->vec3f{
     let light=glassLightAt(i,h.pos,select(vec2f(0.),vec2f(.5),area));
     let nl=dot(n,light.dir);
     if(nl<=0. || dot(h.geomNormal,light.dir)<=0.){continue;}
-    let block=traceSurface(p,light.dir,.0001,light.maxT,true);
-    if(!block.hit){
-      outgoing+=light.flux*nl*(diffuse*INV_PI+evalDirectGGX(n,v,light.dir,f0,r));
+    let lamp=params.lights[i];
+    let energy=light.flux*nl*(diffuse*INV_PI+evalDirectGGX(n,v,light.dir,f0,r));
+    let radius=lamp.colorInt.w;
+    let sunRay=nativeGrid && lamp.posType.w>=.5;
+    var visibility=-1.;
+    if(sunRay && i==0u && opticalSun[branch]!=0xffffffffu){
+      visibility=bitcast<f32>(opticalSun[branch]);
+    }else{
+      if(sunRay && radius>0. && radius<.3 && nl>radius+.002 &&
+          dot(h.geomNormal,light.dir)>radius+.002 && params.aperturePadding[0].w<.5){
+        visibility=diskVisibility(p,light.dir,radius,.0001,light.maxT,true,i==0u);
+      }
+      if(lamp.posType.w==0. && radius>0.){
+        let available=throughput*path.weight*energy;
+        let peak=max(max(available.x,available.y),available.z);
+        visibility=lensLocalVisibility(p,light,radius,params.rects[i].v.w>0.,peak);
+      }
+      if(visibility<0.){
+        visibility=binaryVisibility(p,light.dir,.0001,light.maxT);
+      }
+      if(sunRay && i==0u){opticalSun[branch]=bitcast<u32>(visibility);}
     }
+    if(visibility>0.){outgoing+=visibility*energy;}
   }
   let bounce=lensBounce(h,false);
   var indirect=vec3f(0.);

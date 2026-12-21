@@ -5,7 +5,7 @@ import {mkdirSync,writeFileSync} from 'node:fs'
 import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
 import {pathToFileURL} from 'node:url'
-import {QuasiRayRenderer} from '../dist-sdk/index.js'
+import {QuasiRayRenderer,setLightSphere} from '../dist-sdk/index.js'
 import {gpuTarget} from './gpu-target.mjs'
 import {fixture} from './lighting-fixtures.mjs'
 import {opticalShape,shapes} from './optical-shapes.mjs'
@@ -126,8 +126,18 @@ async function replay(gpu,renderer,forceFresh) {
       const engine=gi.engine
       if(!forceFresh)checkTransmission(engine.bvhData,name)
       const radius=f.source.userData.shadowRadius
+      const lamp=f.emitters[0],power=lamp?.intensity,localRadius=lamp?.userData.shadowRadius
       for(let frame=0;frame<frames;frame++){
-        f.emitters[0]?.position.set(Math.sin(frame*.17)*1.34,1.4+.32*Math.cos(frame*.3),1.12)
+        lamp?.position.set(Math.sin(frame*.17)*1.34,1.4+.32*Math.cos(frame*.3),1.12)
+        // Keep glass paths fixed while changing finite visibility and power.
+        if(lamp){
+          if(frame===12)setLightSphere(lamp,0)
+          if(frame===13)setLightSphere(lamp,.19)
+          if(frame===14)lamp.userData.visibleSphere=false
+          if(frame===15)lamp.intensity=power*.002
+          if(frame===16)setLightSphere(lamp,localRadius)
+          if(frame===18)lamp.intensity=power
+        }
         // Cross the disk width threshold with the camera and surfaces fixed.
         // A radius edit invalidates visibility but leaves glass hits intact.
         if(frame===4)f.source.userData.shadowRadius=.009
@@ -176,7 +186,7 @@ async function replay(gpu,renderer,forceFresh) {
         if(replay)replayed++
         if(forceFresh || frame>=edits || name==='plaster' || [0,20,23,27,28,29,30,34,38,41,45,56].includes(frame)){
           assert(!replay,'Stale surface path on '+label)
-        }else if([4,5,6,8,11,61].includes(frame)){
+        }else if([4,5,6,8,11,18,61].includes(frame)){
           assert(replay,'No path reuse on '+label)
           assert.equal(!!(flags&16384),![4,6,11].includes(frame),'Unexpected sun visibility reuse on '+label)
         }
