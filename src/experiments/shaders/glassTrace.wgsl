@@ -1188,7 +1188,15 @@ fn sampleDiskJob(p:vec3f,o:vec3f,n:vec3f,gn:vec3f,k:u32,id:vec2u,piece:u32)->f32
   let theta=(step+f32(i)/3.)*.5;
   let a=glassLightAt(k,p,vec2f(radial,theta));
   let b=glassLightAt(k,p,vec2f(radial,theta+.5));
-  return dot(segmentVisibility(o,a,n,gn,false).xyz+segmentVisibility(o,b,n,gn,false).xyz,vec3f(.2126,.7152,.0722));
+  // Form the two directions above before sharing the traversal. Computing
+  // theta + .5 * side in the loop can change a shadow-edge hit by rounding.
+  var sum=vec3f(0.);
+  for(var side=0u;side<2u;side++){
+    var light=a;
+    if(side==1u){light=b;}
+    sum+=segmentVisibility(o,light,n,gn,false).xyz;
+  }
+  return dot(sum,vec3f(.2126,.7152,.0722));
 }
 
 // 64 receivers × 4 channels × 3 opposed pairs. The count, list and

@@ -69,8 +69,16 @@ const pace=process.argv.includes('--pace')
 const pollBackoff=process.argv.includes('--poll-backoff')
 const profile=process.argv.includes('--profile')
 const startup=process.argv.includes('--startup')
-const reference=startup&&process.env.QUASIRAY_REFERENCE
-const {QuasiRayRenderer}=await import(reference?pathToFileURL(reference).href:'../dist-sdk/index.js')
+const compare=process.argv.includes('--compare-motion')
+const reference=process.env.QUASIRAY_REFERENCE
+if(compare){
+  assert(reference,'Set QUASIRAY_REFERENCE to the previous SDK for --compare-motion')
+  assert(!startup&&!profile&&!pace&&!pollBackoff&&!process.argv.includes('--preview'),
+    'Run the hash comparison separately from previews and timing')
+}
+const current=new URL('../dist-sdk/index.js',import.meta.url).href
+const prior=reference?pathToFileURL(reference).href:null
+if(compare)assert.notEqual(prior,current,'Choose an earlier build, not the current SDK')
 const frames=Number(process.env.REPLAY_FRAMES??(single?360:180))
 assert(Number.isSafeInteger(frames)&&frames>=30&&frames<=1800)
 function capture(gpu,pixels,name){
@@ -94,7 +102,10 @@ async function run(){
   const gpu=await gpuTarget(width,height)
   const arch=gpu.adapter
   const up=new Vector3(0,1,0)
-  try{
+  // One device and the same flight path. The optional readbacks are
+  // serialized outside the timing mode and retain only digests.
+  async function play(entry,check){
+    const {QuasiRayRenderer}=await import(entry)
     for(const studio of (daylight||single)?[false]:[false,true]){
       const name=studio?'studio':daylight?'daylight':'court'
       const start=performance.now()
@@ -120,17 +131,25 @@ async function run(){
         dynamicObjects:[...world.objects.values()],
         bloom:{strength:.022},lensOptics:{vignette:.18}
       })
+      let index=0
+      async function draw(stage){
+        await gpu.renderFrame(gi)
+        if(check){
+          const digest=createHash('sha256').update(await gpu.pixels()).digest('hex')
+          check(name+' '+stage+' frame '+(++index),digest)
+        }
+      }
       try{
         const beginInit=performance.now()
         await gi.init()
         const initMs=Math.round(performance.now()-beginInit)
         gi.notifyLightChanged()
-        await gpu.renderFrame(gi)
+        await draw('initial')
         const firstFrameMs=Math.round(performance.now()-beginInit)
         // Read after the first queue drain. A warm image alone could hide
         // a different first-frame grid, exposure or missing scene light.
         const initial=startup?capture(gpu,await gpu.pixels(),name+'-first'):undefined
-        for(let i=1;i<6;i++)await gpu.renderFrame(gi)
+        for(let i=1;i<6;i++)await draw('opening')
         const prepMs=Math.round(performance.now()-start)
         const first=capture(gpu,await gpu.pixels(),name+'-opening')
         const info=gi.getStats()
@@ -157,8 +176,8 @@ async function run(){
             gi.notifyLightChanged()
           }
           // Single-leg modes share the browser's opening trio and 30 warmup frames.
-          for(let i=0;i<(single?24:20);i++)await gpu.renderFrame(gi)
-          const measured=await measureReplay(gpu,gi,{frames,profile,pace,pollBackoff},i=>{
+          for(let i=0;i<(single?24:20);i++)await draw(pose+' warmup')
+          const advance=i=>{
             if(move)move(i,frames)
             if(pose==='orbit'){
               const angle=.42*(.5-.5*Math.cos(Math.PI*i/(frames-1)))
@@ -170,7 +189,19 @@ async function run(){
               balls.advance(.5/60)
               assert.equal(balls.count,daylight && pose==='orbit'?0:3)
             }
-          })
+          }
+          if(check){
+            for(let i=0;i<frames;i++){
+              advance(i)
+              gi.notifyLightGliding()
+              await draw(pose+' moving')
+            }
+            assert.notEqual(capture(gpu,await gpu.pixels(),name+'-'+pose),first)
+            for(let i=0;i<24;i++)await draw(pose+' held')
+            assert.deepEqual(gpu.errors,[])
+            continue
+          }
+          const measured=await measureReplay(gpu,gi,{frames,profile,pace,pollBackoff},advance)
           const moving=capture(gpu,await gpu.pixels(),name+'-'+pose)
           assert.notEqual(moving,first)
           for(let i=0;i<24;i++)await gpu.renderFrame(gi)
@@ -183,6 +214,19 @@ async function run(){
         gi.dispose();renderer.dispose();balls.dispose();space.dispose();world.dispose()
       }
     }
+  }
+  try{
+    if(!compare)return await play(startup&&prior?prior:current)
+    const expected=new Map()
+    await play(prior,(label,digest)=>expected.set(label,digest))
+    const total=expected.size
+    assert(total>frames,'Missing reference frames')
+    await play(current,(label,digest)=>{
+      assert.equal(digest,expected.get(label),'Frame mismatch at '+label)
+      expected.delete(label)
+    })
+    assert.equal(expected.size,0,'Missing candidate frames')
+    console.log('Matched '+total+' frames at 1920 × 1080 Ultra against '+reference)
   }finally{gpu.dispose()}
 }
 run().then(()=>process.exit(0),e=>{console.error(String(e.stack||e).replace(/data:text\/javascript;base64,[A-Za-z0-9/+=]+/g,'showcase-scenes'));process.exit(1)})
