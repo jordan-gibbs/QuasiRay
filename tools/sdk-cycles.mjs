@@ -113,6 +113,7 @@ const prefix=(rigid?'mobile-':'fixed-')+(automatic?'auto-':'')
 // Evaluate the stationary receiver separately. Silhouette motion can
 // dominate a whole-image lighting score. Keep only visible ground pixels
 // with a two-pixel margin and compare identical locations between poses.
+// Score the remaining band adjacent to another object separately.
 async function groundMask(){
  const engine=gi.engine
  const texture=engine.worldPos32Pair[1-engine.gbufPing]
@@ -127,9 +128,12 @@ async function groundMask(){
    const positions=new Float32Array(read.getMappedRange())
    const floor=p=>positions[4*p+3]>.5&&Math.abs(positions[4*p+1])<.0005
    const mask=new Uint8Array(w*h)
+   const adjacent=(p,q)=>positions[4*q+3]>.5 && positions[4*q+3]%1!==positions[4*p+3]%1
    for(let y=2;y<h-2;y++)for(let x=2;x<w-2;x++){
      const p=x+y*w
-     if(floor(p)&&floor(p-2)&&floor(p+2)&&floor(p-2*w)&&floor(p+2*w))mask[p]=1
+     if(!floor(p))continue
+     if(floor(p-2)&&floor(p+2)&&floor(p-2*w)&&floor(p+2*w))mask[p]=1
+     else if(adjacent(p,p-2)||adjacent(p,p+2)||adjacent(p,p-2*w)||adjacent(p,p+2*w))mask[p]=2
    }
    return mask
  }finally{read.destroy()}
@@ -154,7 +158,7 @@ async function score(index,mode) {
  // Compare the *change* in illumination between poses as well. Constant
  // material or exposure errors are otherwise liable to hide lag.
  const floor=contact?await groundMask():null
- let nGround=0,sumGround=0,errorGround=0,sharedGround=0
+ let nGround=0,sumGround=0,errorGround=0,sharedGround=0,nRim=0,sumRim=0
  if(previous?.mode!==mode)previous=undefined
  const clear=(x,y,mask)=>!mask.some(([cx,cy,r])=>(x-cx)**2+(y-cy)**2<r)
  let n=0,m=0,q=0,bias=[0,0,0],nWall=0,mWall=0,nSlope=0,edge=0
@@ -167,11 +171,12 @@ async function score(index,mode) {
     const a=p*4+c,b=p*3+c
     const d=rgb[a]-ref[b]
     m+=Math.abs(d);q+=d*d;n++;bias[c]+=d
-    if(floor?.[p]){sumGround+=Math.abs(d);nGround++}
+    if(floor?.[p]===1){sumGround+=Math.abs(d);nGround++}
+    if(floor?.[p]===2){sumRim+=Math.abs(d);nRim++}
     if(shared){
       const observed=rgb[a]-previous.rgb[a],target=ref[b]-previous.ref[b]
       change+=Math.abs(observed-target);signal+=Math.abs(target);count++
-      if(floor?.[p]&&previous.floor[p]){errorGround+=Math.abs(observed-target);sharedGround++}
+      if(floor?.[p]===1&&previous.floor[p]===1){errorGround+=Math.abs(observed-target);sharedGround++}
       dot+=observed*target;power+=target*target
     }
     if(y<h*.36){nWall++;mWall+=Math.abs(d)}
@@ -185,7 +190,8 @@ async function score(index,mode) {
  const motion=count?{change:change/count,signal:signal/count,response:dot/Math.max(1,power)}:null
  rows.push({index,mode,mae:m/n,rmse:Math.sqrt(q/n),upper:mWall/nWall,bias:bias.map(v=>v*3/n),slope:Math.sqrt(edge/nSlope),motion})
  if(contact){
-   assert(nGround>1000&&(!previous||sharedGround>1000))
+   assert(nGround>1000&&nRim>0&&(!previous||sharedGround>1000))
+   rows.at(-1).rim={pixels:nRim/3,mae:sumRim/nRim}
    rows.at(-1).floor={pixels:nGround/3,mae:sumGround/nGround}
    if(previous)motion.floorChange=errorGround/sharedGround
  }
@@ -212,7 +218,7 @@ try{
   const avg=k=>+(transitions.reduce((sum,v)=>sum+v[k],0)/transitions.length).toFixed(4)
   console.log(JSON.stringify({name,rigid,automatic,compare,mode,mae:get(r=>r.mae),upper:get(r=>r.upper),
     rms:get(r=>r.rmse),slope:get(r=>r.slope),bias:[0,1,2].map(i=>get(r=>r.bias[i])),
-    ...(contact?{ground:get(r=>r.floor.mae),groundChange:avg('floorChange')}:{}),
+    ...(contact?{ground:get(r=>r.floor.mae),rim:get(r=>r.rim.mae),groundChange:avg('floorChange')}:{}),
     change:avg('change'),signal:avg('signal'),response:avg('response')}))
  }
 }finally{gi.dispose();renderer.dispose();balls?.dispose();space?.dispose();world.dispose();gpu.dispose()}

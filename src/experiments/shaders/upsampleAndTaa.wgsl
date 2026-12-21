@@ -120,6 +120,44 @@ fn jointGain(estimate:f32,contact:f32,cosine:f32)->f32{
   // loss to 0.032 before weighting, even when the prior predicts a gain.
   return estimate+.72*trust*max(-.032,-.155-estimate);
 }
+// For a smooth convex occluder the last visible sample can be well
+// above its closest approach to the receiver. Fit the local curvature
+// in the direction of the tap. On a circular arc dp = radius * dn.
+// Reject discontinuities, flat faces, concave bends and poor fits.
+fn curvedContact(q:vec2i, step:vec2i, w:vec4f, delta:vec3f, face:vec4f,
+                 n:vec3f, eye:vec3f, height:f32)->f32{
+  let next=q+step;
+  if(any(next<vec2i(0)) || any(next>=vec2i(textureDimensions(worldPosTex)))){return 0.;}
+  let far=textureLoad(worldPosTex,next,0);
+  if(far.w!=w.w || textureLoad(geomNormTex,next,0).w!=face.w){return 0.;}
+  let m=textureLoad(worldNormTex,q,0).xyz;
+  let dn=textureLoad(worldNormTex,next,0).xyz-m;
+  let dp=far.xyz-w.xyz;
+  let dn2=dot(dn,dn);
+  let along=dot(dp,dn);
+  let agreement=along*along/max(1.e-14,dot(dp,dp)*dn2);
+  if(dn2<=1.e-5 || along<=0. || agreement<=.92 || dot(m,face.xyz)<.95 ||
+     abs(textureLoad(matExtraTex,q,0).r)>=.05){return 0.;}
+
+  let radius=along/dn2;
+  let center=delta-radius*m;
+  // Fade at the projected tangent, accounting for the direction of
+  // the sample. A diagonal tap may barely cross a silhouette.
+  let side=cross(center,eye);
+  let distance=length(side);
+  let span=dot(cross(delta,eye),side)/max(1.e-6,distance);
+  if(span<=0.){return 0.;}
+  let rim=1.-smoothstep(0.,1.,(distance-radius)/span);
+  // A convex patch fully above the plane subtends a cosine-weighted
+  // fraction cos(theta) * (radius / distance)^2 of the hemisphere.
+  let lift=dot(center,n)/radius;
+  let k=radius*inverseSqrt(max(1.e-8,dot(center,center)));
+  let coverage=lift*k*k*k;
+  let facing=smoothstep(.2,.55,-dot(n,m))*smoothstep(.04,.23,height);
+  let fit=smoothstep(.92,.99,agreement)*smoothstep(.81,.98,lift);
+  return fit*facing*rim*smoothstep(.55,.95,coverage);
+}
+
 fn reachCorrection(c:vec2i,p:vec3f,owner:f32,diff:vec3f,total:vec3f,ambientField:vec3f,albedo:vec3f)->f32{
  let basePlane=textureLoad(geomNormTex,c,0);let N=basePlane.xyz;
  let V=params.cameraPos.xyz-p;
@@ -138,6 +176,7 @@ fn reachCorrection(c:vec2i,p:vec3f,owner:f32,diff:vec3f,total:vec3f,ambientField
   let mu=dot(ambientField,Y);
   let divisor=max(1,i32(params.cfg.x));
  var pairs=0u;var closestPlane=0.;
+ var enclosed=0.;
   let projectionAxis=vec3f(params.curViewProj[0].w,params.curViewProj[1].w,params.curViewProj[2].w);
   var seam=0.;
  for(var i=0;i<8;i++){
@@ -154,6 +193,10 @@ fn reachCorrection(c:vec2i,p:vec3f,owner:f32,diff:vec3f,total:vec3f,ambientField
    let valid=select(0.,min(1.,turn*2.)*cover,w.w>.5 && dot(m,m)>.5);
    let pair=vec3f(h,g,h*g)*valid;
    mean+=vec4f(pair,valid);
+   // The outer taps give a wider baseline for the normal derivative.
+   if(i>=4 && pair.x>.04 && turn>1.18){
+     enclosed=max(enclosed,curvedContact(q,offsets[i],w,delta,nextPlane,N,V*inverseSqrt(r2),pair.x));
+   }
     if(jointOwner(owner,w.w,basePlane.w,nextPlane.w)){seam=max(seam,jointSupport(N,m,delta,V,projectionAxis,select(3.,5.,i>=4),valid));}
    peak=max(peak,pair);
    other+=pair.x*vec3f(select(0.,1.,i<4),turn,cover);
@@ -265,7 +308,13 @@ z+=mat4x4f(vec4f(2.340683490e-1,-2.671707235e-2,-2.400771379e-1,1.592434645e-1),
 z+=mat4x4f(vec4f(-1.960132569e-1,4.656825066e-1,-5.543732047e-1,6.299934983e-1),vec4f(0.000000000e+0,0.000000000e+0,0.000000000e+0,0.000000000e+0),vec4f(-1.127181798e-1,-1.101447493e-1,-5.788691044e-1,-9.355235100e-2),vec4f(2.970012724e-1,4.634210110e+0,-1.583261490e+0,-8.042285442e-1))*v5;
 signedChange+=dot(max(z,vec4f(0.)),vec4f(-9.807739407e-2,-3.183425665e-1,-4.911526740e-1,5.863668323e-1));}
 let estimate=clamp(initial+support*clamp(signedChange,-.45,.45),-.75,.58)*select(1.,closestPlane*(1.18-.12*closestPlane),totalW>0.);
-  return jointGain(estimate,seam,cosine);
+  let base=jointGain(estimate,seam,cosine);
+  // Bound the existing diffuse correction instead of accumulating a
+  // second occlusion term. Only well-supported contacts can darken.
+  let trust=enclosed*smoothstep(.08,.42,cosine);
+  // Keep at least 41% of the original bounce from this estimate. The
+  // local arc does not describe all the radiance behind the silhouette.
+  return mix(base,min(base,-.59),trust);
 }
 // Pass 5 (V9 Full-Res Principled BSDF & Volumetric Compositor — Dual-Lobe Clearcoat + Anisotropic Brushed Metal
 //         + Directional L1-SH Surfel Normal-Map Indirect Contrast + Volumetric Sunbeam God Rays + HDRI Sky Dome
