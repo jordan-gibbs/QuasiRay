@@ -3,10 +3,17 @@
 // or its broad counterpart (6..11) in the low four bits.
 const photonMask=262143u;
 const probes=48u;
-const photonBinWidth=14.;
 const photonAxisMin=.56;
-// A valid query cannot reach beyond half a bin from a marked cell.
-const_assert photonBinWidth*.5 > 3./photonAxisMin+1.;
+// Coordinates are in the receiver's own grid. A 3x3 filter reaches
+// 1.5 cells per transverse axis. The steepest supported plane adds
+// 2 * 1.5 / photonAxisMin in depth plus one for the adjacent slice.
+const photonBinWidth=vec3f(3.125,3.125,14.);
+const_assert photonBinWidth.x*.5 > 1.5 && photonBinWidth.y*.5 > 1.5;
+const_assert photonBinWidth.z*.5 > 3./photonAxisMin+1.;
+
+fn photonBinTag(bin:vec3i,layer:u32)->u32{
+  return hashCell4(bin,layer,0xffffffffu);
+}
 const photonLayerMask=15u;
 
 fn photonAxes(v:vec3f, layer:u32)->vec3f {

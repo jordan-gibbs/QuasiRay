@@ -824,11 +824,17 @@ fn findFlux(p:vec3f,slope:vec2f,xy:vec2i,bucket:u32,w:f32,m:ptr<function,vec3f>)
   *m+=mix(primary,other,blend);
   return mix(near,far,blend);
 }
+fn photonBinOccupied(p:vec3f,layer:u32)->bool{
+  let token=photonBinTag(vec3i(floor(p/photonBinWidth)),layer);
+  let mask=causticSmooth[photonMask+1u+(token&photonMask)].w;
+  return (mask&photonHint(token))!=0u;
+}
 fn waveRead(pos:vec3f,normal:vec3f,m:ptr<function,vec3f>,step:f32,bucket:u32)->vec3f{
   let n=photonAxes(normal,bucket);
   if(abs(n.z)<.1){return vec3f(0.);}
   let slope=-n.xy/n.z;
   let p=photonAxes(pos,bucket)/step;
+  if(!photonBinOccupied(p,bucket)){return vec3f(0.);}
   let xy=vec2i(floor(p.xy));
   let k=fract(p.xy);
   let a=findFlux(p,slope,xy,bucket,(1.-k.x)*(1.-k.y),m);
@@ -845,6 +851,7 @@ fn waveBroad(pos:vec3f,normal:vec3f,m:ptr<function,vec3f>,step:f32,bucket:u32)->
   if(abs(n.z)<.1){return vec3f(0.);}
   let slope=-n.xy/n.z;
   let p=photonAxes(pos,bucket)/step;
+  if(!photonBinOccupied(p,bucket+6u)){return vec3f(0.);}
   let mid=vec2i(floor(p.xy+.5));
   let t=p.xy-vec2f(mid);
   let lo=.5*(.5-t)*(.5-t);
@@ -866,10 +873,6 @@ fn queryCausticField(pos:vec3f, normal:vec3f,m:ptr<function,vec3f>,material:vec4
   let tag=select(u32(abs(material.r)*8388608.),131072u+u32(material.b),material.r < -.05);
   let owner=select(0u,tag*16u,qr_rasterSlots);
   let step=bitcast<f32>(params.cfg2.z);
-  let bin=vec3i(floor(pos/(2.*photonBinWidth*step)));
-  let token=hashCell4(bin,owner,0xffffffffu);
-  let mask=causticSmooth[photonMask+1u+(token&photonMask)].w;
-  if((mask&photonHint(token))==0u){return vec3f(0.);}
   var wide=true;
   if(params.lights[0].posType.w<.5){
     wide=false;

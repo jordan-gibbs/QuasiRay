@@ -133,11 +133,13 @@ Run `node tools/sdk-optics.mjs --coverage` to zoom through both thresholds at 11
 
 A photon that exits a lens deposits energy and an incoming direction on the surface it hits. The dynamic renderer looks up nearby cells using a mesh identifier as well as position and orientation. At a boundary between projections or depth slices, it blends the available estimates and their directions together. The blend favors brighter estimates. This is a reconstruction heuristic and can bias the result on dim surfaces.
 
-A coarse occupancy test skips empty regions. It shares the existing collision hints, so extra bits can only cause more work. The table address and the stored identity use different hashes. The renderer keeps the same photon budget and buffer sizes.
+The field lives in world space. The renderer compares the packed photon inputs bit for bit against the last submitted pass. A camera move, an exposure edit or a repeated light notification can reuse the field. A new light value, rigid transform, launch bound or photon budget rebuilds it in the same frame. Replacing the scene buffers invalidates it too. The fixed photon sequence has no frame history, so a held light does not need periodic refreshes.
+
+The occupancy test tracks each signed projection and each grid separately. Its bins cover the filter footprint and the full depth range of a sloped surface. It shares the existing collision hints, so extra bits can only cause more work. The table address and the stored identity use different hashes. This keeps the photon budget and GPU buffer sizes unchanged. The renderer keeps one additional 2,880-byte CPU copy of the submitted inputs.
 
 The opaque tag preserves the motion slot when rounded. Static meshes use IDs 1 through 2048. Within a moving root, the tag distinguishes the low six bits of the mesh ID. Subsurface materials carry their mesh ID in a separate channel. Overlapping surfaces on one mesh, repeated IDs in a moving group and instances sharing a mesh can still share light. The standard renderer and untagged static surfaces use the nearest projection and depth.
 
-After building the SDK, run `node tools/sdk-receivers.mjs`. The test places opaque panels 4 mm apart under a glass lens. It reads the real raster tags, probes the photon field on both panels and checks continuity across a change of projection and both depth grids. It repeats with static panels, independent transforms, a shared transform and a subsurface material, including the first frame after each rebuild.
+After building the SDK, run `node tools/sdk-receivers.mjs`. The test places opaque panels 4 mm apart under a glass lens. It reads the real raster tags, probes the photon field on both panels and checks continuity across a change of projection and both depth grids. It repeats with static panels, independent transforms, a shared transform and a subsurface material, including the first frame after each rebuild. It also checks reuse during camera motion and immediate updates after small light edits, object movement, budget changes and replacement of identical scene buffers.
 
 ### Inspecting wall lighting and the cover
 

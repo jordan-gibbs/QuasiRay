@@ -583,7 +583,9 @@ export class HybridGaussianPtEngine {
   private scratchReconstructAb = new ArrayBuffer(304 + (MAX_TLAS_INSTANCES - 1) * DYN_MOTION_FLOATS * 4);
   private readonly packetTraversal:boolean;
   private scratchSurfelAb = new ArrayBuffer(3200+VISIT_BYTES);
-  private scratchCausticAb = new ArrayBuffer(2880);
+  private readonly causticWords = new Uint32Array(2880 / 4);
+  private readonly causticFloats = new Float32Array(this.causticWords.buffer);
+  private readonly submittedCaustics = new Uint32Array(this.causticWords.length);
   private scratchTraceAb = new ArrayBuffer(4288+VISIT_BYTES+16);
   private scratchRestirAb = new ArrayBuffer(2752+VISIT_BYTES);
   private scratchTemporalAb = new ArrayBuffer(288+MAX_TLAS_INSTANCES*32);
@@ -1312,7 +1314,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     });
     // Surfel, trace and resolve include 8 x 32 bytes of rectangular emitter axes.
     this.surfelUniformBuf = device.createBuffer({ size: this.scratchSurfelAb.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    this.causticUniformBuf = device.createBuffer({ size: 2880, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this.causticUniformBuf = device.createBuffer({ size: this.causticWords.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.traceUniformBuf = device.createBuffer({ size: this.scratchTraceAb.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.restirUniformBuf = device.createBuffer({ size: this.scratchRestirAb.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.temporalUniformBuf = device.createBuffer({ size: this.scratchTemporalAb.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
@@ -1789,6 +1791,8 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
       size: causticByteSize,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
+    // The field and its immutable triangle buffers share a scene lifetime.
+    this.submittedCaustics[0] = 0; // active photon budgets are always positive
 
     // The packed normal XY, roughness G and metalness B are linear data.
     // Reuse the albedo sampler. Neither resource is bound during shadow-only passes.
@@ -1883,6 +1887,15 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
   /** Smooth continuous light/exposure animation (e.g. scroll sun-arc): responsive tracking without nuking temporal GI! */
   public notifyLightGliding(): void {
     this.lightGlideFrames = Math.max(this.lightGlideFrames, 4);
+  }
+
+  // Photons use a fixed sequence and no view or frame history. Compare
+  // the actual uniform bits, including small edits below motion thresholds.
+  private causticsChanged(): boolean {
+    for (let i = 0; i < this.causticWords.length; i++) {
+      if (this.causticWords[i] !== this.submittedCaustics[i]) return true;
+    }
+    return false;
   }
 
   public resetHistory(): void {
@@ -2582,19 +2595,20 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     const causticMask=sphereMask|(sunMask<<8);
     const shape=causticsActive && sunMask!==0?launchEllipse(this.bvhData,this.instanceUniformData,this.transRadius):null;
     const photonPitch = causticsActive ? Math.max(.003,(shape?.radius??this.transRadius)*Math.sqrt(36/Math.min(8192,effectiveCausticPhotons)+Math.min(.05,sunWidth)**2)) : 0;
+    let runCausticPass = false;
     if (causticsActive) {
-      const ab = this.scratchCausticAb;
-      new Uint32Array(ab, 0, 8).set([
-        effectiveCausticPhotons, numLights, shape?.slot??0, causticMask,
-        this.l0Count, lightChanged, this.frameIndex < 2 ? 1 : 0, this.instanceCount,
+      this.causticWords.set([
+        effectiveCausticPhotons, numLights, shape?.slot ?? 0, causticMask,
+        this.l0Count, 0, 0, this.instanceCount,
       ]);
-      new Float32Array(ab, 32, 8).set([
+      this.causticFloats.set([
         this.transCenter.x, this.transCenter.y, this.transCenter.z, this.transRadius,
-        photonPitch, shape?.photonAxes[0]??1, shape?.photonAxes[1]??0, shape?.photonAxes[2]??0,
-      ]);
-      new Float32Array(ab, 64, 64).set(lightData);
-      new Float32Array(ab, 320, MAX_TLAS_INSTANCES * TLAS_INSTANCE_FLOATS).set(this.instanceUniformData);
-      this.device.queue.writeBuffer(this.causticUniformBuf, 0, ab);
+        photonPitch, shape?.photonAxes[0] ?? 1, shape?.photonAxes[1] ?? 0, shape?.photonAxes[2] ?? 0,
+      ], 8);
+      this.causticFloats.set(lightData, 16);
+      this.causticFloats.set(this.instanceUniformData, 80);
+      runCausticPass = this.causticsChanged();
+      if (runCausticPass) this.device.queue.writeBuffer(this.causticUniformBuf, 0, this.causticWords);
     }
 
     // The G-buffer covers +/-0.5 render pixels per jitter cycle. At half
@@ -3120,7 +3134,6 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
       (filterEnv && geometryMoved) || (this.frameIndex % surfelStride) === 0;
     const stableLimit = this.world.active && !hasAreaLight ? 4 : 64;
     const runSurfelPass = surfelDue && this.stableSurfelPasses < stableLimit;
-    const runCausticPass = causticsActive && (this.frameIndex < 2 || this.forceResetHistory || geometryMoved || lightChanged !== 0 || (this.frameIndex % surfelStride) === 0);
     const gIn = this.gaussianBufPair[this.surfelPing];
     const gActiveIdx = runSurfelPass ? 1 - this.surfelPing : this.surfelPing;
     const gOut = this.gaussianBufPair[gActiveIdx];
@@ -4579,6 +4592,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     // V28 Zero-Copy Ping-Pong History Swap (eliminates 31.1 MB/frame VRAM copyTextureToTexture!)
     this.profiler.endFrame(enc);
     this.device.queue.submit([enc.finish()]);
+    if (runCausticPass) this.submittedCaustics.set(this.causticWords);
     this.profiler.submitAndScheduleRead();
     if (scheduleAfReadback) {
       this.afReadbackInFlight = true;

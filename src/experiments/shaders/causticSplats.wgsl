@@ -1,15 +1,14 @@
-// Pass V6 (Gaussian Surfel Caustic Photon Splatting — < 0.4 ms):
-// Concatenated after bvhCommon.wgsl.
-//   Entry 1: traceCaustics   — Fires stratified photons from Light 0 into the transmissive bounding sphere,
-//                              refracts/TIRs through glass BVH with Beer-Lambert volume absorption, and
-//                              splats caustic irradiance into L0 surfels via fixed-point atomicAdd.
-//   Entry 2: resolveCaustics — Atomically drains causticAccum and temporally filters into causticSmooth.
+// World-space caustics. A fixed photon sequence deposits irradiance and
+// incoming moments after tracing refraction, absorption and internal reflection.
+// Resolve drains the accumulators and replaces the previous field. There is
+// no temporal feedback. Keep all variable inputs in CausticParams so the
+// host can reuse an identical field across views and light notifications.
 
 struct CausticParams {
-  counts:      vec4<u32>, // x = numPhotons (16384), y = numLights, z = tableMask, w = frameIndex
-  counts2:     vec4<u32>, // x = numL0, y = lightChanged, z = resetFlag, w = numInstances
-  transBounds: vec4<f32>, // xyz = glass bounding sphere center, w = radius
-  tuning:      vec4<f32>, // x = cellSize, y = causticGain, z = 0, w = 0
+  counts:      vec4<u32>, // budget, light count, launch instance, emitter masks
+  counts2:     vec4<u32>, // L0 count, reserved, reserved, instance count
+  transBounds: vec4<f32>, // glass bounding sphere centre and radius
+  tuning:      vec4<f32>, // cell size, launch axes
   lights:      array<Light, 8>,
   instances:   array<TlasInstance, 16>,
 };
@@ -50,21 +49,14 @@ fn photonF(cosAir:f32,ior:f32)->f32{
 }
 fn photonScale()->f32{return 8.;}
 fn carryIndex(i:u32)->u32{return 8u*(photonMask+1u)+i;}
-// Cull empty space at resolve without a separate volume or clear pass.
-// Broad cells have pitch 2 * step. A query can reach 1.5 cells in
-// either transverse dimension, at most 2 * 1.5 / .56 + 1 in depth
-// (including the second slice). Cover both neighbours on every axis.
-// Sharing the collision hints can only introduce extra probes.
+// A cell can contribute to either neighbouring bin on each axis.
+// Mark only its projected grid and pitch. A collision in the shared
+// hints may cause an extra lookup, never a missed deposit.
 fn markCell(cell:vec3i,layer:u32){
-  let step=params.tuning.x;
-  let scale=select(max(.003,step*.75)/(2.*step),1.,(layer&photonLayerMask)>=6u);
-  let axis=(layer&photonLayerMask)%6u;
-  let v=vec3f(cell);
-  let p=select(select(v,v.yzx,axis<4u),v.zxy,axis<2u);
-  let base=vec3i(floor(p*(scale/photonBinWidth)-.5));
+  let base=vec3i(floor(vec3f(cell)/photonBinWidth-.5));
   for(var i=0u;i<8u;i++){
     let b=base+vec3i((vec3u(i)>>vec3u(0u,1u,2u))&vec3u(1u));
-    let tag=hashCell4(b,layer&~photonLayerMask,0xffffffffu);
+    let tag=photonBinTag(b,layer);
     atomicOr(&causticAccum[(photonMask+1u+(tag&photonMask))*4u+3u],photonHint(tag));
   }
 }

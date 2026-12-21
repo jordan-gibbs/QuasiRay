@@ -164,8 +164,11 @@ async function replay(gpu,renderer,forceFresh) {
           }
         }
         gi.notifyLightGliding()
-        // Force a fresh BVH walk regardless of the control's cache budget.
-        if(forceFresh)engine.opticalValid=false
+        // Force fresh optical paths and a new caustic field on the control.
+        if(forceFresh){
+          engine.opticalValid=false
+          if(engine.submittedCaustics)engine.submittedCaustics[0]=0
+        }
         await gpu.renderFrame(gi)
         const flags=new Uint32Array(engine.scratchTraceAb,4272,1)[0]
         const replay=(flags&8192)!==0

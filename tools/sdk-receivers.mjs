@@ -91,6 +91,55 @@ function probe(device){
     dispose(){value.destroy();out.destroy()}
   }
 }
+// Validate the actual skip signal and probe the field after each edit.
+// Repeated light notifications must not retrace a camera-only orbit.
+async function checkReuse(gpu,gi,sample,{source,camera,model},initial){
+  const {profiler}=gi.engine
+  const record=profiler.recordSkippedPass
+  let skipped
+  profiler.recordSkippedPass=function(name){
+    if(name.startsWith('1b.'))skipped=true
+    return record.call(this,name)
+  }
+  async function frame(label,expectReuse){
+    skipped=false
+    gi.notifyLightGliding()
+    await gpu.renderFrame(gi)
+    assert.equal(skipped,expectReuse,'Unexpected photon reuse on '+label)
+    const {sum}=await sample.read(gi.engine)
+    assert.equal(sum[1],0,'Light leaked onto the lower panel on '+label)
+    return sum[0]
+  }
+  try{
+    camera.position.x+=.001
+    assert.equal(await frame('camera motion',true),initial)
+    camera.position.x-=.001
+    source.intensity*=.5
+    const dim=await frame('light intensity',false)
+    assert(Math.abs(dim/initial-.5)<.002,'Missed first frame of light edit')
+    assert.equal(await frame('held light',true),dim)
+    source.intensity+=.000001
+    await frame('sub-threshold light edit',false)
+    source.intensity=2
+    await frame('restored light',false)
+    model.position.x+=.05
+    await frame('moving glass',false)
+    await frame('held glass',true)
+    model.position.x-=.05
+    await frame('restored glass',false)
+    const budget=gi.settings.causticPhotons
+    gi.settings.causticPhotons=budget/2
+    await frame('photon budget',false)
+    gi.settings.causticPhotons=budget
+    await frame('restored budget',false)
+    gi.rebuildScene()
+    await gi.prepareScene()
+    assert.equal(await frame('replaced buffers',false),initial)
+  }finally{
+    profiler.recordSkippedPass=record
+  }
+}
+
 async function run(){
   const gpu=await gpuTarget(width,height,{timestamps:false,minimumLimits:true})
   const renderer=gpu.newRenderer(),sample=probe(gpu.device)
@@ -154,13 +203,14 @@ async function run(){
         assert.equal(sum[1],0,'Light leaked through the upper receiver on '+label)
         if(arrangement==='static')reference.push(sum[0])
         assert(Math.abs(sum[0]/reference[i]-1)<.01,'Exposed energy changed on '+label)
+        if(arrangement==='static' && i===0)await checkReuse(gpu,gi,sample,f,sum[0])
         for(const [j,mesh] of [upper,lower].entries()){
           if(tags[j]<-.05){assert(arrangement==='scattering'&&j===0);continue}
           assert.equal(Math.abs(Math.round(tags[j]*1024)),gi.engine.rasterSlot(mesh),'Wrong motion tag on '+label)
         }
       }
     }
-    console.log('Passed 12 stacked receiver probes including motion, shared transforms and scattering')
+    console.log('Passed 12 stacked receiver probes including motion, shared transforms, scattering and photon reuse')
     assert.equal(gpu.errors.length,0)
   }finally{
     sample.dispose()
