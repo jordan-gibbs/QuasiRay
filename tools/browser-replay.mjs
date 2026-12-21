@@ -3,7 +3,7 @@
 import { PerspectiveCamera,Vector3,WebGPURenderer } from 'three/webgpu'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import { groupMotion,scanFixture } from './scan-rig.mjs'
-import { captureFrame,gpuTimings } from './gpu-timings.mjs'
+import { browserIntervals,captureFrame,gpuTimings } from './gpu-timings.mjs'
 import { courtMotion } from './court-motion.mjs'
 import { QuasiRayRenderer } from '../src/sdk/index'
 import { makeCourt, Space, LightBalls, fitView, openingView, seedCourt, skyMap,
@@ -76,9 +76,13 @@ async function run(){
   const queue=new FrameQueue()
   const total=360,warmup=30,times=[]
   const timer=gi.engine?.profiler,spans=new Array(total),passes=new Map(),submits=[]
+  const skipped=[],retired=Object.create(null)
+  const tasks=globalThis.PerformanceObserver?.supportedEntryTypes?.includes('longtask')?[]:null
+  const observer=tasks&&new PerformanceObserver(list=>tasks.push(...list.getEntries()))
+  observer?.observe({type:'longtask'})
   let dropped=0,broken=false,frame=0,ready=0,drained=0
   const idle=[]
-  const reject=e=>{broken=true;fail(e)}
+  const reject=e=>{broken=true;observer?.disconnect();fail(e)}
   const stats=()=>{
     const s=gi.getStats()
     const {displayW,displayH,renderW,renderH,traceW,traceH}=s.resolution
@@ -87,6 +91,7 @@ async function run(){
       s.triangles.toLocaleString()+' triangles · '+s.instanceCount+' instances']
   }
   function finish(){
+    if(observer){tasks.push(...observer.takeRecords());observer.disconnect()}
     const first=times[0]
     const intervals=times.slice(1).map((t,i)=>t-times[i]).sort((a,b)=>a-b)
     const quant=p=>intervals[Math.ceil(intervals.length*p)-1].toFixed(2)
@@ -99,6 +104,8 @@ async function run(){
       gpu.late+' GPU spans above 16.67 ms · '+(completionMs?completionMs.late+' / '+completionMs.n+' late completions · '+completionMs.lateWithGap+' with work in budget':'no adjacent intervals'),
       ...passMs.slice(0,5).map(p=>p.name+' · '+p.median+' / '+p.p95+' ms'),
     ]:['GPU timestamps unavailable']
+    const slowest=browserIntervals(times,skipped,retired,submits,spans,tasks).slice(0,3)
+    const ms=v=>v==null?'–':v.toFixed(1)
     submits.sort((a,b)=>a-b)
     display([...stats(),total+' frames · '+fps.toFixed(1)+' FPS including final GPU drain',
       'Browser with rendering paused · '+emptyFps.toFixed(1)+' callbacks/s over '+(idle.length-1)+' intervals',
@@ -106,7 +113,9 @@ async function run(){
       'Longest '+quant(1)+' ms · '+intervals.filter(t=>t>40).length+' over 40 ms · '+dropped+' queue skips',
       'CPU submit · p95 '+submits[Math.ceil(submits.length*.95)-1].toFixed(2)+' · max '+submits.at(-1).toFixed(2)+' ms',
       ...gpuLine,
-      'Time to first frame '+ready.toFixed(1)+' s · '+device.adapterInfo?.vendor])
+      'Time to first frame '+ready.toFixed(1)+' s · '+device.adapterInfo?.vendor,
+      'Longest intervals · ms · frame / elapsed / CPU / callback gap / skips / slot delay / GPU gap / long task',
+      ...slowest.map(x=>[x.frame,ms(x.ms),ms(x.submit),ms(x.callbackGap),x.skips,ms(x.slotDelay),ms(x.gpuGap),ms(x.task)].join(' / '))])
   }
   const stop=visibleFrames(time=>{
     if(broken)return false
@@ -119,7 +128,14 @@ async function run(){
       finish()
       return false
     }
-    if(queue.full){if(frame>=warmup)dropped++;return true}
+    if(queue.full){
+      if(frame>=warmup){
+        dropped++
+        const callbacks=skipped[frame-warmup]??=[]
+        callbacks.push(performance.now())
+      }
+      return true
+    }
     try{
       const now=performance.now()
       const i=frame-warmup
@@ -134,16 +150,19 @@ async function run(){
       if(i>=0)submits.push(performance.now()-now)
       const done=device.queue.onSubmittedWorkDone()
       queue.track(done,reject)
-      if(frame===0)done.then(()=>{ready=(performance.now()-start)/1000},reject)
+      const last=frame===warmup+total-1
+      if(i===-warmup||i>=-1)done.then(()=>{
+        const t=performance.now()
+        if(i===-warmup)ready=(t-start)/1000
+        if(i>=-1)retired[i]=t
+        if(last)drained=t
+      },reject)
       frame++
-      if(frame===warmup+total){
-        done.then(()=>{drained=performance.now()},reject)
-      }
       return true
     }catch(error){reject(error);return false}
   },()=>{
     if(frame>warmup)reject(new Error('Tab hidden during measurement. Reload to restart.'))
   })
-  window.addEventListener('pagehide',()=>{stop();gi.dispose();renderer.dispose();replay.dispose()},{once:true})
+  window.addEventListener('pagehide',()=>{observer?.disconnect();stop();gi.dispose();renderer.dispose();replay.dispose()},{once:true})
 }
 run().catch(fail)

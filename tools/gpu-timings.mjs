@@ -3,6 +3,32 @@
 export const frameBudget=1000/60
 export const quant=(a,p)=>+a[Math.ceil(a.length*p)-1].toFixed(3)
 
+// Annotate the longest submission intervals after the run. The browser
+// queue allows two draws in flight, so draw i needs i-2 to have retired.
+// A fence here measures delivery of its JS callback, not hardware time.
+export function browserIntervals(times,skipped,retired,submits,spans,tasks){
+  const intervals=[]
+  for(let i=1;i<times.length;i++){
+    const start=times[i-1],end=times[i],callbacks=skipped[i]??[]
+    let previous=start,longest=0
+    for(const t of [...callbacks,end]){
+      longest=Math.max(longest,t-previous)
+      previous=t
+    }
+    const gpuGap=spans[i]&&spans[i-1]?Number(spans[i].first-spans[i-1].last)/1e6:null
+    // The previous draw may still be in flight when i starts. Only the
+    // older fence can block i. A negative offset means it was already free.
+    const slot=retired[i-2]
+    intervals.push({
+      frame:i,ms:end-start,submit:submits[i-1],skips:callbacks.length,
+      callbackGap:longest,slotDelay:slot==null?null:Math.max(0,slot-start),
+      gpuGap,task:tasks==null?null:tasks.reduce((max,t)=>
+        Math.max(max,Math.min(end,t.startTime+t.duration)-Math.max(start,t.startTime)),0)
+    })
+  }
+  return intervals.sort((a,b)=>b.ms-a.ms)
+}
+
 export function captureFrame(timer,i,spans,passes){
   // Capture callbacks at submission so out-of-order readbacks keep their
   // original frame number. Multiple invocations of one pass add together.

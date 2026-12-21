@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { localDrift, localOvershoot, measureReplay } from '../tools/measure-replay.mjs'
-import { captureFrame, gpuTimings } from '../tools/gpu-timings.mjs'
+import { browserIntervals, captureFrame, gpuTimings } from '../tools/gpu-timings.mjs'
 import { WebGPUTimestampProfiler } from '../src/metrics/gpuTimer.ts'
 
 test('timestamp slots preserve skipped passes until readback and discard stale names on reuse',async t=>{
@@ -65,6 +65,20 @@ test('delayed GPU callbacks keep submission order and sum repeated passes per fr
   assert.equal(r.completionMs.max,23)
   assert.equal(r.completionMs.lateWithGap,1)
   assert.deepEqual(r.passMs,[{name:'trace',n:2,median:3,p95:4,p99:4,max:4}])
+})
+
+test('browser intervals distinguish queue skips, callback gaps and late fences on separate clocks',()=>{
+  const t=700000000000000000n
+  const spans=[{last:t},{first:t+3000000n,last:t+18000000n},undefined,{first:t+80000000n}]
+  const rows=browserIntervals([10,60,140,160],[,[26,43]],{'-1':51,0:55,1:142},[1,2,3,4],spans,
+    [{startTime:77,duration:70}])
+  assert.deepEqual(rows,[
+    {frame:2,ms:80,submit:2,skips:0,callbackGap:80,slotDelay:0,gpuGap:null,task:63},
+    {frame:1,ms:50,submit:1,skips:2,callbackGap:17,slotDelay:41,gpuGap:3,task:0},
+    {frame:3,ms:20,submit:3,skips:0,callbackGap:20,slotDelay:2,gpuGap:null,task:7},
+  ])
+  const [noData]=browserIntervals([0,17],[],{},[2],[],null)
+  assert.deepEqual(noData,{frame:1,ms:17,submit:2,skips:0,callbackGap:17,slotDelay:null,gpuGap:null,task:null})
 })
 
 test('a browser without GPU timestamps reports no samples',()=>{
