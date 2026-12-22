@@ -9,12 +9,15 @@ import { pathToFileURL } from 'node:url';
 import { gpuTarget } from './gpu-target.mjs';
 const previous = process.env.QUASIRAY_REFERENCE;
 const compare = process.argv.includes('--compare-motion');
+const lens = process.argv.includes('--lens');
+const glassCases = ['clear-glass', 'amber-glass', 'two-lenses', 'moving-glass', 'frosted-glass'];
 const quick = process.argv.includes('--quick');
 const groups = process.argv.slice(2).filter(k => !k.startsWith('--'));
 const mode = process.argv.includes('--standard') ? 'standard' : 'dynamic';
 const width = 384, height = 256;
 
 async function run() {
+  if (lens) assert(compare, 'Use --lens with --compare-motion to compare jittered glass paths');
   if (previous && !compare) assert.equal(mode, 'standard', 'Older SDK comparison requires --standard');
   const current = new URL('../dist-sdk/index.js', import.meta.url).href;
   const prior = previous && pathToFileURL(previous).href;
@@ -54,7 +57,7 @@ async function replay(gpu, url, legacy, check) {
     for (let j = 0; j < data.length; j+=4) total+=data[j+r]-data[j+2-r];
     return Math.round(4000*total/data.length)/1000;
   }
-  const test = groups.length ? groups : quick ? ['plaster', 'clear-glass', 'transparent-sheet', 'skin', 'dynamic-only'] : cases;
+  const test = groups.length ? groups : lens ? glassCases : quick ? ['plaster', 'clear-glass', 'transparent-sheet', 'skin', 'dynamic-only'] : cases;
   let gi, prev, camera;
   let count = 0, caseName = '';
   async function draw() {
@@ -77,6 +80,7 @@ async function replay(gpu, url, legacy, check) {
         camera = f.camera;
         gi = new QuasiRayRenderer(renderer, f.scene, camera, {
           lighting: mode, quality: 'ultra', proxyBudget: 4096, autoExposure: false, hdri: 'studio',
+          dof: lens ? { lensRadius: .012, focusDistance: 2.5 } : undefined,
         });
         await gi.init();
       } else {
@@ -100,8 +104,7 @@ async function replay(gpu, url, legacy, check) {
         view(0);
         gi.notifyLightChanged();
         gi.resetHistory();
-        const checkGlass = !legacy && !compare && tier === 'ultra' &&
-          ['clear-glass', 'amber-glass', 'two-lenses', 'moving-glass', 'frosted-glass'].includes(name);
+        const checkGlass = !legacy && !compare && tier === 'ultra' && glassCases.includes(name);
         const ball = f.model.children[0];
         await draw();
         const firstGlass = checkGlass ? glassCore(await read(), ball, camera) : null;
@@ -126,9 +129,14 @@ async function replay(gpu, url, legacy, check) {
         assert(stats.triangles > 0 && stats.gaussiansL0 > 0 && stats.instanceCount >= 2);
         assert.equal(grid.displayW, width);
         assert.equal(grid.displayH, height);
+        if (lens) {
+          assert(gi.settings.lensRadius > 0 && gi.engine.isTemporalUpscalerReady());
+          assert(!gi.engine.nativeFootprints && grid.mode !== 'off' && grid.mode !== 'legacy-taa');
+        }
         if (mode === 'dynamic') {
-          assert.equal(grid.traceW, Math.ceil(width/3));
-          assert.equal(grid.traceH, Math.ceil(height/3));
+          const stride = lens ? 2 : 3;
+          assert.equal(grid.traceW, Math.ceil(width / stride));
+          assert.equal(grid.traceH, Math.ceil(height / stride));
           assert.equal(grid.mode, 'dlaa');
           if (!compare && tier === 'ultra' && (name === 'alpha-cutout' || name === 'transparent-sheet')) {
             assert.equal(gi.engine.nativeFootprints, name === 'alpha-cutout', 'Unexpected sampling mode for ' + name);

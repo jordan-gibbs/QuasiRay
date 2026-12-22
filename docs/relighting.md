@@ -66,6 +66,8 @@ To compare a previous package, unpack its SDK archive under `artifacts/` so it u
 
 For an exact comparison against a compatible SDK, set `QUASIRAY_REFERENCE` to the previous entry and run `node tools/sdk-matrix.mjs --compare-motion`. Add `--standard` to repeat with standard lighting. Both builds run on the same device and use identical scene preparation. The runner checks the uncompressed display pixels by digest after every draw, including tier changes, the first moving frame and the light switch. It retains no frame files. This mode measures output consistency, so keep it separate from timing and contact sheet runs.
 
+Use `node tools/sdk-matrix.mjs --compare-motion --lens` to exercise the depth-of-field path. The test sets a nonzero lens radius and checks that temporal lens sampling is active. It runs clear, tinted, paired, moving and frosted glass at all four tiers. Add `--standard` to repeat on the standard renderer.
+
 In the standard renderer, the first draw after uploading solid glass with a pinhole camera propagates indirect light through the Gaussian cache twice before the visible solve. The cache samples 16 directions per surface point on the first two frames and eight thereafter. The dynamic renderer uses its existing links between surfaces. The glass test reports the difference between the first and seventh frames (`glassOpening`), then compares the last moving frame to the next draw (`glassNext`) and to the seventh held draw (`glassStop`). These measure settling. Accuracy against Cycles requires a separate reference.
 
 ### Profiling moving scans at 1080p
