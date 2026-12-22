@@ -148,34 +148,71 @@ fn glassSite(px:vec2u, roughness:f32, rear:bool, layer:u32)->vec2f {
   return vec2f(radius2, fract(dot(p, vec2f(.25, .5)) + phase));
 }
 
+// Only the trace pair selected for a BVH without any dielectric triangles
+// overrides this. Glass, sun transmittance and additional emitters stay general.
+override opaqueBounceOnly: bool = false;
+
+// A primary camera path can split at the rear of a lens. Secondary
+// paths instead keep the front hit for reprojection and the GI reservoir.
+struct LayerSampling {
+  secondary: bool,
+  firstOnly: bool,
+  splitReflection: bool,
+  optical: bool,
+  roughBeam: bool,
+  sheetSite: i32,
+  detectSheet: bool,
+};
+
+fn roughSheet(h: HitInfo) -> bool {
+  return h.hit && h.thinWall && h.ior > 1.0001 && h.roughness > .045;
+}
+
 // No recursion. A primary ray follows transmission deterministically and
 // reservoirs one internal reflection. Secondary rays sample one Fresnel
 // branch per interface. Only paths still inside glass spend the extra steps.
-fn walkGlassLayers(origin:vec3f, first: HitInfo, incident: vec3<f32>, start: GlassMedia,
-             cone: f32, px: vec2<u32>, frame: u32, salt: u32, limit: u32,
-             primary: bool, optical: bool, roughBeam: bool, sheetSite: i32,
-             branch: ptr<function, InternalReflection>) -> GlassPath {
+fn walkGlassLayers(origin: vec3f, near: f32, incident: vec3f, start: GlassMedia,
+                   cone: f32, px: vec2u, frame: u32, salt: u32, remaining: u32,
+                   sampling: LayerSampling, first: ptr<function, HitInfo>,
+                   branch: ptr<function, InternalReflection>) -> GlassPath {
   var ray = incident;
   var media = start;
   var weight = vec3<f32>(1.0);
-  var h = first;
-  var segment=origin;
+  var h: HitInfo;
+  var sheetSite = sampling.sheetSite;
+  let primary = sampling.splitReflection;
+  let optical = sampling.optical;
+  let roughBeam = sampling.roughBeam;
+  // Only entering a dielectric spends the shorter secondary path budget.
+  // A first opaque hit may still reflect off a second metallic surface.
+  let budget = min(remaining, select(7u, 17u, cone < 0.27 && (params.counts2.z & 16u) != 0u));
+  let limit = select(remaining, budget, sampling.secondary);
+  var segment = origin;
   var i = 0u;
   // A buried boundary changes membership only. Bound the extra queries
   // separately so it does not consume a real refraction bounce.
   for (var step = 0u; step < limit + 4u && i < limit; step++) {
-    if (!h.hit) { return GlassPath(segment, limit - i - 1u, h, ray, weight); }
+    // Trace the first segment through the same BVH loop as the rest of
+    // the path. Preserve its unshaded hit for reprojection and GI weights.
+    h = traceClosestHit(segment, ray, select(0.00005, near, step == 0u), 120.0);
+    if (step == 0u) {
+      *first = h;
+      if (sampling.firstOnly) { return GlassPath(segment, remaining - 1u, h, ray, weight); }
+      if (sampling.detectSheet && roughSheet(h)) { sheetSite = 0; }
+    }
+    let left = select(limit, remaining, sampling.secondary && step == 0u);
+    if (!h.hit) { return GlassPath(segment, left - i - 1u, h, ray, weight); }
     weight *= exp(-media.inner.xyz * h.t);
     if (max(weight.r, max(weight.g, weight.b)) < 0.0005) { break; }
-    if (h.transmission <= 0.05) {
-      return GlassPath(segment, limit - i - 1u, resolveHitSurface(h, ray, cone), ray, weight);
+    h = resolveHitSurface(h, ray, cone);
+    if (opaqueBounceOnly || h.transmission <= 0.05) {
+      return GlassPath(segment, left - i - 1u, h, ray, weight);
     }
     let next = crossInterface(media, h);
     var newOrigin = h.pos + ray * 0.0001;
     if (buriedExit(media, h)) {
       media = next;
     } else {
-      h = resolveHitSurface(h, ray, cone);
       let eta = media.inner.w / select(next.inner.w, max(h.ior, 1.0), h.thinWall);
       let paired=sheetSite>=0 && h.thinWall && h.ior>1.0001;
       let u=vec2f(.5,fract(f32(sheetSite)/3.+.25+f32(i)*.381966));
@@ -219,7 +256,6 @@ fn walkGlassLayers(origin:vec3f, first: HitInfo, incident: vec3<f32>, start: Gla
       newOrigin = h.pos + h.geomNormal * (side * 0.0002);
     }
     segment=newOrigin;
-    h = traceClosestHit(newOrigin, ray, 0.00005, 120.0);
   }
   // Absorbed and genuinely trapped paths contribute no residual radiance.
   // Front-surface and internal reflections are accounted for separately.
@@ -227,22 +263,14 @@ fn walkGlassLayers(origin:vec3f, first: HitInfo, incident: vec3<f32>, start: Gla
   return GlassPath(segment, 0u, h, ray, vec3<f32>(0.0));
 }
 
-// Only the trace pair selected for a BVH without any dielectric triangles
-// overrides this. Glass, sun transmittance and additional emitters stay general.
-override opaqueBounceOnly: bool = false;
-
-fn followSpecular(first: HitInfo, incident: vec3<f32>, cone: f32,
-                  px: vec2<u32>, frame: u32, salt: u32, remaining: u32) -> GlassPath {
-  if (opaqueBounceOnly || !first.hit || first.transmission <= 0.05) {
-    return GlassPath(vec3f(0.), remaining - 1u, resolveHitSurface(first, incident, cone), incident, vec3<f32>(1.0));
-  }
+fn followSpecular(origin: vec3f, near: f32, incident: vec3f, cone: f32,
+                  px: vec2u, frame: u32, salt: u32, remaining: u32,
+                  follow: bool, first: ptr<function, HitInfo>) -> GlassPath {
   var unused: InternalReflection;
-  let budget = min(remaining, select(7u, 17u, cone < 0.27 && (params.counts2.z & 16u) != 0u));
-  return walkGlass(first, incident, airMedia(), cone, px, frame, salt, budget, false, false, &unused);
-}
-
-fn walkGlass(first: HitInfo, incident: vec3<f32>, start: GlassMedia,
-             cone: f32, px: vec2<u32>, frame: u32, salt: u32, limit: u32,
-             primary: bool, optical: bool, branch: ptr<function, InternalReflection>) -> GlassPath {
-  return walkGlassLayers(vec3f(0.),first,incident,start,cone,px,frame,salt,limit,primary,optical,false,-1,branch);
+  var sampling: LayerSampling;
+  sampling.secondary = true;
+  sampling.firstOnly = !follow;
+  sampling.sheetSite = -1;
+  return walkGlassLayers(origin, near, incident, airMedia(), cone, px, frame, salt, remaining,
+                         sampling, first, &unused);
 }

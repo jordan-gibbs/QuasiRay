@@ -1908,9 +1908,9 @@ fn evalIndirectSpecular(
       var cone=roughness;
       var remaining=glassBudget();
       for(var bounce=0u;bounce<2u;bounce++){
-        let first=traceClosestHit(start,ray,select(.001,.0004,bounce!=0u),120.);
+        var first:HitInfo;
         let salt=select(71u,211u,bounce!=0u)+sr*64u;
-        let segment=followSpecular(first,ray,cone,px,frame,salt,remaining);
+        let segment=followSpecular(start,select(.001,.0004,bounce!=0u),ray,cone,px,frame,salt,remaining,true,&first);
         if(bounce!=0u){metalPath=segment;secondMetal=true;break;}
         firstHit=first;
         path=segment;
@@ -2368,7 +2368,9 @@ fn tracePhase(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocati
         let cosTheta = max(dot(worldNorm, bounceDir), 1e-4);
         let pDiffPdf = evalDiffuseProposalPdf(worldNorm, guideDir, bounceDir, useGuided);
         let candW = select(1.0 / cosTheta, min(INV_PI / max(pDiffPdf, 1e-4), 8.0), useGuided);
-        let hit = traceClosestHit(origin, bounceDir, rayTMin, 120.0);
+        var hit:HitInfo;
+        let through=followSpecular(origin, rayTMin, bounceDir,.8,px,frame,127u+16u*sampleIdx,
+                                   min(glassBudget(),5u),cosineTrial,&hit);
         let pPortal = evalPortalPdf(origin, bounceDir);
 
         // V29 Infinite environment-miss sentinel (d2OverCosPhi = -1.0, hitPos = pure bounceDir) -> exact identity ReSTIR Jacobian!
@@ -2395,7 +2397,6 @@ fn tracePhase(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocati
       let singleLobe=cosineTrial && params.transBounds.w==0. && hit.metalness>=.92 &&
           abs(hit.transmission)<.05 && hit.atlasIdx<0. && punctual;
       if(cosineTrial && hit.transmission>.05 && !opaqueBounceOnly){
-          let through=followSpecular(hit,bounceDir,.8,px,frame,127u+16u*sampleIdx,min(glassBudget(),5u));
           var value=vec3f(0.);
           if(any(through.weight>vec3f(.0001))){
             let h=through.surface;

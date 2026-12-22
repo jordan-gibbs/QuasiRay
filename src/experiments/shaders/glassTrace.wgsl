@@ -652,8 +652,8 @@ fn shadeThroughGlass(path: GlassPath, sunDir: vec3<f32>, px: vec2<u32>, frame: u
       factor = diff / (1.0 - pSpec);
     }
     if (dot(outDir, h.geomNormal) > 0.0 && dot(outDir, n) > 0.0) {
-      let first = traceClosestHit(origin, outDir, 0.0001, 120.0);
-      let bounce = followSpecular(first, outDir, cone, px, frame, 500u, path.remaining);
+      var first: HitInfo;
+      let bounce = followSpecular(origin, .0001, outDir, cone, px, frame, 500u, path.remaining, true, &first);
       indirect = factor * glassEndpoint(bounce, sunDir);
     }
   }
@@ -855,15 +855,22 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,@builtin(local_invocation_
         }
       }
       if (max(weight.x, max(weight.y, weight.z)) < 0.0001) { continue; }
-      let first = traceClosestHit(start, dir, 0.0001, 120.0);
-      if(thin && j==nr && nt==1u && first.hit && first.thinWall && first.ior>1.0001 && first.roughness>.045){
-         nt=3u;
-         weight*=1./3.;
+      var first: HitInfo;
+      var sampling: LayerSampling;
+      sampling.splitReflection = j == nr && detailed;
+      sampling.optical = optical;
+      sampling.roughBeam = roughBeam;
+      sampling.sheetSite = select(-1, 3, thin);
+      if (thin && branch == 1u && nt == 3u) { sampling.sheetSite = i32(j - nr); }
+      // If a smooth sheet reveals a rough pane, this path already used
+      // site zero. Split its energy with the two remaining directions.
+      sampling.detectSheet = thin && j == nr && nt == 1u;
+      let path = walkGlassLayers(start, .0001, dir, media, rawRoughness, px, frame, (branch + 1u) * 100u,
+                                 limit, sampling, &first, &ghost);
+      if (sampling.detectSheet && roughSheet(first)) {
+        nt = 3u;
+        weight *= 1. / 3.;
       }
-      var sheetSite=select(-1,3,thin);
-      if(thin && branch==1u && nt==3u){sheetSite=i32(j-nr);}
-      let path = walkGlassLayers(start, first, dir, media, rawRoughness, px, frame, (branch + 1u) * 100u,
-                           limit, j == nr && detailed, optical, roughBeam, sheetSite, &ghost);
       // The reflection direction turns twice as fast as the microfacet.
       // For transmission combine the Snell slopes of two rough interfaces.
       let slope = select(2., 1.414214 * (ior - 1.), branch == 1u);
