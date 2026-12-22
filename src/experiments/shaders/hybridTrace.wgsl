@@ -315,14 +315,13 @@ fn shadowProbe(orig: vec3<f32>, dir: vec3<f32>, tMin: f32, tMax: f32) -> f32 {
   // With opaque geometry, a shell hit can avoid testing movable bounds.
   var visits=0u;
   let startShell=qr_deferVisits && (params.counts2.z&1u)==0u && params.instances[0].aabbMaxActive.w>=.5;
-  if(qr_instMask && !startShell){visits=instanceMask(orig,invDirW,dir,0.,tMin,tMax,0u,numInst,false);}
   for (var ii = 0u; ii < numInst; ii = ii + 1u) {
     var instIdx = numInst - 1u - ii;
     if(startShell && ii==0u){
       instIdx=0u;
     }else if(qr_instMask){
-      if(startShell && ii==1u){
-        visits=instanceMask(orig,invDirW,dir,0.,tMin,tMax,1u,numInst,false);
+      if (ii == u32(startShell)) {
+        visits = instanceMask(orig, invDirW, dir, 0., tMin, tMax, ii, numInst, false);
       }
       if(visits==0u){break;}
       instIdx=select(firstLeadingBit(visits),0u,qr_frontRay && (params.counts2.z&1u)==0u && (visits&1u)!=0u);
@@ -425,7 +424,6 @@ fn traceClosestHit(orig: vec3<f32>, dir: vec3<f32>, tMin: f32, tMaxIn: f32) -> H
   // Shell-first walkers test the movable bounds against the updated bestT.
   var visits=0u;
   let startShell=qr_deferVisits && (params.counts2.z&1u)==0u && params.instances[0].aabbMaxActive.w>=.5;
-  if(qr_instMask && !startShell){visits=instanceMask(orig,invDirW,dir,0.,tMin,tMaxIn,0u,numInst,false);}
   // Fuse lets each lane advance across the remaining instances as soon
   // as its stack empties. The reference modes finish one instance per
   // outer iteration. Both consume the same mask in the same order.
@@ -449,8 +447,10 @@ fn traceClosestHit(orig: vec3<f32>, dir: vec3<f32>, tMin: f32, tMaxIn: f32) -> H
         if(startShell && ii==0u){
           instIdx=0u;
         }else if(qr_instMask){
-          if(startShell && ii==1u){
-            visits=instanceMask(orig,invDirW,dir,0.,tMin,bestT,1u,numInst,false);
+          // Build the mask once, on the first non-shell visit. When the shell
+          // went first, its hit can shorten the search for movable geometry.
+          if (ii == u32(startShell)) {
+            visits = instanceMask(orig, invDirW, dir, 0., tMin, bestT, ii, numInst, false);
           }
           if(visits==0u){cursor=numInst;break;}
           instIdx=select(firstLeadingBit(visits),0u,qr_frontRay && (params.counts2.z&1u)==0u && (visits&1u)!=0u);

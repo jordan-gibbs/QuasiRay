@@ -314,7 +314,7 @@ fn budgetDisk(o:vec3f,d:vec3f,r:f32,tMin:f32,tMax:f32,solar:bool,first:bool,maxV
       if((nodeMeta>>24u)==0u){
         work+=1u;
         if(work>budget){
-          if(secondary){return completeLensDisk(o,d,u,v,tMin,tMax,blocked);}
+          if(secondary){break;}
           if(any(blocked!=vec4u(0u)) && work<=512u){budget=512u;}
           else{return -1.;}
         }
@@ -359,7 +359,7 @@ fn budgetDisk(o:vec3f,d:vec3f,r:f32,tMin:f32,tMax:f32,solar:bool,first:bool,maxV
       if(size>0u){
         work+=1u+size;
         if(work>budget){
-          if(secondary){return completeLensDisk(o,d,u,v,tMin,tMax,blocked);}
+          if(secondary){break;}
           if(any(blocked!=vec4u(0u)) && work<=512u){budget=512u;}
           else{return -1.;}
         }
@@ -376,6 +376,9 @@ fn budgetDisk(o:vec3f,d:vec3f,r:f32,tMin:f32,tMax:f32,solar:bool,first:bool,maxV
         nodeMeta=traversalStack[traversalIndex(sp)];
       }
     }
+    // Only secondary rays can leave the traversal over budget. Share one
+    // fallback here so the compiler needn't inline its ray walker twice.
+    if(work>budget){return completeLensDisk(o,d,u,v,tMin,tMax,blocked);}
     // The compile-time exit keeps a second loop out of the fused shader.
     if(qr_fused || cursor>=count){break;}
   }

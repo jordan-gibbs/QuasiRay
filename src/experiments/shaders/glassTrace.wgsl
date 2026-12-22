@@ -114,14 +114,13 @@ fn traceOpticalSurface(orig:vec3f, dir:vec3f, tMin:f32, tMaxIn:f32, visibilityOn
     // Dynamic-first TLAS order: hero glass/metal in BLAS 1+ shrinks bestT immediately!
     var visits=0u;
     let startShell=qr_deferVisits && (params.counts2.z&1u)==0u && params.instances[0].aabbMaxActive.w>=.5;
-    if(qr_instMask && !startShell){visits=instanceMask(orig,invDirW,dir,0.,tMin,tMaxIn,0u,numInst,false);}
     for (var ii = 0u; ii < numInst; ii = ii + 1u) {
       var instIdx = numInst - 1u - ii;
       if(startShell && ii==0u){
         instIdx=0u;
       }else if(qr_instMask){
-        if(startShell && ii==1u){
-          visits=instanceMask(orig,invDirW,dir,0.,tMin,bestT,1u,numInst,false);
+        if (ii == u32(startShell)) {
+          visits = instanceMask(orig, invDirW, dir, 0., tMin, bestT, ii, numInst, false);
         }
         if(visits==0u){break;}
         instIdx=select(firstLeadingBit(visits),0u,qr_frontRay && (params.counts2.z&1u)==0u && (visits&1u)!=0u);
@@ -430,14 +429,13 @@ fn binaryVisibility(orig: vec3<f32>, dir: vec3<f32>, tMin: f32, tMax: f32) -> f3
   // With opaque geometry, a shell hit can avoid testing movable bounds.
   var visits=0u;
   let startShell=qr_deferVisits && (params.counts2.z&1u)==0u && params.instances[0].aabbMaxActive.w>=.5;
-  if(qr_instMask && !startShell){visits=instanceMask(orig,invDirW,dir,0.,tMin,tMax,0u,numInst,false);}
   for (var ii = 0u; ii < numInst; ii = ii + 1u) {
     var instIdx = numInst - 1u - ii;
     if(startShell && ii==0u){
       instIdx=0u;
     }else if(qr_instMask){
-      if(startShell && ii==1u){
-        visits=instanceMask(orig,invDirW,dir,0.,tMin,tMax,1u,numInst,false);
+      if (ii == u32(startShell)) {
+        visits = instanceMask(orig, invDirW, dir, 0., tMin, tMax, ii, numInst, false);
       }
       if(visits==0u){break;}
       instIdx=select(firstLeadingBit(visits),0u,qr_frontRay && (params.counts2.z&1u)==0u && (visits&1u)!=0u);
