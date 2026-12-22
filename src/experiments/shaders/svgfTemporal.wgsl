@@ -1365,6 +1365,7 @@ curIndirect*=1.+freshWeight*sgGate*clamp(sgY1,-.076,.076);
   }
   var outInd = curIndirect;
   var outSpec = curSpec;
+  var sparseGloss = 0.;
   var outHitDist = curHitDist;
   var outMom = curMoments;
   var outHistLen = 1.0+correctedAge;
@@ -1678,6 +1679,20 @@ curIndirect*=1.+freshWeight*sgGate*clamp(sgY1,-.076,.076);
       alphaInd=min(alphaInd,rate);
       clampedPrevI=mix(prevI,clampedPrevI,release);
     }
+    // A thin surface can have only one or two compatible neighbors.
+    // Their range is a poor bound on a noisy bounce. For small glides
+    // on a matched surface, trust the reprojected color and keep taking
+    // fresh samples. Restore full response with support or displacement.
+    if(qr_prismWeave && lightGlide && matched && !resetHistory && !isGlassOrMirror && motionPx<.4){
+      let tracking=1.-smoothstep(.015,.4,motionPx);
+      if(canUseAge && rawIrrad.w>=0. && indNeighCnt<7.){
+        let sparse=(1.-smoothstep(3.,7.,indNeighCnt))*tracking;
+        clampedPrevI=mix(clampedPrevI,prevI,sparse);
+        alphaInd=mix(alphaInd,min(alphaInd,minAlphaInd),sparse);
+      }
+      // A reflection uses a separate set of lobe-compatible samples.
+      sparseGloss=(1.-smoothstep(3.,7.,nCnt))*tracking*smoothstep(.22,.36,roughness);
+    }
     outInd = mix(clampedPrevI,localI,alphaInd);
     // Combine samples from the existing geometry-tested neighborhood before
     // updating history. Use continuous sky coverage so a single new miss
@@ -1700,16 +1715,9 @@ curIndirect*=1.+freshWeight*sgGate*clamp(sgY1,-.076,.076);
       let reliable=smoothstep(.28,.54,roughness)*persistence*(1.-smoothstep(.13,.48,delta));
       specResponse=mix(specResponse,min(specResponse,.11),reliable);
     }
-    // A lone rough reflection has zero measured variance. Clipping the
-    // previous value to that interval turns one bright path into a flash.
-    // During a light glide, require independent neighbors before trusting
-    // that clip on a well-matched surface. Release immediately on cuts.
-    if(qr_prismWeave && lightGlide && matched && !resetHistory && !isGlassOrMirror &&
-       roughness>.22 && nCnt<5. && motionPx<.4){
-      let sparse=(1.-smoothstep(1.,5.,nCnt))*(1.-smoothstep(.015,.4,motionPx))*
-        smoothstep(.22,.36,roughness);
-      clampedPrevS=mix(clampedPrevS,prevS,sparse);
-      specResponse=mix(specResponse,min(specResponse,minAlphaSpec),sparse);
+    if(sparseGloss>0.){
+      clampedPrevS=mix(clampedPrevS,prevS,sparseGloss);
+      specResponse=mix(specResponse,min(specResponse,minAlphaSpec),sparseGloss);
     }
     outSpec = mix(clampedPrevS, specObservation, specResponse);
 
@@ -1860,7 +1868,10 @@ curIndirect*=1.+freshWeight*sgGate*clamp(sgY1,-.076,.076);
     let e2=dot(outSpec-specMean,outSpec-specMean);
     let r=dot(specStd,specStd)/max(nCnt-1.,1.)+.0025*dot(specMean,specMean)+.0001;
     let innovation=select(e2/(e2+.25*r),1.,resetHistory);
-    let w=smoothstep(.065,.145,roughness)*(1.-smoothstep(.38,.55,roughness))*max(innovation,moveTPre);
+    // The correction reuses the same samples. A sparse, bright outlier
+    // must not undo the temporal update by acting as fresh evidence here.
+    let w=(1.-sparseGloss)*smoothstep(.065,.145,roughness)*
+      (1.-smoothstep(.38,.55,roughness))*max(innovation,moveTPre);
     outSpec=mix(outSpec,arcMean,w*select(smoothstep(3.,7.,nCnt)*mix(.23,.78,smoothstep(.2,.98,specLumStd/(specLumMean+.006))),1.,glossMean));
     outHitDist=mix(outHitDist,curHitDist,select(0.,w,glossMean));
   }

@@ -92,6 +92,8 @@ Run `node tools/sdk-scans.mjs --groups --glide` to look for flicker during slow 
 
 Add `--reverse` to `--groups --glide` to cross three different stretches in the opposite direction at 0.027% per draw. Each uses 10 warm-up draws and 19 measured frames. Compare the `-glide-reverse.json` report against a baseline with the same flags. The two paths cover different positions and numbers of frames.
 
+Add `--settle` to either glide to hold the camera, objects and lights for 36 draws at the end of **each** stretch. Each curve's `drift` compares the final moving draw and held draws 1, 4 and 12 with draw 36. The intermediate draws also report excursions outside the range of the two endpoints. The report ends in `-glide-settle.json` or `-glide-reverse-settle.json`. Compare runs with identical flags because the extra draws advance the sampling sequence before the next stretch. Only summary measurements are saved.
+
 An intermediate frame can briefly get brighter or darker than both endpoints. The held entries include `overshoot` to catch this. It measures how far each channel falls outside the range between the last moving frame and frame 36, using the same units and block sizes as `drift`. A gradual fade can have high drift and zero overshoot.
 
 With `--sheet`, the extra PNG shows the last moving frame and held frames 1, 4, 12 and 36 in that order. Each row follows the patch with the largest change from frame 36 across all four comparisons. The coordinates can move between runs if the worst region changes. No raw frame sequence is written.
@@ -140,6 +142,12 @@ For soft point lights in glass scenes, the renderer tests the cone from a receiv
 The GPU collects eligible opaque projections and transmission samples into separate lists. Each group of 64 threads can sample 21 glass connections, with three threads per connection and a fixed summation order. The lists reuse the previous frame's ReSTIR buffer after the current frame has read it and written fresh history to its partner. Only the counters need clearing. No CPU readback is required to launch the workers.
 
 To compare every frame, set `QUASIRAY_REFERENCE` to an earlier SDK entry outside `dist-sdk` before running `node tools/sdk-showcase.mjs --compare-motion`. The runner uses both the court and the studio by default. Add `--lights`, `--column`, `--mixed` or `--daylight` to select a court replay. Set `REPLAY_FRAMES` to choose the length of each motion. Both builds render on the same device at 1080p Ultra. The runner compares a SHA-256 digest of each uncompressed output through initialization, warmup, movement and 24 stationary frames after each motion. It keeps only digests and reports the first mismatched scene, phase and frame. GPU readback changes frame pacing, so run the timing test separately. A match checks consistency with the earlier build. Use the Cycles replay to measure physical agreement.
+
+### Thin surfaces during relighting
+
+On thin geometry, only a few of the surrounding rays may hit the same surface. A single bright ray can then set a narrow range for the lighting estimate and force a valid previous value up to that range. During small glides, the temporal filter relaxes this limit and reduces the weight of the new sample on a matched surface with little support. Diffuse light and rough reflections use separate sample counts. The reflection correction respects the same confidence because it uses the same rays.
+
+The extra history weight fades with motion and sample count. It is disabled for cuts, rejected reprojections, glass and mirrors. Check the peak blocks in both glide directions, then repeat with `--settle` to check for lag. Direct shadows use their own update.
 
 ### Diffuse lighting under rectangular emitters
 

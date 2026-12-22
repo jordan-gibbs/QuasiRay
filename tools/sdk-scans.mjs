@@ -27,13 +27,13 @@ const motion=compare||groups||settle||process.argv.includes('--motion')
 const pace=process.argv.includes('--pace')
 const pollBackoff=process.argv.includes('--poll-backoff')
 const timed=Number(process.env.REPLAY_FRAMES??90)
-const output='artifacts/scans'+(rigid?'-rigid':'')+(groups?'-groups':motion?'-motion':'')+(glide?'-glide':settle?'-settle':'')+(reverse?'-reverse':'')+(baseline?'-reference':'')
+const output='artifacts/scans'+(rigid?'-rigid':'')+(groups?'-groups':motion?'-motion':'')+(glide?'-glide':'')+(reverse?'-reverse':'')+(settle?'-settle':'')+(baseline?'-reference':'')
 const width=motion?1920:640,height=motion?1080:432,tileW=groups?640:300,tileH=groups?360:motion?169:202
 const root=resolve('public/assets')
 const disk=process.argv.includes('--sheet')
 if(glide){
-  assert(groups&&!compare&&!settle&&!disk&&!pace&&!pollBackoff&&!process.argv.includes('--motion'),
-    'Use --groups --glide separately from other motion tests and contact sheets')
+  assert(groups&&!compare&&!disk&&!pace&&!pollBackoff&&!process.argv.includes('--motion'),
+    'Use --groups --glide with optional --reverse and --settle, separately from timing and contact sheets')
 }
 if(compare){
   assert(prior && prior!==current,'Set QUASIRAY_REFERENCE to a separate previous SDK for --compare-motion')
@@ -95,7 +95,7 @@ function delta(a,b) {
 // the middle of a three-frame window can flag a sample that appears and
 // vanishes, even if the object itself is changing brightness smoothly.
 // Keep this serialized readback separate from all throughput measurements.
-async function glides(capture){
+async function glides(capture,measureStop){
   const curves=[]
   const ends=reverse?[.17,.51,.86]:[.33,.68,1]
   const count=reverse?19:25,step=reverse?-.00027:.00011,warmup=reverse?10:16
@@ -115,7 +115,8 @@ async function glides(capture){
       previous=current
     }
     const travel=localDrift(start,previous,width,height)
-    curves.push({end,count,step,travel,mean:+(total/(count-2)).toFixed(4),over12:large,peak})
+    const drift=settle?await measureStop(previous):undefined
+    curves.push({end,count,step,travel,mean:+(total/(count-2)).toFixed(4),over12:large,peak,drift})
   }
   return curves
 }
@@ -152,6 +153,18 @@ async function play(gpu,entry,check){
     let last
     for(let i=0;i<n;i++)last=await draw()
     return validate(last??await gpu.pixels())
+  }
+  async function hold(moving){
+    const one=await frames(1)
+    const four=await frames(3)
+    const held=await frames(8)
+    const end=await frames(24)
+    const samples=[moving,one,four,held]
+    const drift=samples.map((frame,i)=>({
+      heldFrames:[0,1,4,12][i],...localDrift(frame,end,width,height),
+      overshoot:i?localOvershoot(moving,frame,end,width,height):undefined
+    }))
+    return {held,samples,end,drift}
   }
   try {
     for(let index=0;index<loads;index++){
@@ -211,7 +224,7 @@ async function play(gpu,entry,check){
             gi.notifyLightGliding()
             await draw()
             if(read)return gpu.pixels()
-          })
+          },async last=>(await hold(validate(last))).drift)
           assert(curves.every(c=>c.travel.mean>0),'No response on '+path)
           const row={path:path.split(sep).join('/'),stress,curves}
           console.log(JSON.stringify(row))
@@ -234,27 +247,16 @@ async function play(gpu,entry,check){
         const measured=await measureReplay(gpu,gi,{frames:timed,profile:true,pace,pollBackoff},advance)
         count+=timed
         const moving=await frames(0)
-        const one=settle?await frames(1):null
-        const four=settle?await frames(3):null
-        const held=await frames(settle?8:12)
-        let drift
-        if(settle){
-          const end=await frames(24)
-          const samples=[moving,one,four,held]
-          drift=samples.map((frame,i)=>({
-            heldFrames:[0,1,4,12][i],...localDrift(frame,end,width,height),
-            overshoot:i?localOvershoot(moving,frame,end,width,height):undefined
-          }))
-          if(disk){
-            // A pulse can peak several frames after the last movement.
-            const {x,y}=drift.reduce((a,b)=>b.maxBlock>a.maxBlock?b:a)
-            const left=Math.min(width-cw,Math.max(0,x+8-cw/2))
-            const top=Math.min(height-ch,Math.max(0,y+8-ch/2))
-            for(const [col,frame] of [...samples,end].entries()){
-              const input=await sharp(frame,{raw:{width,height,channels:4}})
-                .extract({left,top,width:cw,height:ch}).png().toBuffer()
-              crops.push({input,top:ch*index,left:col*cw})
-            }
+        const {held,drift,samples,end}=settle?await hold(moving):{held:await frames(12)}
+        if(settle&&disk){
+          // A pulse can peak several frames after the last movement.
+          const {x,y}=drift.reduce((a,b)=>b.maxBlock>a.maxBlock?b:a)
+          const left=Math.min(width-cw,Math.max(0,x+8-cw/2))
+          const top=Math.min(height-ch,Math.max(0,y+8-ch/2))
+          for(const [col,frame] of [...samples,end].entries()){
+            const input=await sharp(frame,{raw:{width,height,channels:4}})
+              .extract({left,top,width:cw,height:ch}).png().toBuffer()
+            crops.push({input,top:ch*index,left:col*cw})
           }
         }
         const digest=bytes=>createHash('sha256').update(bytes).digest('hex').slice(0,16)
