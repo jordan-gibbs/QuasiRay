@@ -111,6 +111,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let geomNormC = surfaceC.xyz;
   let filterGlass = surfaceC.w < 0.0 && surfaceC.w > -1.0 && abs(specC.a) <= 0.001;
   let roughness = clamp(wnC.w, 0.04, 1.0);
+  // Static glass has a negative history key. Rigid objects store an
+  // instance ID here instead. The material key travels with the radiance.
+  let roughGlass = specC.a > 0. && specC.a <= .001;
   let rawHitDistC = specC.a;
   let hitDistC = max(rawHitDistC, 0.05);
   let indLumC = luma(indC.rgb);
@@ -313,7 +316,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       var wnT = vec4<f32>(0.0);
       var normT = geomNormT;
       var gNdot = rawGNdot;
-      if (filterSpec || rawGNdot < 0.90) {
+      if (filterSpec || roughGlass || rawGNdot < 0.90) {
         wnT = textureLoad(worldNormTex, fcTap, 0);
         if (dot(wnT.xyz, wnT.xyz) < 0.05) { continue; }
         normT = normalize(wnT.xyz);
@@ -420,7 +423,24 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       // Reconstruct noisy optical paths at trace resolution before any
       // upsampling. Keep labeled surfaces and unrelated layers out of the
       // kernel. Direct highlights are evaluated after this pass.
-      if (filterGlass && surfaceT.w == surfaceC.w && rawGNdot > 0.90 && planeDist < planeSigma) {
+      if (roughGlass) {
+        let tap = textureLoad(specInTex, tapCoord, 0);
+        if (surfaceT.w == surfaceC.w && tap.a == specC.a && rawGNdot > .90 && planeDist < planeSigma) {
+          // Estimate angular separation from curvature plus projected
+          // distance on the film. The narrower GGX lobe limits the pair.
+          let diff = normC - normT;
+          let r = min(roughness, wnT.w);
+          let width = max(.003, 1.22 * r * r);
+          let film = f32(stepSize * scaleDiv) * .7 / f32(fullH);
+          let theta2 = dot(diff, diff) + film * film * f32(dx * dx + dy * dy);
+          // Luminance weighting limits the influence of a single direct
+          // hit on an emitter. Scale relative to the unit center weight.
+          let range = (.025 + specLumC) / (.025 + luma(tap.rgb));
+          let w = k * range * exp2(-.5 * theta2 / (width * width)) * smoothstep(.90, .99, rawGNdot);
+          specSum += tap.rgb * w;
+          specWSum += w;
+        }
+      } else if (filterGlass && surfaceT.w == surfaceC.w && rawGNdot > 0.90 && planeDist < planeSigma) {
         let tap = textureLoad(specInTex, tapCoord, 0);
         let diff = tap.rgb - specC.rgb;
         let energy = tap.rgb + specC.rgb;
@@ -522,7 +542,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       outInd*=1.+1.00000000e+0*clamp(adjustment*confidence,-.32,.32);
    }
    let outIndVar = indVarSum / max(indWSum * indWSum, 1e-5);
-  let outSpec = select(specC.rgb, specSum / max(specWSum, 1e-5), filterSpec || filterGlass);
+  let outSpec = select(specC.rgb, specSum / max(specWSum, 1e-5), filterSpec || filterGlass || roughGlass);
   textureStore(indOutTex, tCoord, vec4<f32>(outInd, outIndVar));
 
     var span=specC.a;

@@ -1,6 +1,6 @@
 {
   "name": "quasiray",
-  "version": "0.2.0-alpha.1",
+  "version": "0.2.0-alpha.2",
   "private": true,
   "license": "MIT",
   "repository": {
@@ -18,6 +18,7 @@
     "build": "npm run build:lab && npm run build:demo && npm run build:sdk",
     "build:lab": "vite build && node scripts/notices.mjs dist",
     "build:demo": "node scripts/build-demo.mjs",
+    "build:pages": "npm run build:demo && npm run pack:sdk && node scripts/stage-pages.mjs",
     "zip:demo": "npm run build:demo && node scripts/zip-demo.mjs",
     "build:sdk": "node scripts/build-sdk.mjs && tsc -p tsconfig.sdk.json",
     "pack:sdk": "npm run build:sdk && npm pack ./dist-sdk",
@@ -27,9 +28,11 @@
     "test": "npm run typecheck && node --test tests/*.test.mjs",
     "check": "npm test && npm run build && node scripts/check-build.mjs",
     "test:gpu": "npm run build:sdk && node tools/sdk-smoke.mjs && node tools/sdk-matrix.mjs --quick",
+    "test:walls": "npm run build:sdk && node tools/sdk-walls.mjs --wide && node tools/sdk-walls.mjs",
+    "test:rigid": "npm run build:sdk && node tools/sdk-rigid.mjs --preview && node tools/sdk-contact.mjs && node tools/sdk-scans.mjs --rigid --sheet",
     "test:scans": "npm run build:sdk && node tools/sdk-scans.mjs --sheet",
     "test:showcase": "npm run build:sdk && npm run prebuild:lab && node tools/sdk-showcase.mjs --preview",
-    "test:release": "npm run check && node tools/sdk-smoke.mjs && node tools/sdk-lifecycle.mjs && node tools/sdk-matrix.mjs --standard --report --sheet && node tools/sdk-matrix.mjs --report --sheet && node tools/sdk-showcase.mjs --preview && node tools/sdk-scans.mjs --sheet"
+    "test:release": "npm run check && node tools/sdk-smoke.mjs && node tools/sdk-lifecycle.mjs && node tools/sdk-optics.mjs && node tools/sdk-frosted.mjs && node tools/sdk-receivers.mjs && node tools/sdk-matrix.mjs --standard --report --sheet && node tools/sdk-matrix.mjs --report --sheet && node tools/sdk-showcase.mjs --preview && node tools/sdk-scans.mjs --sheet"
   },
   "dependencies": {
     "@pmndrs/upscaler": "^0.6.0",

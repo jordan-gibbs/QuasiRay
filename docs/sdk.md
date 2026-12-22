@@ -10,7 +10,7 @@ On each `gi.render()` call, rasterization determines which surfaces are visible.
 
 ## Install the local package
 
-Download the SDK `.tgz` from the artifacts on a [successful main build](https://github.com/jordan-gibbs/QuasiRay/actions/workflows/ci.yml?query=branch%3Amain), or create it from the [QuasiRay checkout](https://github.com/jordan-gibbs/QuasiRay) with Node 24.
+Download [quasiray-0.2.0-alpha.2.tgz](https://quasiray.pages.dev/quasiray-0.2.0-alpha.2.tgz) or build it from the [QuasiRay checkout](https://github.com/jordan-gibbs/QuasiRay) with Node 24. The renderer now accepts an optional `loadScene` callback during initialization, so model loading and shader compilation can overlap. Existing `await gi.init()` calls still work.
 
 ```sh
 npm ci
@@ -20,7 +20,7 @@ npm run pack:sdk
 Copy the resulting archive into a Vite app. From the app directory, substitute the actual archive name if the version has changed.
 
 ```sh
-npm install ./quasiray-0.2.0-alpha.1.tgz three@0.187.0
+npm install ./quasiray-0.2.0-alpha.2.tgz three@0.187.0
 npm install -D @types/three@0.186.0
 ```
 
@@ -55,7 +55,7 @@ await gi.init();
 renderer.setAnimationLoop(() => gi.render());
 ```
 
-Check `navigator.gpu` and handle a rejected `init()` in a production app. Initialization starts the Three.js renderer, compiles the compute pipelines, builds the scene acceleration structures and uploads the surface samples. QuasiRay draws the whole frame. Call `gi.render()` once per animation frame, after controls and object updates. A second call to `renderer.render(scene, camera)` would overwrite that result.
+Check `navigator.gpu` and handle a rejected `init()` in a production app. Initialization starts the Three.js renderer, compiles the compute pipelines, builds the scene acceleration structures and uploads the surface samples. When temporal upscaling is supported and enabled, initialization also waits for its pipelines so the opening frame uses the requested render grid. QuasiRay draws the whole frame. Call `gi.render()` once per animation frame, after controls and object updates. A second call to `renderer.render(scene, camera)` would overwrite that result.
 
 For the full example with orbit controls, resizing and disposal, see [examples/basic/main.ts](https://github.com/jordan-gibbs/QuasiRay/blob/main/examples/basic/main.ts). Its relative import points at the SDK source in the checkout. Change that import to `'quasiray'` in your application.
 
@@ -80,26 +80,30 @@ renderer.setAnimationLoop(time => {
 });
 ```
 
-Call `gi.notifyLightChanged()` once after stopping, removing or recoloring a light. `setLightSphere(light, 0)` restores an ordinary point light. The renderer reads up to eight active lights in scene traversal order. Dynamic mode can reuse a set of connections between static surfaces. It traces live rays when there are no fixed surfaces or the cache exceeds its allocation limit. See `gi.getStats().worldLighting` after rendering.
+Call `gi.notifyLightChanged()` once after stopping, removing or recoloring a light. `setLightSphere(light, 0)` restores an ordinary point light. The renderer reads up to eight active lights in scene traversal order. Dynamic mode caches connections on fixed surfaces and on eligible rigid meshes. An entirely movable scene can keep this cache. When there are no supported diffuse receivers or the allocation exceeds its limit, the renderer falls back to live rays. Check `gi.getStats().worldLighting` after rendering. `gaussiansL0` counts the uploaded surface samples, including those attached to rigid roots.
 
 ## Bring your own model
 
-Load the geometry and maps before `init()`. The initial scene must contain visible triangles. Start with a self-contained GLB and standard or physical materials.
+If your scene is already populated, use `await gi.init()`. For a GLB that still needs to download, use `await gi.init({ loadScene })` in the setup above with a loader like this one. QuasiRay starts preparing WebGPU pipelines while the loader adds geometry and maps to the same scene. The loader must resolve with visible triangles in the scene.
 
 ```ts
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 
-const { scene: model } = await new GLTFLoader().loadAsync('/models/chair.glb');
-scene.add(model);
-const bounds = new THREE.Box3().setFromObject(model);
-const center = bounds.getCenter(new THREE.Vector3());
-const radius = Math.max(0.01, bounds.getBoundingSphere(new THREE.Sphere()).radius);
-camera.position.copy(center).addScaledVector(new THREE.Vector3(0, 0.4, 3.8), radius);
-camera.near = radius / 100;
-camera.far = radius * 100;
-camera.lookAt(center);
-camera.updateProjectionMatrix();
+async function loadScene(target: THREE.Scene) {
+  const { scene: model } = await new GLTFLoader().loadAsync('/models/chair.glb');
+  target.add(model);
+  const bounds = new THREE.Box3().setFromObject(model);
+  const center = bounds.getCenter(new THREE.Vector3());
+  const radius = Math.max(0.01, bounds.getBoundingSphere(new THREE.Sphere()).radius);
+  camera.position.copy(center).addScaledVector(new THREE.Vector3(0, 0.4, 3.8), radius);
+  camera.near = radius / 100;
+  camera.far = radius * 100;
+  camera.lookAt(center);
+  camera.updateProjectionMatrix();
+}
 ```
+
+QuasiRay calls the first initialization request's loader once. Concurrent calls wait for the same initialization. Finish adding meshes and setting up materials before the loader resolves. The renderer then builds the acceleration structures and prepares the material passes for the loaded geometry. A rejected loader rejects initialization and disposes the SDK renderer. The application owns the scene and its assets.
 
 If the SDK is already running, call `gi.rebuildScene()` after adding the model. Rebuilds extract geometry and textures on the CPU and upload new GPU data. Batch your edits. Keep camera motion in the render loop.
 
@@ -112,7 +116,7 @@ If the SDK is already running, call `gi.rebuildScene()` after adding the model. 
 | Resize | Call `renderer.setSize(w, h)`, set `camera.aspect = w / h` and call `camera.updateProjectionMatrix()`. The SDK follows the drawing buffer. |
 | Move a rigid object | Tag the root with `root.userData.dynamicGI = true` before initialization or pass `dynamicObjects: [root]`. The SDK detects matrix changes and refits the acceleration structure. |
 | Add, remove or deform geometry, replace maps, change a baked material property | Call `gi.rebuildScene()` once the edit is complete. Moving vertices inside a skinned mesh differs from moving a rigid root. |
-| Swap the whole scene | Call `gi.setScene(nextScene, [movingRoot])`. Omit the array for a static scene. The camera stays the same. Use `await gi.prepareScene()` after switching to prepare scene-specific pipelines before a visible frame. With dynamic lighting, `gi.prepareScene({ allMaterials: true })` can compile both opaque and glass variants in the background once the first scene is visible. It leaves the current scene intact and uses additional compilation time and memory. |
+| Swap the whole scene | Call `gi.setScene(nextScene, [movingRoot])`. Omit the array for a static scene. The camera stays the same. Use `await gi.prepareScene()` after switching to prepare scene-specific pipelines before a visible frame. Dynamic lighting prepares shadow, caustic and reflection passes according to the uploaded materials. If the app frequently swaps materials, `gi.prepareScene({ allMaterials: true })` can warm the remaining variants in the background once the first scene is visible. It leaves the current scene intact and uses additional compilation time and memory. |
 | Move a light continuously | Update the light and call `gi.notifyLightGliding()` during motion. |
 | Toggle a light, change its color, or end a drag | Call `gi.notifyLightChanged()` so indirect lighting catches up. |
 | Replace the environment | Use `await gi.setHdri('/light/studio.hdr')`. Pass `null` to clear the SDK environment. |

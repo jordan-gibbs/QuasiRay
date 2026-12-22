@@ -17,6 +17,8 @@ struct TraceParams {
   rects: array<RectFrame, 8>,
   lightMotion: vec4<u32>,
   visit: VisitSet, emitterBounds: vec4f,
+  shadowBounds:array<vec4f,32>, // center + signed inner radius, inverse axes + outer radius squared
+  transmissionSpheres:array<vec4f,16>,
 };
 
 @group(0) @binding(0) var<uniform> params: TraceParams;
@@ -70,8 +72,16 @@ fn traceClosestHit(orig: vec3<f32>, dir: vec3<f32>, tMin: f32, tMaxIn: f32) -> H
 // Shading an opaque endpoint only needs a yes/no connection to the light.
 // Keep the closest hit for refraction and for ordered, tinted shadow paths.
 var<private> exitId:u32;
+// Scratch for one ray in this invocation. Zero asks for a fresh traversal.
+// A hit retains the BVH's 24-bit triangle, 4-bit instance, a critical-angle
+// contact flag and the original f32 t, u and v. Misses use the all-ones key.
+var<private> opticalRecord:vec4u;
 var<private> criticalCosine2:f32;
 fn traceSurface(orig: vec3<f32>, dir: vec3<f32>, tMin: f32, tMaxIn: f32, visibilityOnly: bool) -> HitInfo {
+  opticalRecord=vec4u(0u);
+  return traceOpticalSurface(orig,dir,tMin,tMaxIn,visibilityOnly);
+}
+fn traceOpticalSurface(orig:vec3f, dir:vec3f, tMin:f32, tMaxIn:f32, visibilityOnly:bool)->HitInfo {
   // At an exit shared with an opaque surface, accepting the dielectric
   // first would offset the next ray underneath the receiver. Reserve a
   // small tie interval only at a back face. Keep the actual intersection
@@ -91,181 +101,175 @@ fn traceSurface(orig: vec3<f32>, dir: vec3<f32>, tMin: f32, tMaxIn: f32, visibil
   var bestV = 0.0;
   var didHit = false;
 
-  // Dynamic-first TLAS order: hero glass/metal in BLAS 1+ shrinks bestT immediately!
-  var visits=0u;
-  let startShell=qr_deferVisits && (params.counts2.z&1u)==0u && params.instances[0].aabbMaxActive.w>=.5;
-  if(qr_instMask && !startShell){visits=instanceMask(orig,invDirW,dir,0.,tMin,tMaxIn,0u,numInst,false);}
-  for (var ii = 0u; ii < numInst; ii = ii + 1u) {
-    var instIdx = numInst - 1u - ii;
-    if(startShell && ii==0u){
-      instIdx=0u;
-    }else if(qr_instMask){
-      if(startShell && ii==1u){
-        visits=instanceMask(orig,invDirW,dir,0.,tMin,bestT,1u,numInst,false);
+  let cached=opticalRecord;
+  var contact=(cached.x&0x10000000u)!=0u;
+  if(cached.x!=0u){
+    didHit=cached.x!=0xffffffffu;
+    bestTri=select(0u,cached.x&0xffffffu,didHit);
+    bestInst=(cached.x>>24u)&15u;
+    actual=bitcast<f32>(cached.y);
+    bestU=bitcast<f32>(cached.z);
+    bestV=bitcast<f32>(cached.w);
+  }else{
+    // Dynamic-first TLAS order: hero glass/metal in BLAS 1+ shrinks bestT immediately!
+    var visits=0u;
+    let startShell=qr_deferVisits && (params.counts2.z&1u)==0u && params.instances[0].aabbMaxActive.w>=.5;
+    for (var ii = 0u; ii < numInst; ii = ii + 1u) {
+      var instIdx = numInst - 1u - ii;
+      if(startShell && ii==0u){
+        instIdx=0u;
+      }else if(qr_instMask){
+        if (ii == u32(startShell)) {
+          visits = instanceMask(orig, invDirW, dir, 0., tMin, bestT, ii, numInst, false);
+        }
+        if(visits==0u){break;}
+        instIdx=select(firstLeadingBit(visits),0u,qr_frontRay && (params.counts2.z&1u)==0u && (visits&1u)!=0u);
+        visits^=1u<<instIdx;
+      }else if (params.instances[instIdx].aabbMaxActive.w < 0.5) { continue; }
+
+      var rOrig = orig;
+      var rDir = dir;
+      var rInvDir = invDirW;
+      if (instIdx > 0u) {
+        if(!qr_instMask || (!startShell && bestT<tMaxIn)){
+          let dInst = intersectAABB(
+            orig,
+            invDirW,
+            tMin,
+            bestT,
+            params.instances[instIdx].aabbMinRoot.xyz,
+            params.instances[instIdx].aabbMaxActive.xyz
+          );
+          if (dInst >= bestT) { continue; }
+        }
+        let im = params.instances[instIdx].invMatrix;
+        rOrig = (im * vec4<f32>(orig, 1.0)).xyz;
+        rDir = (im * vec4<f32>(dir, 0.0)).xyz;
+        rInvDir = safeInvDir(rDir);
       }
-      if(visits==0u){break;}
-      instIdx=select(firstLeadingBit(visits),0u,qr_frontRay && (params.counts2.z&1u)==0u && (visits&1u)!=0u);
-      visits^=1u<<instIdx;
-    }else if (params.instances[instIdx].aabbMaxActive.w < 0.5) { continue; }
 
-    var rOrig = orig;
-    var rDir = dir;
-    var rInvDir = invDirW;
-    if (instIdx > 0u) {
-      if(!qr_instMask || (!startShell && bestT<tMaxIn)){
-        let dInst = intersectAABB(
-          orig,
-          invDirW,
-          tMin,
-          bestT,
-          params.instances[instIdx].aabbMinRoot.xyz,
-          params.instances[instIdx].aabbMaxActive.xyz
-        );
-        if (dInst >= bestT) { continue; }
-      }
-      let im = params.instances[instIdx].invMatrix;
-      rOrig = (im * vec4<f32>(orig, 1.0)).xyz;
-      rDir = (im * vec4<f32>(dir, 0.0)).xyz;
-      rInvDir = safeInvDir(rDir);
-    }
+      let rNegOrigInv = -rOrig * rInvDir;
+      var sp = 0;
+      var nodeMeta = bitcast<u32>(params.instances[instIdx].aabbMinRoot.w);
 
-    let rNegOrigInv = -rOrig * rInvDir;
-    var sp = 0;
-    var nodeMeta = bitcast<u32>(params.instances[instIdx].aabbMinRoot.w);
-
-    loop {
-      let triCount = nodeMeta >> 24u;
-      if (triCount > 0u) {
-        let firstTri = nodeMeta & 0x00ffffffu;
-        // This shortcut is restricted to binary visibility. Closest-hit
-        // glass paths still need the material, position and barycentrics.
-        let a=triGeom[firstTri];
-        let b=triGeom[firstTri+triCount-1u];
-        let ha=intersectTriangle(rOrig,rDir,a,tMin,bestT,1e-9);
-        let hb=intersectTriangle(rOrig,rDir,b,tMin,bestT,1e-9);
-        if(visibilityOnly){
-          if(ha.hit | hb.hit){
-            var block:HitInfo;
-            block.hit=true;
-            return block;
+      loop {
+        if ((nodeMeta >> 24u) == 0u) {
+          let node = bvhNodes[nodeMeta];
+          let d4 = intersectBvh4(rNegOrigInv, rInvDir, tMin, bestT, node);
+          let hitMax = min(bestT, 1e29);
+          let h0 = d4.x < hitMax;
+          let h1 = d4.y < hitMax;
+          let h2 = d4.z < hitMax;
+          let h3 = d4.w < hitMax;
+          let hitMask = select(0u, 1u, h0) | select(0u, 2u, h1) | select(0u, 4u, h2) | select(0u, 8u, h3);
+          if (hitMask == 0u) {
+            if (sp == 0) { break; }
+            sp = sp - 1;
+            nodeMeta = traversalStack[traversalIndex(sp)];
+          } else if ((hitMask & (hitMask - 1u)) == 0u) {
+            nodeMeta = select(
+              select(node.childMeta.z, node.childMeta.w, h3),
+              select(node.childMeta.x, node.childMeta.y, h1),
+              h0 || h1
+            );
+          } else {
+            var d0 = select(1e30, d4.x, h0); var m0 = node.childMeta.x;
+            var d1 = select(1e30, d4.y, h1); var m1 = node.childMeta.y;
+            var d2 = select(1e30, d4.z, h2); var m2 = node.childMeta.z;
+            var d3 = select(1e30, d4.w, h3); var m3 = node.childMeta.w;
+            if (d0 > d1) { let td = d0; d0 = d1; d1 = td; let tm = m0; m0 = m1; m1 = tm; }
+            if (d2 > d3) { let td = d2; d2 = d3; d3 = td; let tm = m2; m2 = m3; m3 = tm; }
+            if (d0 > d2) { let td = d0; d0 = d2; d2 = td; let tm = m0; m0 = m2; m2 = tm; }
+            if (d1 > d3) { let td = d1; d1 = d3; d3 = td; let tm = m1; m1 = m3; m3 = tm; }
+            if (d1 > d2) { let td = d1; d1 = d2; d2 = td; let tm = m1; m1 = m2; m2 = tm; }
+            if (d3 < 1e29 && sp < 32) { traversalStack[traversalIndex(sp)] = m3; sp = sp + 1; }
+            if (d2 < 1e29 && sp < 32) { traversalStack[traversalIndex(sp)] = m2; sp = sp + 1; }
+            if (d1 < 1e29 && sp < 32) { traversalStack[traversalIndex(sp)] = m1; sp = sp + 1; }
+            nodeMeta = m0;
           }
-        }else{
-        if(ha.hit){
-          let tri=ha;
-          let tid=firstTri+0u;
-          let material=triShade[tid];
-          let solid=material.emissiveTrans.w<=.05;
-          let leaving=!solid && dot(material.normalRgh.xyz,rDir)>0.;
-          var total=false;
-          if(leaving && criticalCosine2>0. && (u32(abs(material.vNormPack.w))&255u)==exitId){
-            var n=material.normalRgh.xyz;
-            if(instIdx!=0u){
-              let im=params.instances[instIdx].invMatrix;
-              n=vec3f(dot(im[0].xyz,n),dot(im[1].xyz,n),dot(im[2].xyz,n));
+        }
+        // Consume the selected leaf immediately, including after a stack pop.
+        let triCount = nodeMeta >> 24u;
+        if (triCount > 0u) {
+          let firstTri = nodeMeta & 0x00ffffffu;
+          // This shortcut is restricted to binary visibility. Closest-hit
+          // glass paths still need the material, position and barycentrics.
+          let a=triGeom[firstTri];
+          let b=triGeom[firstTri+triCount-1u];
+          let ha=intersectTriangle(rOrig,rDir,a,tMin,bestT,1e-9);
+          let hb=intersectTriangle(rOrig,rDir,b,tMin,bestT,1e-9);
+          if(visibilityOnly){
+            if(ha.hit | hb.hit){
+              var block:HitInfo;
+              block.hit=true;
+              return block;
             }
-            let projected=dot(n,dir);
-            total=projected*projected<=criticalCosine2*dot(n,n);
-          }
-          if(solid){nearestSolid=min(nearestSolid,tri.t);}
-          let tie=abs(tri.t-actual)<=contactEps;
-          var take=tri.t<actual;
-          if(tie && didHit){
-            if(opaque && leaving){take=total;}
-            if(solid && !opaque && bestT>actual){take=!critical;}
-          }
-          if(take){
-              actual=tri.t;
-              opaque=solid;
-              critical=total;
-              bestT=min(tMaxIn,tri.t+select(0.,contactEps,leaving || (solid && criticalCosine2>0.)));
-              bestTri = tid;
-              bestInst = instIdx;
-              bestU = tri.u;
-              bestV = tri.v;
-              didHit = true;
-          }
-        }
-        if(hb.hit && triCount>1u && hb.t<bestT){
-          let tri=hb;
-          let tid=firstTri+1u;
-          let material=triShade[tid];
-          let solid=material.emissiveTrans.w<=.05;
-          let leaving=!solid && dot(material.normalRgh.xyz,rDir)>0.;
-          var total=false;
-          if(leaving && criticalCosine2>0. && (u32(abs(material.vNormPack.w))&255u)==exitId){
-            var n=material.normalRgh.xyz;
-            if(instIdx!=0u){
-              let im=params.instances[instIdx].invMatrix;
-              n=vec3f(dot(im[0].xyz,n),dot(im[1].xyz,n),dot(im[2].xyz,n));
+          }else{
+            // Test each actual hit once and preserve leaf order. Only a
+            // second hit still inside the updated contact interval can win.
+            let validB=hb.hit && triCount>1u;
+            if(ha.hit || validB){
+              var second=!ha.hit;
+              loop{
+                let t=select(ha.t,hb.t,second);
+                let tid=firstTri+u32(second);
+                // The BVH stores the same transmission in both records.
+                // Opaque candidates need no shading fetch for the tie test.
+                let solid=select(a.e2.w,b.e2.w,second)<=.05;
+                var leaving=false;
+                var total=false;
+                if(!solid){
+                  let material=triShade[tid];
+                  leaving=dot(material.normalRgh.xyz,rDir)>0.;
+                  if(leaving && criticalCosine2>0. && (u32(abs(material.vNormPack.w))&255u)==exitId){
+                    var n=material.normalRgh.xyz;
+                    if(instIdx!=0u){
+                      let im=params.instances[instIdx].invMatrix;
+                      n=vec3f(dot(im[0].xyz,n),dot(im[1].xyz,n),dot(im[2].xyz,n));
+                    }
+                    let projected=dot(n,dir);
+                    total=projected*projected<=criticalCosine2*dot(n,n);
+                  }
+                }
+                if(solid){nearestSolid=min(nearestSolid,t);}
+                let tie=abs(t-actual)<=contactEps;
+                var take=t<actual;
+                if(tie && didHit){
+                  if(opaque && leaving){take=total;}
+                  if(solid && !opaque && bestT>actual){take=!critical;}
+                }
+                if(take){
+                  actual=t;
+                  opaque=solid;
+                  critical=total;
+                  bestT=min(tMaxIn,t+select(0.,contactEps,leaving || (solid && criticalCosine2>0.)));
+                  bestTri=tid;
+                  bestInst=instIdx;
+                  bestU=select(ha.u,hb.u,second);
+                  bestV=select(ha.v,hb.v,second);
+                  didHit=true;
+                }
+                if(second || !validB || hb.t>=bestT){break;}
+                second=true;
+              }
             }
-            let projected=dot(n,dir);
-            total=projected*projected<=criticalCosine2*dot(n,n);
           }
-          if(solid){nearestSolid=min(nearestSolid,tri.t);}
-          let tie=abs(tri.t-actual)<=contactEps;
-          var take=tri.t<actual;
-          if(tie && didHit){
-            if(opaque && leaving){take=total;}
-            if(solid && !opaque && bestT>actual){take=!critical;}
-          }
-          if(take){
-              actual=tri.t;
-              opaque=solid;
-              critical=total;
-              bestT=min(tMaxIn,tri.t+select(0.,contactEps,leaving || (solid && criticalCosine2>0.)));
-              bestTri = tid;
-              bestInst = instIdx;
-              bestU = tri.u;
-              bestV = tri.v;
-              didHit = true;
-          }
-        }
-        }
-        if (sp == 0) { break; }
-        sp = sp - 1;
-        nodeMeta = traversalStack[traversalIndex(sp)];
-      } else {
-        let node = bvhNodes[nodeMeta];
-        let d4 = intersectBvh4(rNegOrigInv, rInvDir, tMin, bestT, node);
-        let hitMax = min(bestT, 1e29);
-        let h0 = d4.x < hitMax;
-        let h1 = d4.y < hitMax;
-        let h2 = d4.z < hitMax;
-        let h3 = d4.w < hitMax;
-        let hitMask = select(0u, 1u, h0) | select(0u, 2u, h1) | select(0u, 4u, h2) | select(0u, 8u, h3);
-        if (hitMask == 0u) {
           if (sp == 0) { break; }
           sp = sp - 1;
           nodeMeta = traversalStack[traversalIndex(sp)];
-        } else if ((hitMask & (hitMask - 1u)) == 0u) {
-          nodeMeta = select(
-            select(node.childMeta.z, node.childMeta.w, h3),
-            select(node.childMeta.x, node.childMeta.y, h1),
-            h0 || h1
-          );
-        } else {
-          var d0 = select(1e30, d4.x, h0); var m0 = node.childMeta.x;
-          var d1 = select(1e30, d4.y, h1); var m1 = node.childMeta.y;
-          var d2 = select(1e30, d4.z, h2); var m2 = node.childMeta.z;
-          var d3 = select(1e30, d4.w, h3); var m3 = node.childMeta.w;
-          if (d0 > d1) { let td = d0; d0 = d1; d1 = td; let tm = m0; m0 = m1; m1 = tm; }
-          if (d2 > d3) { let td = d2; d2 = d3; d3 = td; let tm = m2; m2 = m3; m3 = tm; }
-          if (d0 > d2) { let td = d0; d0 = d2; d2 = td; let tm = m0; m0 = m2; m2 = tm; }
-          if (d1 > d3) { let td = d1; d1 = d3; d3 = td; let tm = m1; m1 = m3; m3 = tm; }
-          if (d1 > d2) { let td = d1; d1 = d2; d2 = td; let tm = m1; m1 = m2; m2 = tm; }
-          if (d3 < 1e29 && sp < 32) { traversalStack[traversalIndex(sp)] = m3; sp = sp + 1; }
-          if (d2 < 1e29 && sp < 32) { traversalStack[traversalIndex(sp)] = m2; sp = sp + 1; }
-          if (d1 < 1e29 && sp < 32) { traversalStack[traversalIndex(sp)] = m1; sp = sp + 1; }
-          nodeMeta = m0;
+
         }
       }
     }
-  }
 
+    contact=critical && abs(nearestSolid-actual)<=contactEps && nearestSolid<tMaxIn;
+  }
   var info: HitInfo;
   info.hit = didHit;
   info.t = actual;
   info.triIdx = bestTri;
+  opticalRecord=vec4u(select(0xffffffffu,0x80000000u|bestTri|(bestInst<<24u)|select(0u,0x10000000u,contact),didHit),
+    bitcast<u32>(actual),bitcast<u32>(bestU),bitcast<u32>(bestV));
   if (didHit) {
     let tgBest = triGeom[bestTri];
     let ts = triShade[bestTri];
@@ -295,7 +299,7 @@ fn traceSurface(orig: vec3<f32>, dir: vec3<f32>, tMin: f32, tMaxIn: f32, visibil
     info.isFrontFace = front;
     info.normal = select(-smoothN, smoothN, front);
     info.geomNormal = select(-geomN, geomN, front);
-    if(critical && abs(nearestSolid-actual)<=contactEps && nearestSolid<tMaxIn){
+    if(contact){
       info.normal=info.geomNormal;
     }
     let surfaceId = u32(abs(ts.vNormPack.w));
@@ -425,14 +429,13 @@ fn binaryVisibility(orig: vec3<f32>, dir: vec3<f32>, tMin: f32, tMax: f32) -> f3
   // With opaque geometry, a shell hit can avoid testing movable bounds.
   var visits=0u;
   let startShell=qr_deferVisits && (params.counts2.z&1u)==0u && params.instances[0].aabbMaxActive.w>=.5;
-  if(qr_instMask && !startShell){visits=instanceMask(orig,invDirW,dir,0.,tMin,tMax,0u,numInst,false);}
   for (var ii = 0u; ii < numInst; ii = ii + 1u) {
     var instIdx = numInst - 1u - ii;
     if(startShell && ii==0u){
       instIdx=0u;
     }else if(qr_instMask){
-      if(startShell && ii==1u){
-        visits=instanceMask(orig,invDirW,dir,0.,tMin,tMax,1u,numInst,false);
+      if (ii == u32(startShell)) {
+        visits = instanceMask(orig, invDirW, dir, 0., tMin, tMax, ii, numInst, false);
       }
       if(visits==0u){break;}
       instIdx=select(firstLeadingBit(visits),0u,qr_frontRay && (params.counts2.z&1u)==0u && (visits&1u)!=0u);
@@ -457,6 +460,9 @@ fn binaryVisibility(orig: vec3<f32>, dir: vec3<f32>, tMin: f32, tMax: f32) -> f3
       let im = params.instances[instIdx].invMatrix;
       rOrig = (im * vec4<f32>(orig, 1.0)).xyz;
       rDir = (im * vec4<f32>(dir, 0.0)).xyz;
+      let known=boundVisibility(instIdx,rOrig,rDir,tMin,tMax);
+      if(known==1.){continue;}
+      if(known==0.){return 0.;}
       rInvDir = safeInvDir(rDir);
     }
 
@@ -547,16 +553,26 @@ fn segmentVisibility(origin:vec3f,light:GlassLightSample,n:vec3f,gn:vec3f,allowB
     let next = crossInterface(media, h);
     let eta = media.inner.w / select(next.inner.w, max(h.ior, 1.0), h.thinWall);
 
-    if(light.focused && !h.thinWall && !buriedExit(media,h)){
-      deflected=refract(deflected,h.normal,eta);
+    // Keep the blocker query on the straight segment to the emitter.
+    // Fresnel needs the actual angle inside each medium. Reusing the
+    // exterior angle at the far side of a flat pane can spuriously
+    // exceed the critical angle and black out its transmitted shadow.
+    let incident=deflected;
+    let buried=buriedExit(media,h);
+    if(!h.thinWall && !buried){
+      deflected=refract(incident,h.normal,eta);
       let turn=deflected-light.dir;
-      if(dot(deflected,deflected)<.01 || (next.inner.w==1. && dot(turn,turn)>1.e-8)){
+      if(dot(deflected,deflected)<.01 || (light.focused && next.inner.w==1. && dot(turn,turn)>1.e-8)){
         return vec4f(0.,0.,0.,1.);
       }
     }
-    let f = interfaceFresnel(abs(dot(h.normal, light.dir)), eta, h.thinWall);
-    vis *= exp(-media.inner.xyz * h.t);
-    if (!buriedExit(media, h)) {
+    // Match the thickness along the geometric normal. Exact for parallel
+    // panes, a local plane approximation for curved interfaces.
+    let projected=abs(dot(h.geomNormal,light.dir));
+    let distanceInMedium=h.t*(projected/max(.0001,abs(dot(h.geomNormal,incident))));
+    vis *= exp(-media.inner.xyz * distanceInMedium);
+    if (!buried) {
+      let f = interfaceFresnel(abs(dot(h.normal,incident)), eta, h.thinWall);
       vis *= glassTint(sampleHitAlbedo(h), h.thinWall) * ((1.0 - f) * h.transmission);
     }
     if (max(vis.r, max(vis.g, vis.b)) < 0.001) { return vec4<f32>(0.0); }
@@ -606,8 +622,7 @@ fn shadeThroughGlass(path: GlassPath, sunDir: vec3<f32>, px: vec2<u32>, frame: u
     if (nl > 0.0 && dot(h.geomNormal, light.dir) > 0.0) {
       // As in the reference, a direct connection from an interior hit
       // cannot cross another solid refractor. That path needs a new bounce.
-      let block = traceSurface(origin, light.dir, 0.0001, light.maxT, true);
-      if (block.hit) { continue; }
+      if (binaryVisibility(origin, light.dir, 0.0001, light.maxT) == 0.) { continue; }
       let flux = light.flux * nl;
       directDiff += flux * INV_PI;
       directSpec += evalDirectGGX(n, view, light.dir, f0, r) * flux;
@@ -635,8 +650,8 @@ fn shadeThroughGlass(path: GlassPath, sunDir: vec3<f32>, px: vec2<u32>, frame: u
       factor = diff / (1.0 - pSpec);
     }
     if (dot(outDir, h.geomNormal) > 0.0 && dot(outDir, n) > 0.0) {
-      let first = traceClosestHit(origin, outDir, 0.0001, 120.0);
-      let bounce = followSpecular(first, outDir, cone, px, frame, 500u, path.remaining);
+      var first: HitInfo;
+      let bounce = followSpecular(origin, .0001, outDir, cone, px, frame, 500u, path.remaining, true, &first);
       indirect = factor * glassEndpoint(bounce, sunDir);
     }
   }
@@ -707,41 +722,49 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,@builtin(local_invocation_
     for (var li = 0u; li < count; li++) {
       if (probe[li] < 1.5) { continue; }
       let shadowTick=shadowFrame(frame);
-      if(qr_visibilityPass && probe[li]>=4.0){
-        let pair=u32(probe[li])-4u;
-        let uv=pairedDisk(px,shadowTick,li,qrScreenSeed);
-        var sum=vec3f(0.0);
-        for(var k=0u;k<2u;k++){
-          let outcome=select(pair/3u,pair%3u,k==1u);
-          if(outcome==2u){
-            let sample=fract(uv+vec2f(0.0,0.5*f32(k)));
-            sum+=glassVisibility(origin,glassLightAt(li,worldPos,sample),worldNorm,gn).rgb;
-          }else{sum+=vec3f(f32(outcome));}
-        }
-        if(numLights==1u){curDirect=vec4f(sum*0.5,curDirect.a);}
-        else{curDirect[li]=dot(sum*0.5,vec3f(0.2126,0.7152,0.0722));}
-        continue;
+      // Decode the same two ternary outcomes used by the primary pass.
+      // A single sample retains the original direct result unless it
+      // actually passed through glass. Both cases share one traversal.
+      let paired=qr_visibilityPass && probe[li]>=4.;
+      let panel=panelPair(li);
+      var sample=vec2f(0.);
+      var density=vec4f(0.);
+      var pair=0u;
+      if(paired){pair=u32(probe[li])-4u;}
+      // A distributed single ray also uses the disk map. Continue the
+      // exact primary connection if that ray encountered glass.
+      if((paired && !panel) || spreadDiskPair(li)){
+        sample=pairedDisk(px,shadowTick,li,qrScreenSeed);
+      }else{
+        sample=shadowSequence(px,shadowTick,li);
+        if(panel){density=panelDensity(li,worldPos,worldNorm);}
       }
-      // Continue the same shadow ray, including stratified rectangular lights.
-      let dim=li*2u+1u;
-      let stratified=qr_areaGuide && params.lights[li].posType.w< -0.5;
-      let phase=pixelR2Sample(select(px,vec2u(qrScreenSeed,li),stratified),shadowTick,dim);
-      let uv=px.x*vec2u(1359u,1663u)+px.y*vec2u(362u,857u);
-      let point=vec2f(uv&vec2u(2047u))*(1./2048.);
-      let uShadow=select(phase,fract(point+phase),stratified);
-      let light = glassLightAt(li, worldPos, uShadow);
-      let vis = glassVisibility(origin, light,worldNorm,gn);
-      if (vis.a > 0.5) {
-        if (numLights == 1u) {
-          curDirect = vec4<f32>(vis.rgb, curDirect.a);
-        } else {
-          curDirect[li] = dot(vis.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-        }
+      var sum=vec3f(0.);
+      var replace=paired;
+      for(var k=0u;k<select(1u,2u,paired);k++){
+        let outcome=select(pair/3u,pair%3u,k==1u);
+        if(paired && outcome!=2u){sum+=vec3f(f32(outcome));continue;}
+        var uv=select(sample,fract(sample+vec2f(0.,.5*f32(k))),paired);
+        if(panel){uv=panelPoint(density,sample,k==1u);}
+        let vis=glassVisibility(origin,glassLightAt(li,worldPos,uv),worldNorm,gn);
+        sum+=vis.rgb;
+        replace=replace || vis.a>.5;
+      }
+      if(replace){
+        let vis=sum*select(1.,.5,paired);
+        if(numLights==1u){curDirect=vec4f(vis,curDirect.a);}
+        else{curDirect[li]=dot(vis,vec3f(.2126,.7152,.0722));}
       }
     }
   }
 
   if (matExtra.r > 0.05) {
+    // A minimum-size dispatch may pad the grid at a clamped corner.
+    if(all(gid.xy*scaleDiv<params.dims.zw) && shareOptical(wn,wp,am)){
+      textureStore(rawDirectOut,outCoord,curDirect);
+      textureStore(rawSpecOut,outCoord,curSpec);
+      return;
+    }
     let thin = am.w < -0.5;
     let id = select(am.w, -1.0 - am.w, thin);
     let ior = clamp(matExtra.g, 1.0, 4.0);
@@ -768,10 +791,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,@builtin(local_invocation_
         if (dot(surface, incident) >= 0.0) { surface = normal; }
       }
     }
+    // With a pinhole camera split Fresnel energy on the first frame. The
+    // wavelet passes combine neighboring GGX sites on the same surface.
+    // Keep the sampled paths for lens jitter and the coated-lens endpoint.
+    let coated = (u32(hitMaterials[u32(clamp(id, 0.0, 255.0))].tintFlags.w) & 8u) != 0u;
+    let lens = (params.lightMotion.w & 512u) != 0u && !thin && (rawRoughness <= .045 || (!coated && id > 0.));
+    let roughBeam = lens && rawRoughness > .045;
+    let optical = thin || lens || coated;
     let front = scatterGlass(incident, normal, surface, 1.0 / ior, select(rawRoughness,0.,thin), false,
-                             pixelR2Sample(px, frame, 37u));
-    let polished=(params.lightMotion.w&512u)!=0u && !thin && rawRoughness<=.045;
-    let optical = thin || polished || (u32(hitMaterials[u32(clamp(id, 0.0, 255.0))].tintFlags.w) & 8u) != 0u;
+                             select(pixelR2Sample(px, frame, 37u), glassSite(px, rawRoughness, false, 0u), roughBeam));
     let detailed = (params.counts2.z & 16u) != 0u || optical;
     let transWeight = (1.0 - front.F) * front.transmitG * glassTint(am.rgb, thin);
     var radiance = vec3<f32>(0.0);
@@ -825,24 +853,36 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,@builtin(local_invocation_
         }
       }
       if (max(weight.x, max(weight.y, weight.z)) < 0.0001) { continue; }
-      let first = traceClosestHit(start, dir, 0.0001, 120.0);
-      if(thin && j==nr && nt==1u && first.hit && first.thinWall && first.ior>1.0001 && first.roughness>.045){
-         nt=3u;
-         weight*=1./3.;
+      var first: HitInfo;
+      var sampling: LayerSampling;
+      sampling.splitReflection = j == nr && detailed;
+      sampling.optical = optical;
+      sampling.roughBeam = roughBeam;
+      sampling.sheetSite = select(-1, 3, thin);
+      if (thin && branch == 1u && nt == 3u) { sampling.sheetSite = i32(j - nr); }
+      // If a smooth sheet reveals a rough pane, this path already used
+      // site zero. Split its energy with the two remaining directions.
+      sampling.detectSheet = thin && j == nr && nt == 1u;
+      let path = walkGlassLayers(start, .0001, dir, media, rawRoughness, px, frame, (branch + 1u) * 100u,
+                                 limit, sampling, &first, &ghost);
+      if (sampling.detectSheet && roughSheet(first)) {
+        nt = 3u;
+        weight *= 1. / 3.;
       }
-      var sheetSite=select(-1,3,thin);
-      if(thin && branch==1u && nt==3u){sheetSite=i32(j-nr);}
-      let path = walkGlassLayers(start, first, dir, media, rawRoughness, px, frame, (branch + 1u) * 100u,
-                           limit, j == nr && detailed, optical, sheetSite, &ghost);
-      let emitter=glassEmitter(path);
-    if(emitter.w>0.){
-      radiance+=weight*path.weight*emitter.rgb;
-      continue;
-    }
-    // For coated optics the barrel is lit from the cache. A second
-      // stochastic continuation here would add fireflies to a sharp image.
-      if (polished || thin) {
-        radiance += weight * lensRadiance(path,sunDir,branch==2u);
+      // The reflection direction turns twice as fast as the microfacet.
+      // For transmission combine the Snell slopes of two rough interfaces.
+      let slope = select(2., 1.414214 * (ior - 1.), branch == 1u);
+      // Approximate the unsampled part within one quadrature site.
+      // Using the full lobe here would broaden glints twice.
+      let width = select(0., rawRoughness * rawRoughness * slope * .32, roughBeam);
+      let emitter = glassEmitter(path, width);
+      if (emitter.a > 0.) {
+        radiance += weight * path.weight * emitter.rgb;
+        if (emitter.a >= 1.) { continue; }
+        weight *= 1. - emitter.a;
+      }
+      if (lens || thin) {
+        radiance += weight * lensRadiance(path,sunDir,branch,weight,false);
       } else if (optical) {
         radiance += weight * glassEndpoint(path, sunDir);
       } else {
@@ -853,7 +893,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,@builtin(local_invocation_
     // Clamp only the final weighted energy to the representable FP16 range.
     textureStore(rawDirectOut, outCoord, curDirect);
     let finalColor = clamp(radiance * params.tuning.y, vec3<f32>(0.0), vec3<f32>(65504.0));
-    textureStore(rawSpecOut, outCoord, vec4<f32>(finalColor, 0.0));
+    // Specular alpha reserves |a| <= .001 for glass. Other hits start
+    // at .02. Encode material IDs 1..255 exactly in normal fp16 values
+    // between 2^-11 and 2^-10. Zero keeps the sampled glass history.
+    let glassKey = select(0., (256. + id) / 524288., roughBeam);
+    textureStore(rawSpecOut, outCoord, vec4<f32>(finalColor, glassKey));
     return;
   }
 
@@ -866,48 +910,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,@builtin(local_invocation_
 // diffuse bounce with a small fixed quadrature rather than one stochastic
 // continuation or a potentially missing surfel at the optical endpoint.
 
-// The static spatial index stays intact while a rigid body moves. Its
-// compacted BLAS triangle identifies up to four compatible rest samples.
-// Called only where the packed trailer was allocated and uploaded.
-fn mobileCandidates(tri: u32) -> vec4u {
-  let f=arrayLength(&hashIndices)-4u;
-  let first=hashIndices[f+2u];
-  let base=hashIndices[f+3u];
-  let count=hashIndices[f+1u];
-  let offset=base+2u*(tri-first);
-  if(tri<first || offset+1u>=f-count*8u) {return vec4u(0xffffffffu);}
-  let a=hashIndices[offset];
-  let b=hashIndices[offset+1u];
-  let ids=vec4u(a&65535u,a>>16u,b&65535u,b>>16u);
-  return select(vec4u(0xffffffffu),ids+hashIndices[f],ids<vec4u(count));
-}
-
-fn mobileWeight(g:Gaussian, p:vec3f, n:vec3f) -> f32 {
-  let cosN=dot(g.normalRgh.xyz,n);
-  let delta=g.posArea.xyz-p;
-  let area=max(1e-7,g.posArea.w);
-  let d2=dot(delta,delta)/area;
-  if(cosN<=0.80 || d2>=4.0) {return 0.0;}
-  let w=cosN*cosN*(1.0-0.25*d2);
-  return w*w/(0.2+d2);
-}
-
 // Lookup only when the mobile table is present. The tail can include
 // another optical field in front of the per-instance grid.
 fn opticalCell(h:HitInfo)->vec4u{
   let slot=h.instanceId;
   let count=params.counts2.w;
-  let rows=arrayLength(&hashMeta);
-  if(!qr_prismWeave || !qr_mobileField || (params.counts2.z&0x4000u)==0u ||
-      slot==0u || slot>=count || count>16u ||
-      rows<params.counts.y+1u+132u*(count-1u)){return vec4u(0xffffffffu);}
-  let base=rows-132u*(count-slot);
-  let lo=bitcast<vec3f>(vec3u(hashMeta[base],hashMeta[base+1u].x));
-  let inv=bitcast<vec3f>(vec3u(hashMeta[base+2u],hashMeta[base+3u].x));
-  let rest=(params.instances[slot].invMatrix*vec4f(h.pos,1.0)).xyz;
-  let ijk=vec3u(clamp((rest-lo)*inv*4.0,vec3f(0.0),vec3f(3.0)));
-  let row=base+4u+2u*(ijk.x+4u*ijk.y+16u*ijk.z);
-  return vec4u(hashMeta[row],hashMeta[row+1u]);
+  if(!qr_prismWeave || !qr_mobileField || (params.counts2.z&0x4000u)==0u){return vec4u(0xffffffffu);}
+  return mobileCellAt(h.pos,slot,count).ids;
 }
 fn opticalWeight(g:Gaussian,p:vec3f,n:vec3f)->f32{
   let delta=g.posArea.xyz-p;
@@ -955,7 +964,7 @@ fn lensBounce(h:HitInfo,full:bool)->vec4f{
   }
   // Rigid bodies are sampled in their own frame. Do not let a moving
   // receiver pick up the floor surfel it happens to be passing near.
-  let ids=mobileCandidates(h.triIdx);
+  let ids=mobileCandidates(h.triIdx,h.pos,h.instanceId,params.counts2.w);
   let cells=opticalCell(h);
   var support=vec4f(0.);
   var sum=vec4f(0.);
@@ -1034,7 +1043,63 @@ fn secondaryBounce(point:vec3f,n:vec3f,full:bool)->vec4f{
   return vec4f(sum.rgb*((1.-amount)/max(sum.w,1.e-6)),smoothstep(.025,.32,sum.w));
 }
 
-fn lensRadiance(path:GlassPath,sun:vec3f,internal:bool)->vec3f{
+// All unresolved secondary connections use the same binary occlusion
+// test. Finite local lights can refine it with two staggered hexagons.
+// Together with the centre they have mean squared radius 1/2, matching
+// a uniform disk. Fixed sites avoid a new noise sequence in glass.
+fn lensVisibility(p:vec3f,light:GlassLightSample,radius:f32,sphere:bool,peak:f32)->f32{
+  // peak bounds how much this connection can contribute before tone
+  // mapping. Fade from the centre ray to avoid popping on small edits.
+  let strength=smoothstep(1./128.,3./128.,peak);
+  let dist=light.maxT+.001;
+  // Rotate the horizontal plane onto the emitter axis without switching
+  // tangent axes as a moving light approaches vertical.
+  let d=light.dir;
+  let a=select((1.-d.y)/max(1.e-18,dot(d.xz,d.xz)),1./max(1.,1.+d.y),d.y>=0.);
+  let u=vec3f(1.-d.x*d.x*a,-d.x,-d.x*d.z*a);
+  let v=cross(d,u);
+  let sites=array<vec2f,13>(
+    vec2f(0.),
+    vec2f(.75,.4330127),vec2f(0.,.8660254),vec2f(-.75,.4330127),
+    vec2f(-.75,-.4330127),vec2f(0.,-.8660254),vec2f(.75,-.4330127),
+    vec2f(.5773503,0.),vec2f(.2886751,.5),vec2f(-.2886751,.5),
+    vec2f(-.5773503,0.),vec2f(-.2886751,-.5),vec2f(.2886751,-.5)
+  );
+  let scale=select(radius/dist,min(1.,radius/dist),sphere);
+  // Every unresolved connection needs one centre ray, even when its
+  // contribution is too dim to justify the outer two rings. Preserve
+  // the endpoint arithmetic of both estimators at the sphere boundary.
+  var centre=0.;
+  var visible=0.;
+  for(var i=0u;i<13u;i++){
+    var direction=d;
+    var end=light.maxT-select(0.,radius,sphere);
+    if(i>0u){
+      let xy=sites[i];
+      let q=xy*scale;
+      // A sphere subtends a disk in sine space. Stop at the near surface.
+      let axial=select(1.,sqrt(max(0.,1.-dot(q,q))),sphere);
+      direction=d*axial+q.x*u+q.y*v;
+      end=dist*axial-select(0.,radius*sqrt(1.-dot(xy,xy)),sphere)-.001;
+    }else if(strength>0.){
+      end=dist-select(0.,radius,sphere)-.001;
+    }
+    visible+=binaryVisibility(p,direction,.0001,end);
+    if(i==0u){
+      if(strength==0.){return visible;}
+      centre=visible;
+    }
+    // Refine only a partially occluded disk.
+    if(i==6u && (visible==0. || visible==7.)){return centre;}
+  }
+  return mix(centre,visible/13.,strength);
+}
+
+// Both ray grids shade the same optical endpoints. Only the native grid
+// owns reusable per-pixel sun visibility. Local emitters always use their
+// current position and power, even when the underlying glass path is reused.
+var<private> opticalSun:vec4u;
+fn lensRadiance(path:GlassPath,sun:vec3f,branch:u32,throughput:vec3f,nativeGrid:bool)->vec3f{
   let h=path.surface;
   if(!h.hit){return glassEndpoint(path,sun);}
   let p=h.pos+h.geomNormal*.0002;
@@ -1044,7 +1109,7 @@ fn lensRadiance(path:GlassPath,sun:vec3f,internal:bool)->vec3f{
   let color=sampleHitAlbedo(h);
   let f0=mix(surfaceDielectricF0(h),color,h.metalness);
   let diffuse=(1.-envBRDFApprox(f0,r,max(.001,dot(n,v))))*color*(1.-h.metalness);
-  if(internal && r>.24 && h.metalness<.06){
+  if(branch==2u && r>.24 && h.metalness<.06){
     let total=lensBounce(h,true);
     if(total.w>.95){
       return path.weight*(h.emissive+total.rgb*(diffuse+envBRDFApprox(f0,r,max(.001,dot(n,v)))));
@@ -1056,10 +1121,28 @@ fn lensRadiance(path:GlassPath,sun:vec3f,internal:bool)->vec3f{
     let light=glassLightAt(i,h.pos,select(vec2f(0.),vec2f(.5),area));
     let nl=dot(n,light.dir);
     if(nl<=0. || dot(h.geomNormal,light.dir)<=0.){continue;}
-    let block=traceSurface(p,light.dir,.0001,light.maxT,true);
-    if(!block.hit){
-      outgoing+=light.flux*nl*(diffuse*INV_PI+evalDirectGGX(n,v,light.dir,f0,r));
+    let lamp=params.lights[i];
+    let energy=light.flux*nl*(diffuse*INV_PI+evalDirectGGX(n,v,light.dir,f0,r));
+    let radius=lamp.colorInt.w;
+    let sunRay=nativeGrid && lamp.posType.w>=.5;
+    var visibility=-1.;
+    if(sunRay && i==0u && opticalSun[branch]!=0xffffffffu){
+      visibility=bitcast<f32>(opticalSun[branch]);
+    }else{
+      if(sunRay && radius>0. && radius<.3 && nl>radius+.002 &&
+          dot(h.geomNormal,light.dir)>radius+.002 && params.aperturePadding[0].w<.5){
+        visibility=diskVisibility(p,light.dir,radius,.0001,light.maxT,true,i==0u);
+      }
+      let local=lamp.posType.w==0. && radius>0.;
+      let sphere=local && params.rects[i].v.w>0.;
+      if(visibility<0.){
+        let available=throughput*path.weight*energy;
+        let peak=max(max(available.x,available.y),available.z);
+        visibility=lensVisibility(p,light,radius,sphere,select(0.,peak,local));
+      }
+      if(sunRay && i==0u){opticalSun[branch]=bitcast<u32>(visibility);}
     }
+    if(visibility>0.){outgoing+=visibility*energy;}
   }
   let bounce=lensBounce(h,false);
   var indirect=vec3f(0.);
@@ -1081,9 +1164,10 @@ fn lensRadiance(path:GlassPath,sun:vec3f,internal:bool)->vec3f{
     return path.weight*(outgoing+(diffuse+gloss)*mix(indirect*.25,bounce.rgb,bounce.w));
 }
 
-fn glassEmitter(path:GlassPath)->vec4f{
-  var nearest=select(120.,path.surface.t,path.surface.hit);
-  var value=vec4f(0.);
+fn glassEmitter(path:GlassPath, width:f32)->vec4f{
+  let bound = select(120.,path.surface.t,path.surface.hit);
+  var nearest = bound;
+  var value = vec4f(0.);
   for(var i=0u;i<params.counts.x;i++){
     if(params.rects[i].v.w<=0.){continue;}
     let l=params.lights[i];
@@ -1092,12 +1176,30 @@ fn glassEmitter(path:GlassPath)->vec4f{
     let d=to-path.dir*axial;
     let r=l.colorInt.w;
     let h2=r*r-dot(d,d);
-    if(h2<=0.){continue;}
-    let chord=sqrt(h2);
-    let t=axial-chord;
-    if(t<=0. || t>=nearest){continue;}
-    value=vec4f(l.colorInt.rgb/max(.00001,PI*r*r),1.);
-    nearest=t;
+    let flux = l.colorInt.rgb/max(.00001,PI*r*r);
+    if(width == 0.){
+      if(h2<=0.){continue;}
+      let t=axial-sqrt(h2);
+      if(t<=0. || t>=nearest){continue;}
+      value=vec4f(flux,1.);
+      nearest=t;
+      continue;
+    }
+    if(axial<=0. || axial-r>=bound || dot(to,to)<=r*r || r<=0.){continue;}
+    // Integral of the normalized, circular GGX slope density over the
+    // projected emitter disk. Clip the disk to the first opaque hit.
+    let depth = max(0.,axial-bound);
+    let radius2 = max(0.,r*r-depth*depth);
+    let a2 = (width*axial)*(width*axial);
+    let x = radius2-dot(d,d)-a2;
+    let area = saturate(.5+.5*x*inverseSqrt(max(1.e-30,x*x+4.*radius2*a2)));
+    let source = vec4f(flux,1.)*area;
+    if(axial<nearest){
+      value=source+(1.-area)*value;
+      nearest=axial;
+    }else{
+      value+=(1.-value.w)*source;
+    }
   }
   return value;
 }
@@ -1130,6 +1232,30 @@ fn finiteMask(base:u32)->vec4<bool>{
   }
   return activeLanes;
 }
+// Test each glass root against the entire cone of finite-light connections.
+// A single enclosing sphere would put unrelated opaque receivers on the
+// sampled path when a distant object moved. The largest weight covers
+// overlapping objects without depending on the order of the rigid roots.
+// Classification stops at the first intersection with the outer band.
+// Compute the exact weight only for jobs that actually sample glass.
+fn transmissionWeight(o:vec3f,axis:vec3f,radius:f32,classify:bool)->f32{
+  let distance2=max(1.e-8,dot(axis,axis));
+  let reach=1./sqrt(distance2);
+  let band=max(.02,.18*radius);
+  var weight=0.;
+  for(var j=0u;j<16u;j++){
+    let sphere=params.transmissionSpheres[j];
+    if(sphere.w<=0.){break;}
+    let arm=sphere.xyz-o;
+    let fraction=clamp(dot(arm,axis)/distance2,0.,1.);
+    let delta=arm-axis*fraction;
+    let extent=sphere.w+radius*min(1.,fraction+(sphere.w+radius)*reach)+.012;
+    if(dot(delta,delta)>(extent+band)*(extent+band)){continue;}
+    if(classify || dot(delta,delta)<=extent*extent){return 1.;}
+    weight=max(weight,1.-smoothstep(extent,extent+band,length(delta)));
+  }
+  return weight;
+}
 fn finiteAt(q:vec2i,base:u32)->vec4f{
   return unpackFinite(textureLoad(rawDirectIn,q,0),textureLoad(rawSpecIn,q,0),base);
 }
@@ -1143,118 +1269,207 @@ fn sampleDiskJob(p:vec3f,o:vec3f,n:vec3f,gn:vec3f,k:u32,id:vec2u,piece:u32)->f32
   let theta=(step+f32(i)/3.)*.5;
   let a=glassLightAt(k,p,vec2f(radial,theta));
   let b=glassLightAt(k,p,vec2f(radial,theta+.5));
-  return dot(segmentVisibility(o,a,n,gn,false).xyz+segmentVisibility(o,b,n,gn,false).xyz,vec3f(.2126,.7152,.0722));
+  // Form the two directions above before sharing the traversal. Computing
+  // theta + .5 * side in the loop can change a shadow-edge hit by rounding.
+  var sum=vec3f(0.);
+  for(var side=0u;side<2u;side++){
+    var light=a;
+    if(side==1u){light=b;}
+    sum+=segmentVisibility(o,light,n,gn,false).xyz;
+  }
+  return dot(sum,vec3f(.2126,.7152,.0722));
 }
 
-// 64 receivers × 4 channels × 3 opposed pairs. The count, list and
-// luminances use 4,100 bytes, alongside 8 KiB of traversal storage.
-// Padding lanes still help with jobs at the image boundary.
-var<workgroup> pending:atomic<u32>;
-var<workgroup> work:array<u32,256>;
-var<workgroup> answer:array<f32,768>;
+// Pass 3 has consumed the previous ReSTIR reservoir. Its 12 words per
+// cell can hold both counters, up to 8 jobs and 3 lookup words per cell
+// even at the minimum 2 x 2 grid. A receiver/light pair is enqueued at
+// most once. The two lists grow from opposite ends of the same range.
+// Each job turns into its own f32 result before the final gather.
+struct DiskQueue {
+  samples:atomic<u32>,
+  disks:atomic<u32>,
+  data:array<u32>,
+};
+@group(0) @binding(26) var<storage,read_write> jobs:DiskQueue;
+
 @compute @workgroup_size(8,8)
-fn finiteGuide(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation_index) lane:u32){
-  traversalLane=lane;
-  let valid=all(id.xy<params.dims.xy);
-  let q=vec2i(min(id.xy,params.dims.xy-1u));
+fn finiteGuide(@builtin(global_invocation_id) id:vec3u){
+  if(any(id.xy>=params.dims.xy)){return;}
+  let count=min(8u,params.counts.x);
+  let size=params.dims.x*params.dims.y*count;
+  let at=id.x+id.y*params.dims.x;
+  let head=size+3u*at;
+  jobs.data[head]=0u;
   let p=vec2i(min(id.xy*params.counts.w,params.dims.zw-1u));
-  var a=textureLoad(rawDirectIn,q,0);
-  var b=textureLoad(rawSpecIn,q,0);
   let wp=textureLoad(worldPosTex,p,0);
   let n=textureLoad(worldNormTex,p,0).xyz;
   let gn=textureLoad(geomNormTex,p,0).xyz;
+  if(wp.w<=.5 || abs(textureLoad(matExtraTex,p,0).x)>=.05 || dot(n,n)<=.1 || dot(gn,gn)<=.1){return;}
+  let q=vec2i(id.xy);
   let edge=vec2i(params.dims.xy)-1;
-  let present=valid && wp.w>.5 && abs(textureLoad(matExtraTex,p,0).x)<.05 && dot(n,n)>.1 && dot(gn,gn)>.1;
-  for(var base=0u;base<min(8u,params.counts.x);base+=4u){
-    if(lane==0u){atomicStore(&pending,0u);}
-    var v=unpackFinite(a,b,base);
-    var slots=vec4u(0u);
-    var mixes=vec4f(0.);
-    workgroupBarrier();
-    if(present){
-      var lo=v;
-      var hi=v;
-      for(var j=0;j<8;j++){
-        let delta=select(vec2i(2*(j&1)-1,2*((j>>1)&1)-1),vec2i(1-(j&1),j&1)*(1-(j&2)),j>=4);
-        let neighbor=finiteAt(clamp(q+delta,vec2i(0),edge),base);
-        hi=max(hi,neighbor);
-        lo=min(lo,neighbor);
-      }
-      let refine=finiteMask(base) & (hi>vec4f(.002)) & (lo<vec4f(.998));
-      let norm=normalize(n);
-      let o=shadowOrigin(wp.xyz,norm,gn,params.cameraPos.xyz-wp.xyz);
-      for(var k=0u;k<4u;k++){
-        if(!refine[k]){continue;}
-        let l=params.lights[k+base];
-        let to=l.posType.xyz-wp.xyz;
-        let d2=max(.08,dot(to,to));
-        let inc=dot(norm,to)*inverseSqrt(d2);
-        if(inc<=0. || inc*max(l.colorInt.x,max(l.colorInt.y,l.colorInt.z))<.018*d2){continue;}
-        // The union of shadow segments ending anywhere on a finite disk
-        // lies within a tapered tube. Enclose the section through the
-        // transmission bounds, including the far side and normal offset.
-        let axis=l.posType.xyz-o;
-        let distance2=max(1.e-8,dot(axis,axis));
-        let reach=1./sqrt(distance2);
-        let r=params.emitterBounds.w;
-        let arm=params.emitterBounds.xyz-o;
-        let fraction=clamp(dot(arm,axis)/distance2,0.,1.);
-        let delta=arm-axis*fraction;
-        let extent=r+l.colorInt.w*min(1.,fraction+(r+l.colorInt.w)*reach)+.012;
-        let band=max(.02,.18*l.colorInt.w);
-        if(r>0. && dot(delta,delta)>(extent+band)*(extent+band)){
-          // Only project a complete disk above the tangent plane. The
-          // horizon, two-sided receivers and transmission keep their ray paths.
-          let axisDistance=length(to);
-          let slope=l.colorInt.w/max(.00001,axisDistance);
-          if(slope<.3 && inc>slope+.002 && dot(norm,gn)>.999){
-            let direction=to/axisDistance;
-            let lift=dot(norm-gn,direction);
-            let origin=o+norm*clamp(lift*.005,0.,.003);
-            let tMin=.0003+clamp(lift*.004,0.,.003);
-            let estimate=diskVisibility(origin,direction,slope,tMin,axisDistance-.001,false,false);
-            if(estimate>=0.){v[k]=estimate;}
-          }
-          continue;
-        }
-        let blend=select(1.,1.-smoothstep(extent,extent+band,length(delta)),r>0.);
-        let index=atomicAdd(&pending,1u);
-        slots[k]=index;
-        mixes[k]=blend;
-        work[index]=4u*lane+k;
-      }
+  let norm=normalize(n);
+  let o=shadowOrigin(wp.xyz,norm,gn,params.cameraPos.xyz-wp.xyz);
+  var samples=0u;
+  var disks=0u;
+  for(var base=0u;base<count;base+=4u){
+    let v=finiteAt(q,base);
+    var lo=v;
+    var hi=v;
+    for(var j=0;j<8;j++){
+      let delta=select(vec2i(2*(j&1)-1,2*((j>>1)&1)-1),vec2i(1-(j&1),j&1)*(1-(j&2)),j>=4);
+      let neighbor=finiteAt(clamp(q+delta,vec2i(0),edge),base);
+      hi=max(hi,neighbor);
+      lo=min(lo,neighbor);
     }
-    workgroupBarrier();
-    // All receivers are queued. An invocation can now follow rays
-    // from another receiver, keeping ownership of its stack column.
-    let count=atomicLoad(&pending)*3u;
-    for(var job=lane;job<count;job+=64u){
-      let item=work[job/3u];
-      let pos=(id.xy&vec2u(0xfffffff8u))+vec2u((item>>2u)&7u,item>>5u);
-      let px=vec2i(min(pos*params.counts.w,params.dims.zw-1u));
-      let point=textureLoad(worldPosTex,px,0).xyz;
-      let surface=normalize(textureLoad(worldNormTex,px,0).xyz);
-      let geo=textureLoad(geomNormTex,px,0).xyz;
-      let origin=shadowOrigin(point,surface,geo,params.cameraPos.xyz-point);
-      answer[job]=sampleDiskJob(point,origin,surface,geo,base+(item&3u),pos,job%3u);
-    }
-    workgroupBarrier();
+    let refine=finiteMask(base) & (hi>vec4f(.002)) & (lo<vec4f(.998));
     for(var k=0u;k<4u;k++){
-      if(mixes[k]<=0.){continue;}
-      // The queue is unordered. Sum each receiver in a fixed order.
-      let offset=slots[k]*3u;
-      var sum=0.;
-      for(var h=0u;h<3u;h++){sum+=answer[offset+h];}
-      let estimate=saturate(sum*(1./6.));
-      v[k]=mix(v[k],estimate,mixes[k]);
+      if(!refine[k]){continue;}
+      let l=params.lights[k+base];
+      let to=l.posType.xyz-wp.xyz;
+      let d2=max(.08,dot(to,to));
+      let inc=dot(norm,to)*inverseSqrt(d2);
+      if(inc<=0. || inc*max(l.colorInt.x,max(l.colorInt.y,l.colorInt.z))<.018*d2){continue;}
+      let glass=transmissionWeight(o,l.posType.xyz-o,l.colorInt.w,true)>0.;
+      let bit=1u<<(base+k);
+      // Disk projection only covers a complete source above the horizon.
+      if(!glass){
+        let slope=l.colorInt.w/max(.00001,length(to));
+        if(slope<.3 && inc>slope+.002 && dot(norm,gn)>.999){
+          disks|=bit;
+        }
+      }else{
+        samples|=bit;
+      }
     }
-    if(present){storeFinite(&a,&b,base,v);}
+  }
+  let mask=samples|(disks<<8u);
+  if(mask==0u){return;}
+  jobs.data[head]=mask;
+  if(samples!=0u){
+    var slot=atomicAdd(&jobs.samples,countOneBits(samples));
+    jobs.data[head+1u]=slot;
+    while(samples!=0u){
+      jobs.data[slot]=8u*at+firstTrailingBit(samples);
+      samples&=samples-1u;
+      slot++;
+    }
+  }
+  if(disks!=0u){
+    var slot=size-1u-atomicAdd(&jobs.disks,countOneBits(disks));
+    jobs.data[head+2u]=slot;
+    while(disks!=0u){
+      jobs.data[slot]=8u*at+firstTrailingBit(disks);
+      disks&=disks-1u;
+      slot--;
+    }
+  }
+}
+
+struct DiskReceiver {
+  pos:vec2u,
+  point:vec3f,
+  n:vec3f,
+  gn:vec3f,
+  origin:vec3f,
+}
+fn diskReceiver(index:u32)->DiskReceiver{
+  let cell=index>>3u;
+  let pos=vec2u(cell%params.dims.x,cell/params.dims.x);
+  let px=vec2i(min(pos*params.counts.w,params.dims.zw-1u));
+  let point=textureLoad(worldPosTex,px,0).xyz;
+  let norm=normalize(textureLoad(worldNormTex,px,0).xyz);
+  let gn=textureLoad(geomNormTex,px,0).xyz;
+  let o=shadowOrigin(point,norm,gn,params.cameraPos.xyz-point);
+  return DiskReceiver(pos,point,norm,gn,o);
+}
+
+@compute @workgroup_size(64)
+fn finiteProject(@builtin(global_invocation_id) id:vec3u,@builtin(num_workgroups) groups:vec3u,
+                 @builtin(local_invocation_index) lane:u32){
+  traversalLane=lane;
+  let size=params.dims.x*params.dims.y*min(8u,params.counts.x);
+  let total=atomicLoad(&jobs.disks);
+  for(var j=id.x;j<total;j+=groups.x*64u){
+    let slot=size-1u-j;
+    let index=jobs.data[slot];
+    let r=diskReceiver(index);
+    let l=params.lights[index&7u];
+    let to=l.posType.xyz-r.point;
+    let axisDistance=length(to);
+    let slope=l.colorInt.w/max(.00001,axisDistance);
+    let direction=to/axisDistance;
+    let lift=dot(r.n-r.gn,direction);
+    let origin=r.origin+r.n*clamp(lift*.005,0.,.003);
+    let tMin=.0003+clamp(lift*.004,0.,.003);
+    let estimate=diskVisibility(origin,direction,slope,tMin,axisDistance-.001,false,false);
+    jobs.data[slot]=bitcast<u32>(estimate);
+  }
+}
+
+// Each group processes 21 receivers in parallel. Lanes i, i+21 and i+42
+// evaluate their three paired diameters, then lane i sums in fixed order.
+// The queue order has no effect on the sample positions or reduction.
+var<workgroup> diskPairs:array<f32,63>;
+var<workgroup> jobCount:u32;
+@compute @workgroup_size(64)
+fn finiteSample(@builtin(workgroup_id) wg:vec3u,@builtin(num_workgroups) groups:vec3u,
+                @builtin(local_invocation_index) lane:u32){
+  traversalLane=lane;
+  if(lane==0u){jobCount=atomicLoad(&jobs.samples);}
+  let total=workgroupUniformLoad(&jobCount);
+  for(var base=wg.x*21u;base<total;base+=groups.x*21u){
+    let j=base+lane%21u;
+    let index=jobs.data[min(j,total-1u)];
+    let k=index&7u;
+    let r=diskReceiver(index);
+    if(j<total && lane<63u){
+      diskPairs[lane]=sampleDiskJob(r.point,r.origin,r.n,r.gn,k,r.pos,lane/21u);
+    }
+    // All reads of the in-place job must finish before its first lane writes.
+    storageBarrier();
+    workgroupBarrier();
+    if(j<total && lane<21u){
+      let l=params.lights[k];
+      let blend=transmissionWeight(r.origin,l.posType.xyz-r.origin,l.colorInt.w,false);
+      let before=finiteAt(vec2i(r.pos),k&4u)[k&3u];
+      let sum=diskPairs[lane]+diskPairs[lane+21u]+diskPairs[lane+42u];
+      jobs.data[j]=bitcast<u32>(mix(before,saturate(sum*(1./6.)),blend));
+    }
     workgroupBarrier();
   }
-  if(valid){
-    textureStore(rawDirectOut,q,a);
-    textureStore(rawSpecOut,q,b);
+}
+
+@compute @workgroup_size(8,8)
+fn finiteGather(@builtin(global_invocation_id) id:vec3u){
+  if(any(id.xy>=params.dims.xy)){return;}
+  let count=min(8u,params.counts.x);
+  let size=params.dims.x*params.dims.y*count;
+  let q=vec2i(id.xy);
+  let head=size+3u*(id.x+id.y*params.dims.x);
+  let mask=jobs.data[head];
+  var a=textureLoad(rawDirectIn,q,0);
+  var b=textureLoad(rawSpecIn,q,0);
+  if(mask!=0u){
+    var i=jobs.data[head+1u];
+    var j=jobs.data[head+2u];
+    for(var base=0u;base<count;base+=4u){
+      var value=unpackFinite(a,b,base);
+      for(var k=0u;k<4u;k++){
+        let bit=1u<<(base+k);
+        if((mask&bit)!=0u){
+          value[k]=bitcast<f32>(jobs.data[i]);
+          i++;
+        }else if((mask&(bit<<8u))!=0u){
+          let estimate=bitcast<f32>(jobs.data[j]);
+          if(estimate>=0.){value[k]=estimate;}
+          j--;
+        }
+      }
+      storeFinite(&a,&b,base,value);
+    }
   }
+  textureStore(rawDirectOut,q,a);
+  textureStore(rawSpecOut,q,b);
 }
 
 // Reconstruct incident visibility before applying BRDFs, albedo or textures.

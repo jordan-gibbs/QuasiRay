@@ -1,15 +1,14 @@
-// Pass V6 (Gaussian Surfel Caustic Photon Splatting — < 0.4 ms):
-// Concatenated after bvhCommon.wgsl.
-//   Entry 1: traceCaustics   — Fires stratified photons from Light 0 into the transmissive bounding sphere,
-//                              refracts/TIRs through glass BVH with Beer-Lambert volume absorption, and
-//                              splats caustic irradiance into L0 surfels via fixed-point atomicAdd.
-//   Entry 2: resolveCaustics — Atomically drains causticAccum and temporally filters into causticSmooth.
+// World-space caustics. A fixed photon sequence deposits irradiance and
+// incoming moments after tracing refraction, absorption and internal reflection.
+// Resolve drains the accumulators and replaces the previous field. There is
+// no temporal feedback. Keep all variable inputs in CausticParams so the
+// host can reuse an identical field across views and light notifications.
 
 struct CausticParams {
-  counts:      vec4<u32>, // x = numPhotons (16384), y = numLights, z = tableMask, w = frameIndex
-  counts2:     vec4<u32>, // x = numL0, y = lightChanged, z = resetFlag, w = numInstances
-  transBounds: vec4<f32>, // xyz = glass bounding sphere center, w = radius
-  tuning:      vec4<f32>, // x = cellSize, y = causticGain, z = 0, w = 0
+  counts:      vec4<u32>, // budget, light count, launch instance, emitter masks
+  counts2:     vec4<u32>, // L0 count, reserved, reserved, instance count
+  transBounds: vec4<f32>, // glass bounding sphere centre and radius
+  tuning:      vec4<f32>, // cell size, launch axes
   lights:      array<Light, 8>,
   instances:   array<TlasInstance, 16>,
 };
@@ -25,21 +24,15 @@ struct CausticParams {
 @group(0) @binding(8) var<storage, read_write> causticSmooth: array<vec4<u32>>;
 
 
-fn photonAxes(v:vec3f, bucket:u32)->vec3f {
-  if(bucket < 2u){return v.yzx;}
-  if(bucket < 4u){return v.zxy;}
-  return v;
-}
-fn photonKey(p:vec3f, slope:vec2f, xy:vec2i, bucket:u32)->u32 {
-  let depth=p.z+dot(vec2f(xy)-p.xy,slope);
-  let cell=vec3i(xy,i32(floor(depth+.5)));
-  let folded=(cell << vec3u(1)) ^ (cell >> vec3u(31));
-  return max(hashCell4(folded,bucket,0xffffffffu),1u);
-}
-const photonMask=262143u;
-const probes=48u;
-fn photonSlot(key:u32, j:u32)->u32{
-  return (key+j*((key>>16u)|1u))&photonMask;
+// The same cell can contain several surfaces. Match the object tag that
+// labPipelines writes to the raster winner. Zero is the untracked fallback.
+fn photonOwner(hit:HitInfo)->u32{
+  if(!qr_rasterSlots){return 0u;}
+  let id=hit.objectId;
+  if(hit.transmission < -.05){return 131072u+id;}
+  if(hit.instanceId>0u){return (hit.instanceId*128u-(id&63u))*64u;}
+  if(id==0u){return 0u;}
+  return select(1023u+id,2u*(id-1u),id>1024u);
 }
 
 fn photonBasis(sun:vec3f)->mat3x3f{
@@ -56,16 +49,31 @@ fn photonF(cosAir:f32,ior:f32)->f32{
 }
 fn photonScale()->f32{return 8.;}
 fn carryIndex(i:u32)->u32{return 8u*(photonMask+1u)+i;}
-fn depositPhoton(key:u32, power:vec3f, incoming:vec3f){
+// A cell can contribute to either neighbouring bin on each axis.
+// Mark only its projected grid and pitch. A collision in the shared
+// hints may cause an extra lookup, never a missed deposit.
+fn markCell(cell:vec3i,layer:u32){
+  let base=vec3i(floor(vec3f(cell)/photonBinWidth-.5));
+  for(var i=0u;i<8u;i++){
+    let b=base+vec3i((vec3u(i)>>vec3u(0u,1u,2u))&vec3u(1u));
+    let tag=photonBinTag(b,layer);
+    atomicOr(&causticAccum[(photonMask+1u+(tag&photonMask))*4u+3u],photonHint(tag));
+  }
+}
+fn depositPhoton(cell:vec3i,power:vec3f,incoming:vec3f,layer:u32){
   let fixed=vec3u(clamp(power,vec3f(0.),vec3f(128.))*(65536.*photonScale())+.5);
   if(all(fixed==vec3u(0u))){return;}
+  let key=photonKey(cell,layer);
   for(var j=0u;j<probes;j++){
-    let slot=(photonSlot(key,j))*4u;
-    let claim=atomicCompareExchangeWeak(&causticAccum[slot+3u],0u,key);
-    if(claim.exchanged || claim.old_value==key){
-      if(claim.exchanged && j>0u){
-        let home=4u*((key&photonMask)+photonMask+1u);
-        atomicOr(&causticAccum[home+3u],1u<<((key>>18u)&31u));
+    let slot=photonSlot(key.x,j)*4u;
+    let claim=atomicCompareExchangeWeak(&causticAccum[slot+3u],0u,key.y);
+    if(claim.exchanged || claim.old_value==key.y){
+      if(claim.exchanged){
+        markCell(cell,layer);
+        if(j>0u){
+          let home=4u*((key.x&photonMask)+photonMask+1u);
+          atomicOr(&causticAccum[home+3u],photonHint(key.x));
+        }
       }
       let rgb=vec3u(atomicAdd(&causticAccum[slot],fixed.x),
                     atomicAdd(&causticAccum[slot+1u],fixed.y),
@@ -162,6 +170,7 @@ fn waveBend(w:PhotonWave,h:HitInfo,d:vec3f,outDir:vec3f,eta:f32,reflecting:bool)
 }
 fn waveDeposit(hit:HitInfo, energy:vec3f, incoming:vec3f, pitch:f32, layer:u32){
   let bucket=normalBucket6(hit.normal);
+  let keyLayer=bucket+layer+photonOwner(hit)*16u;
   let p=photonAxes(hit.pos,bucket)/pitch;
   let n=photonAxes(hit.normal,bucket);
   let slope=-n.xy/n.z;
@@ -178,7 +187,8 @@ fn waveDeposit(hit:HitInfo, energy:vec3f, incoming:vec3f, pitch:f32, layer:u32){
   for(var y=0;y<3;y++){
     for(var x=0;x<3;x++){
       let xy=mid+vec2i(x-1,y-1);
-      depositPhoton(photonKey(p,slope,xy,bucket+layer),flux*(u[x]*v[y]),incoming);
+      let depth=p.z+dot(vec2f(xy)-p.xy,slope);
+      depositPhoton(vec3i(xy,i32(floor(depth+.5))),flux*(u[x]*v[y]),incoming,keyLayer);
     }
   }
 }
@@ -209,6 +219,7 @@ fn finiteDeposit(h:HitInfo,energy:vec3f,incoming:vec3f,foot:mat2x3f,pitch:f32){
 fn spreadEnergy(h:HitInfo,energy:vec3f,incoming:vec3f,pitch:f32,layer:u32,stretch:f32){
   if(stretch<=1.){waveDeposit(h,energy,incoming,pitch,layer);return;}
   let bucket=normalBucket6(h.normal);
+  let keyLayer=bucket+layer+photonOwner(h)*16u;
   let p=photonAxes(h.pos,bucket)/pitch;
   let n=photonAxes(h.normal,bucket);
   let slope=-n.xy/n.z;
@@ -232,7 +243,8 @@ fn spreadEnergy(h:HitInfo,energy:vec3f,incoming:vec3f,pitch:f32,layer:u32,stretc
       let w=wy*taps[4+x].x;
       if(w<=0.){continue;}
       let xy=mid+vec2i(x,y);
-      depositPhoton(photonKey(p,slope,xy,bucket+layer),flux*w,incoming);
+      let depth=p.z+dot(vec2f(xy)-p.xy,slope);
+      depositPhoton(vec3i(xy,i32(floor(depth+.5))),flux*w,incoming,keyLayer);
     }
   }
 }
@@ -296,28 +308,19 @@ fn traceClosestHit(orig: vec3<f32>, dir: vec3<f32>, tMin: f32, tMaxIn: f32) -> H
       let triCount = nodeMeta >> 24u;
       if (triCount > 0u) {
         let firstTri = nodeMeta & 0x00ffffffu;
-        for (var i = 0u; i < triCount; i = i + 1u) {
-          let tid = firstTri + i;
-          let tg = triGeom[tid];
-          let pvec = cross(rDir, tg.e2.xyz);
-          let det = dot(tg.e1.xyz, pvec);
-          if (abs(det) < 1e-7) { continue; }
-          let invDet = 1.0 / det;
-          let tvec = rOrig - tg.v0.xyz;
-          let u = dot(tvec, pvec) * invDet;
-          if (u < 0.0 || u > 1.0) { continue; }
-          let qvec = cross(tvec, tg.e1.xyz);
-          let v = dot(rDir, qvec) * invDet;
-          if (v < 0.0 || u + v > 1.0) { continue; }
-          let t = dot(tg.e2.xyz, qvec) * invDet;
-          if (t > tMin && t < bestT) {
-            bestT = t;
-            bestTri = tid;
-            bestU = u;
-            bestV = v;
-            bestInst = instIdx;
-            didHit = true;
-          }
+        // The builder enforces one or two triangles per leaf. Test both
+        // against the same interval. Strict comparisons keep the first tie.
+        let last=firstTri+triCount-1u;
+        let a=intersectTriangle(rOrig,rDir,triGeom[firstTri],tMin,bestT,1e-7);
+        let b=intersectTriangle(rOrig,rDir,triGeom[last],tMin,bestT,1e-7);
+        if(a.hit | b.hit){
+          let second=b.hit & (!a.hit | (b.t<a.t));
+          bestT=select(a.t,b.t,second);
+          bestTri=select(firstTri,last,second);
+          bestU=select(a.u,b.u,second);
+          bestV=select(a.v,b.v,second);
+          bestInst=instIdx;
+          didHit=true;
         }
         if (sp == 0) { break; }
         sp = sp - 1;
@@ -387,6 +390,7 @@ fn traceClosestHit(orig: vec3<f32>, dir: vec3<f32>, tMin: f32, tMaxIn: f32) -> H
     info.emissive = ts.emissiveTrans.xyz;
     let w0 = 1.0 - bestU - bestV;
     info.uv=vec2f(bestU,bestV);info.instanceId=bestInst;info.geomNormal=geomN;
+    info.objectId=u32(abs(ts.vNormPack.w))>>8u;
     info.atlasIdx = ts.uv2Meta.z;
     info.flipY = ts.uv2Meta.w;
     info.transmission = ts.emissiveTrans.w;

@@ -53,7 +53,7 @@ fn relayEncode(id:u32,origin:vec3f,d:vec3f,lengthToHit:f32,key:u32)->u32{
     if(hit.instanceId==0u){
       recipient=receiverAt(hit);
     }else if(qr_mobileField && (params.transport.x>>8u)>0u){
-      let ids=mobileCandidates(hit.triIdx);
+      let ids=mobileCandidates(hit.triIdx,hit.pos,hit.instanceId,params.tlasCfg.x);
       var best=0.;
       for(var i=0u;i<4u;i++){
         if(ids[i]>=params.counts.x){continue;}
@@ -204,7 +204,7 @@ fn refitWorld(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_ind
     id = UNMAPPED | (hit.instanceId << 24u) | hit.triIdx;
     if(hit.metalness>.5 && abs(hit.transmission)<.05 && hit.atlasIdx<0.){id|=METAL_ENDPOINT;}
     if(qr_mobileField && (params.transport.x>>8u)>0u && abs(hit.transmission)<0.05 && !(hit.metalness>.5 && abs(hit.transmission)<.05 && hit.atlasIdx<0.)) {
-      let ids=mobileCandidates(hit.triIdx);
+      let ids=mobileCandidates(hit.triIdx,hit.pos,hit.instanceId,params.tlasCfg.x);
       var best=0.0;
       for(var i=0u;i<4u;i++){
         if(ids[i]==OPEN_SKY || ids[i]==idx){continue;}
@@ -568,8 +568,8 @@ fn propagateWorld(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
   reduceWorld(group.x, lane, linkedRadiance(id,group.x*64u+lane));
 }
 
-fn finishLight(current:vec3f,previous:vec3f,second:vec3f,albedo:vec3f,neighbor:f32,gain:f32)->vec3f{
-    if(abs(1.-gain)<.00001 && (bitcast<u32>(params.visit.hi.w)&0x2000000u)==0u){
+fn estimateLight(current:vec3f,previous:vec3f,second:vec3f,albedo:vec3f,neighbor:f32,gain:f32,reused:bool)->vec3f{
+    if(abs(1.-gain)<.00001 && !reused){
       let d=max(vec3f(0.),current-second);
       let ratio=(clamp((current-previous)/max(d,vec3f(1.e-6)),vec3f(0.),vec3f(1.))-vec3f(.36))*4.;
       let rel=min(vec3f(1.),5.*d/(vec3f(.0002)+current));
@@ -593,6 +593,17 @@ let h10=max(vec3f(0.),albedo*(-0.234892800)+vec3f((0.338666677)*neighbor+(-0.370
 let h11=max(vec3f(0.),albedo*(-0.261482030)+vec3f((0.203046799)*neighbor+(0.230769008)*gain+(-0.333847106)*neighbor*gain+(0.262939245)));
     return max(vec3f(0.),current + d3*(clamp(vec3f(0.0441764928)+(-0.242706627)*h0+(-0.0642437190)*h1+(0.202093765)*h2+(0.456463039)*h3+(0.0756636783)*h4+(-0.474335462)*h5+(0.126595840)*h6+(0.127358735)*h7+(0.0878815949)*h8+(0.161634743)*h9+(-0.0574736223)*h10+(-0.172440469)*h11,vec3f(0.),vec3f(2.)))+d4*(clamp(vec3f(0.234437674)+(-0.277905464)*h0+(1.19661665)*h1+(0.203501955)*h2+(0.637378037)*h3+(1.28787494)*h4+(-0.162143916)*h5+(-0.250460863)*h6+(0.0895112455)*h7+(-0.160821244)*h8+(-0.235161737)*h9+(-0.0461893827)*h10+(-0.195184380)*h11,vec3f(0.),vec3f(2.))));
 }
+fn finishLight(current:vec3f,previous:vec3f,second:vec3f,albedo:vec3f,neighbor:f32,gain:f32,reused:bool)->vec3f{
+  let predicted=estimateLight(current,previous,second,albedo,neighbor,gain,reused);
+  if(!reused){return predicted;}
+  // A warm start feeds the last prediction back into the solve. Facing
+  // surfaces can exchange a residual of alternating sign for many steps.
+  // Average those two iterates instead of amplifying their difference.
+  // On monotone channels extrapolate by at most the last measured step.
+  let step=current-previous;
+  let forward=clamp(predicted,current-abs(step),current+abs(step));
+  return select(forward,mix(previous,current,.5),(previous-second)*step<vec3f(0.));
+}
 fn reduceWorld(idx:u32,lane:u32,rgb:vec3f){
   let id=pages[idx].path[lane].activeId;
   var rho=0.;
@@ -615,7 +626,9 @@ fn reduceWorld(idx:u32,lane:u32,rgb:vec3f){
     let base=mean*params.tuning.y;
     var bounce=base;
     if(params.tuning.y>0. && params.tuning.y<=1.){
-      bounce=finishLight(base,g.indirectSu.xyz,gaussiansOut[idx].indirectSu.xyz,albedo,incident[0].w/64.+dot(extra,vec3f(1./3.)),params.tuning.y);
+      let reused=(bitcast<u32>(params.visit.hi.w)&0x2000000u)!=0u;
+      bounce=finishLight(base,g.indirectSu.xyz,gaussiansOut[idx].indirectSu.xyz,albedo,
+                         incident[0].w/64.+dot(extra,vec3f(1./3.)),params.tuning.y,reused);
     }
     var outG=g;
     outG.radCount=vec4f(min(source+bounce*albedo,vec3f(60.)),g.radCount.w);

@@ -21,7 +21,8 @@ export class Display {
     this.renderer=new WebGPURenderer({canvas,antialias:false,powerPreference:'high-performance'})
   }
 
-  async init(world:World,onFailure:(message:string)=>void,hdri:HdriEnvData=skyMap()){
+  async init(world:World,onFailure:(message:string)=>void,hdri:HdriEnvData=skyMap(),
+             loadScene?:()=>Promise<void>){
     if(!navigator.gpu)throw Error('WebGPU is unavailable. Check browser graphics acceleration.')
     await this.renderer.init()
     const device=(this.renderer.backend as {device?:GPUDevice}).device
@@ -36,7 +37,7 @@ export class Display {
       bloom:{strength:.022},lensOptics:{vignette:.18},
       onTierChange:this.resized,
     })
-    await this.gi.init()
+    await this.gi.init({loadScene})
     window.addEventListener('resize',this.resized)
     if(new URLSearchParams(location.search).has('stats')){
       this.overlay=document.createElement('div')

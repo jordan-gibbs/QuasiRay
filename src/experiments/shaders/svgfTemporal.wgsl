@@ -17,8 +17,17 @@ struct TemporalParams {
   reflections:  vec4<f32>,   // 192..207: camera motion, recent motion, filter glossy reflections, recent orbit weight
   world:        vec4<f32>,   // 208..223: cell size or zero, GI gain, multi-bounce, hash mask
   slotRange:    array<vec4u,4>, // low 16 bits = first mobile receiver, high = count
-  boxes:        array<vec4f,32>, // bounds in min/max pairs, count in boxes[0].x
+  boxes:        array<vec4f,32>, // cuts use bounds pairs, motion uses center/slot and displacement/inverse radius
 };
+
+// Alias the transport uniform up to the last instance. No additional
+// per-frame matrix upload. The instance array begins at byte 336.
+struct TemporalInstances {
+  header: array<vec4u,20>,
+  tlasCfg: vec4u,
+  objects: array<TlasInstance,16>,
+}
+@group(0) @binding(24) var<uniform> rigid: TemporalInstances;
 
 @group(0) @binding(0) var<uniform> params: TemporalParams;
 @group(0) @binding(1) var worldPosTex: texture_2d<f32>;     // rgba32float exact FP32!
@@ -40,7 +49,7 @@ struct TemporalParams {
 @group(0) @binding(17) var prevPosPredTex: texture_2d<f32>;  // V20 exact per-object rigid-body predicted prev worldPos!
 
 @group(0) @binding(18) var<storage,read> receivers: array<Gaussian>;
-@group(0) @binding(19) var<storage,read> cells: array<vec2u>;
+@group(0) @binding(19) var<storage,read> hashMeta: array<vec2u>;
 @group(0) @binding(20) var<storage,read> indices: array<u32>;
 struct Footprint {
   position: vec4f,
@@ -50,6 +59,71 @@ struct Footprint {
 };
 @group(0) @binding(21) var<storage,read> footprints: array<Footprint>;
 @group(0) @binding(22) var<storage,read> priorField: array<Gaussian>;
+
+// Indirect shadowing close to a translating blocker travels with the
+// blocker even though the receiving floor has no motion vector. Estimate
+// this second motion on the receiver's tangent plane. It applies only to
+// diffuse lighting. Direct visibility still follows the current rays.
+fn contactHistory(p:vec3f, n:vec3f, key:f32, wpw:f32, count:u32, plane:f32, reach:f32)->vec4f {
+  var confidence=0.;
+  var conflict=0.;
+  var shift=vec3f(0.);
+  for(var k=1u; k<=count; k++){
+    let center=params.boxes[2u*k];
+    let drift=params.boxes[2u*k+1u];
+    // The surface of the moving object uses its ordinary rigid reprojection.
+    if(center.w==fract(wpw)*32.){return vec4f(0.);}
+    let box=rigid.objects[u32(center.w)];
+    let extent=.5*(box.aabbMaxActive.xyz-box.aabbMinRoot.xyz);
+    let outside=max(abs(p-center.xyz)-extent,vec3f(0.))*drift.w;
+    let gap2=dot(outside,outside);
+    if(gap2>=.325){continue;}
+    let height=dot(drift.xyz,n);
+    let tangent=drift.xyz-height*n;
+    let travel=length(tangent)*drift.w;
+    // Lifts change the contact rather than sliding it along the surface.
+    let weight=(1.-smoothstep(.08,.57,sqrt(gap2))) *
+        (1.-smoothstep(.01,.12,abs(height)*drift.w)) *
+        smoothstep(.001,.02,travel)*(1.-smoothstep(.3,.7,travel));
+    if(weight<=0.){continue;}
+    if(confidence>0.){
+      let disagreement=length(shift-tangent)/max(.00001,length(shift)+length(tangent));
+      conflict=max(conflict,min(confidence,weight)*smoothstep(.12,.5,disagreement));
+    }
+    if(weight>confidence){confidence=weight;shift=tangent;}
+  }
+  confidence*=1.-conflict;
+  if(confidence<.01){return vec4f(0.);}
+
+  let q=p+shift;
+  let clip=params.prevViewProj*vec4f(q,1.);
+  if(clip.w<=.001){return vec4f(0.);}
+  let uv=clip.xy/clip.w*vec2f(.5,-.5)+.5;
+  if(!historyOnScreen(uv)){return vec4f(0.);}
+  // Each GI lattice point samples the first native pixel of its cell.
+  // Convert via native coordinates even for partial cells on odd targets.
+  let tc=(uv*vec2f(params.dims.zw)-.5)/f32(params.cfg.x);
+  let base=vec2i(floor(tc));
+  let u=fract(tc);
+  var sum=vec3f(0.);
+  var total=0.;
+  for(var i=0;i<4;i++){
+    let o=vec2i(i&1,i>>1);
+    let t=base+o;
+    if(any(t<vec2i(0)) || any(t>=vec2i(params.dims.xy))){continue;}
+    let at=t*i32(params.cfg.x);
+    let old=textureLoad(prevWorldPosTex,at,0);
+    let g=textureLoad(prevGeomNormTex,at,0);
+    if(old.w<.5 || fract(wpw)!=fract(old.w) || !trackedSurface(key,g.w,wpw,old.w) || dot(g.xyz,n)<.975){continue;}
+    let delta=old.xyz-q;
+    if(abs(dot(delta,n))>plane || dot(delta,delta)>reach*reach){continue;}
+    let weights=select(1.-u,u,o==vec2i(1));
+    let m=weights.x*weights.y;
+    sum+=m*textureLoad(histIndirectTex,t,0).xyz;
+    total+=m;
+  }
+  return vec4f(sum/max(.0001,total),confidence*smoothstep(.05,.85,total));
+}
 
 fn luma(c: vec3<f32>) -> f32 {
   return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -81,10 +155,23 @@ fn clipToAABB(aabbMin: vec3<f32>, aabbMax: vec3<f32>, hist: vec3<f32>, cur: vec3
 // Bootstrap new diffuse history at a camera-independent position. A
 // same-plane test prevents crossing a thin wall. A tapered compact kernel
 // limits discontinuities where the spatial hash changes buckets.
-fn worldSeed(p: vec3f, n: vec3f, contact: f32) -> vec4f {
-  let size = params.world.x;
-  let slot = hashCell4(vec3i(floor(p/size)),normalBucket6(n),u32(params.world.w));
-  let bucket = cells[slot];
+fn rigidSeedIds(p:vec3f, slot:u32)->vec4u {
+  let rest=(rigid.objects[slot].invMatrix*vec4f(p,1.)).xyz;
+  return mobileCellLocal(rest,slot,rigid.tlasCfg.x).ids;
+}
+
+fn worldSeed(p: vec3f, n: vec3f, contact: f32, owner:u32) -> vec4f {
+  var size = params.world.x;
+  var bucket=vec2u(0u,8u);
+  var sampleIds=vec4u(0xffffffffu);
+  if(owner==0u){
+    bucket=hashMeta[hashCell4(vec3i(floor(p/size)),normalBucket6(n),u32(params.world.w))];
+  }else{
+    sampleIds=rigidSeedIds(p,owner);
+    let nearest=sampleIds.x&65535u;
+    if(nearest==65535u){return vec4f(0.);}
+    size=2.0*sqrt(max(receivers[nearest].posArea.w,1e-6));
+  }
   var sum = vec3f(0.0);
   var center = vec3f(0.0);
   var weight = 0.0;
@@ -98,7 +185,12 @@ fn worldSeed(p: vec3f, n: vec3f, contact: f32) -> vec4f {
   var orientation=vec4f(0.);
   var span=vec4f(0.);
   for (var i = 0u; i < min(24u,bucket.y); i++) {
-    let g = receivers[indices[bucket.x+i]];
+    var id=0u;
+    if(owner>0u){
+      id=(sampleIds[i>>1u]>>((i&1u)*16u))&65535u;
+      if(id==65535u){break;}
+    }else{id=indices[bucket.x+i];}
+    let g=receivers[id];
     if(g.emissiveId.w==-1.){continue;}
     let covered=g.emissiveId.w<0.;
     let coverageConfidence=select(g.emissiveId.w,-2.-g.emissiveId.w,covered);
@@ -122,15 +214,14 @@ fn worldSeed(p: vec3f, n: vec3f, contact: f32) -> vec4f {
     let rgb=g.indirectSu.xyz*scale;
         var shiftRgb=vec3f(0.);
     if(qr_dirTable && (params.cfg.y&2064u)==16u){
-      let id=indices[bucket.x+i];
-      let pair=cells[u32(params.world.w)+1u+53u*id+16u];
+      let pair=hashMeta[u32(params.world.w)+1u+53u*id+16u];
       let gradient=unpack2x16float(pair.y);
       let up=select(vec3f(1.,0.,0.),vec3f(0.,1.,0.),abs(gn.y)<.9);
       let x=normalize(cross(up,gn));
       let offset=-vec2f(dot(delta,x),dot(delta,cross(gn,x)));
       let relative=dot(gradient,offset)/max(.002,bitcast<f32>(pair.x));
-      let word0=cells[u32(params.world.w)+1u+53u*id+17u];
-      let word1=cells[u32(params.world.w)+1u+53u*id+18u];
+      let word0=hashMeta[u32(params.world.w)+1u+53u*id+17u];
+      let word1=hashMeta[u32(params.world.w)+1u+53u*id+18u];
       let angle=unpack2x16float(word0.x);
       let slope=unpack2x16float(word0.y);
       let curve=vec3f(unpack2x16float(word1.x),unpack2x16float(word1.y).x);
@@ -232,17 +323,29 @@ fn relightingDelta(p:vec3f,n:vec3f,key:f32)->vec4f {
   var start=span&65535u;
   var count=span>>16u;
   if(!motion){
-    let bucket=cells[hashCell4(vec3i(floor(p/s)),normalBucket6(n),u32(params.world.w))];
+    let bucket=hashMeta[hashCell4(vec3i(floor(p/s)),normalBucket6(n),u32(params.world.w))];
     start=bucket.x;
     count=min(24u,bucket.y);
+  }
+  let useGrid=motion && (params.cfg.y&524288u)!=0u;
+  var ids=vec4u(0xffffffffu);
+  if(useGrid){
+    ids=rigidSeedIds(p,slot);
+    count=8u;
   }
   if(count==0u || count>96u){return vec4f(0.0);}
   var delta=vec3f(0.0);
   var weight=0.0;
   var reliability=0.0;
+  var energy=0.;
+  var mass2=0.;
+  let motionEstimate=(params.cfg.y&262144u)!=0u;
   for(var i=0u;i<count;i++){
     var index=start+i;
-    if(!motion){index=indices[index];}
+    if(useGrid){
+      index=(ids[i>>1u]>>((i&1u)*16u))&65535u;
+      if(index==65535u){break;}
+    }else if(!motion){index=indices[index];}
     let cur=receivers[index];
     let dp=cur.posArea.xyz-p;
     let d2=dot(dp,dp);
@@ -252,15 +355,35 @@ fn relightingDelta(p:vec3f,n:vec3f,key:f32)->vec4f {
     let prev=priorField[index];
     let w=1.0-d2/r2;
     let w2=w*w;
+    var change=cur.indirectSu.xyz-prev.indirectSu.xyz;
+    if(motionEstimate) {
+      if(cur.emissiveId.w== -1. || prev.emissiveId.w== -1.){continue;}
+      // Bound the influence of a single newly visible path before
+      // interpolation. Hard switches keep the unrestricted difference.
+      let budget=.0015+.016*(length(cur.indirectSu.xyz)+length(prev.indirectSu.xyz));
+      change*=min(1.,budget*inverseSqrt(max(1.e-12,dot(change,change))));
+      energy+=w2*dot(change,change);
+      mass2+=w2*w2;
+    }
     weight+=w2;
     reliability+=w2*max(0.,min(cur.emissiveId.w,prev.emissiveId.w));
-    delta+=w2*(cur.indirectSu.xyz-prev.indirectSu.xyz);
+    delta+=w2*change;
   }
   if(weight<0.10){return vec4f(0.0);}
   // A difference is better conditioned than an absolute prediction here.
   // The two solves use the exact same anchors, normal and quadrature.
   let confidence=select(smoothstep(0.1,0.9,weight)*smoothstep(0.1,0.65,reliability/weight),
     smoothstep(0.1,0.28,weight)*smoothstep(0.02,0.25,reliability/weight),qr_transportTrial);
+  if(motionEstimate) {
+    // Compare the squared mean RGB change with its second moment.
+    // A single dominant tap cannot establish agreement by itself.
+    // mass2 / weight² is the inverse effective sample count.
+    let signal=dot(delta,delta);
+    let scatter=max(0.,energy*weight-signal);
+    let correlated=signal/max(1.e-10,signal+scatter);
+    let consensus=smoothstep(.10,.60,correlated)*smoothstep(.0,.55,1.-mass2/(weight*weight));
+    return vec4f(delta*(params.world.y/(params.world.z*weight)),confidence*(.25+.75*consensus));
+  }
   return vec4f(delta*(params.world.y/(params.world.z*weight)),confidence);
 }
 
@@ -350,6 +473,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let worldPos = wp.xyz;
   let worldNorm = normalize(wn.xyz);
   let geom = textureLoad(geomNormTex, fullCoord, 0);
+  // Positive motion keys disappear at rest. The fractional raster owner
+  // stays valid across a light-only edit, including overlapping instances.
+  let owner=select(0.,fract(wp.w)*32.,qr_rasterSlots && (params.cfg.y&524288u)!=0u);
   let geomNorm = geom.xyz;
   // reconstructPos32 stores exact negative fractional keys for static glass.
   // Dynamic objects and unknown materials retain the conservative path.
@@ -644,7 +770,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
    }
    let curHitDist = curSpec4.a;
   // V52 Specular Ray Reconstruction:
-  //   - curHitDist == 0.0 (|hit| <= 0.001): transmissive glass (no planar reflection virtual-point)
+  //   - |hit| <= 0.001: transmissive glass. A positive key identifies
+  //     a current-frame rough material from glassTrace.
   //   - curHitDist < -0.001: mirror carrying its physical hit distance in abs(curHitDist)
   //   - curHitDist >  0.001: glossy / brushed metal / dielectric specular with physical hit distance
   let isGlass = abs(curHitDist) <= 0.001;
@@ -684,7 +811,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       let scale = min(1.0, curClip.w / prevClip.w);
       areaRatio = scale * scale;
 
-      if (prevUV.x > 0.001 && prevUV.x < 0.999 && prevUV.y > 0.001 && prevUV.y < 0.999) {
+      if (historyOnScreen(prevUV)) {
         var tap1Dir = vec3<f32>(0.0);
         var tap1Ind = vec3<f32>(0.0);
         var tap1Spec = vec3<f32>(0.0);
@@ -939,8 +1066,18 @@ if(cosineSample && !knownField && !isGlassOrMirror && reedW>.001){
   // slots and keep their existing immediate response.
   let movingSurface=(params.cfg.y&64u)!=0u && !resetHistory && geom.w>.5 &&
       fract(wp.w)*32.==geom.w && !isGlassOrMirror && motionPx>.01;
-  let newBounce=!movingSurface && qr_responseField && (castChange&96u)!=0u && rawIrrad.w>=0.0 && !isGlassOrMirror;
-  let localDrift=qr_fieldCarry && (castChange&64u)!=0u;
+  var carried=vec4f(0.);
+  let contacts=(params.cfg.y>>20u)&15u;
+  if(contacts!=0u && matched && !isGlassOrMirror && geom.w>=0. && rawIrrad.w>=0. &&
+     distance(predPrevWP,worldPos)<.0001 && dot(geomNorm,worldNorm)>.95){
+    carried=contactHistory(worldPos,geomNorm,geom.w,wp.w,contacts,planeThresh,footprint*6.);
+  }
+  // The field-change fallback compares a stationary world point with
+  // itself. Applying it after a supported displacement would account for
+  // the same moving blocker twice. Retain it on weak matches and reveals.
+  let samePoint=carried.w<=.5;
+  let newBounce=samePoint && !movingSurface && qr_responseField && (castChange&96u)!=0u && rawIrrad.w>=0.0 && !isGlassOrMirror;
+  let localDrift=samePoint && qr_fieldCarry && (castChange&64u)!=0u;
 
   // A moving shadow still gets the current visibility sample. Do not
   // treat all of its diffuse receivers as newly exposed on every frame.
@@ -1030,9 +1167,8 @@ if(cosineSample && !knownField && !isGlassOrMirror && reedW>.001){
     }
   }
 
-  // A stable history of actual samples supersedes the fixed direction
-  // set. Fade by observations, not frame age. A carried value adds none.
-  // Mature pixels skip the hash and receiver reads altogether.
+  // Only fresh observations increase the sample count. Under broad sky
+  // lighting mature pixels can skip the hash and receiver reads altogether.
   let localValid=cosineSample && !knownField && !isGlassOrMirror;
   if(localValid && oldLength<8.){
     let reach=i32(round(max(5.,f32(fullH)*.024)));
@@ -1060,12 +1196,24 @@ if(cosineSample && !knownField && !isGlassOrMirror && reedW>.001){
   let freshSampleSupport=smoothstep(1.,5.,indNeighCnt);
   let canUseAge=!resetHistory && !newBounce && !noProposal;
   let sampleAge=select(0.,min(6.,reprojectedSamples)*priorMatchSupport*freshSampleSupport,canUseAge);
-  if (!knownField && !qr_noSeed && (oldLength < 8.0 || qr_field) && params.world.x > 0.0 && params.world.z > 0.001 &&
-      geom.w == 0.0 && !isGlassOrMirror && rawIrrad.w >= 0.0 &&
+  let broadArea=(params.cfg.y&(1u<<17u))!=0u;
+  let concentratedArea=(params.cfg.y&(1u<<24u))!=0u;
+  let panelSource=broadArea || concentratedArea;
+  if (!knownField && !qr_noSeed && (oldLength < 8.0 || qr_field || panelSource) && params.world.x > 0.0 && params.world.z > 0.001 &&
+      (geom.w == 0.0 || ((params.cfg.y&524288u)!=0u && geom.w>=1. && geom.w<16.)) && !isGlassOrMirror && rawIrrad.w >= 0.0 &&
       roughness > 0.18 && dot(geomNorm,worldNorm) > 0.965) {
-    let prior = worldSeed(worldPos,geomNorm,localEvidence);
+    let prior = worldSeed(worldPos,geomNorm,localEvidence,u32(max(owner,geom.w)));
     let initialWeight = select(prior.w * 0.75 * (1.0 - smoothstep(0.0,8.0,oldLength)) * (1.0-fitWeight) * (1.0-length(seam)),1.0,qr_field && prior.w>0.0);
-    let amount=prior.w*(1.-smoothstep(0.,8.,oldLength))*.92;
+    // The local grid is a sparse proposal. Once a rigid surface has
+    // accumulated several supported observations, favor those rays even
+    // if light motion shortened the diffuse history. A newly visible
+    // point still starts with its full receiver estimate.
+    let fieldAge=max(oldLength,select(0.,min(8.,sampleAge*2.5),owner>0.));
+    // A run of misses can erase a panel's bounce even on a flat receiver.
+    // Keep part of the current world estimate as the screen samples mature.
+    // Both the estimate and its confidence still update on every relight.
+    let sedgeWeight=1.-select(1.,.25,panelSource)*smoothstep(0.,8.,fieldAge);
+    let amount=prior.w*sedgeWeight*.92;
     let estimate=max(0.,luma(prior.xyz));
       let observation=max(0.,indNeighLumMean);
       let scaleErr=indNeighLumStd*inverseSqrt(max(1.,indNeighCnt-1.));
@@ -1079,7 +1227,6 @@ if(cosineSample && !knownField && !isGlassOrMirror && reedW>.001){
 let sedgeMix=amount*smoothstep(.015,.40,transportConfidence);
 let sedgeRay=luma(curIndirect);
 let sedgeLevel=max(.008,abs(sedgeRay)+estimate);
-let sedgeWeight=1.-smoothstep(0.,8.,oldLength);
 let sa=clamp(vec4f(
     (sedgeRay-estimate)/sedgeLevel,
     (luma(curIndirectRaw)-estimate)/sedgeLevel,
@@ -1115,10 +1262,37 @@ let support=smoothstep(1.,6.,reedW);
 let noise=scaleErr+0.08*(sedgeRay+observation)+.003;
 let mismatch=extra/noise;
 let limit=1./(1.+mismatch*mismatch);
-let reliability=select(1.,mix(1.,limit,.4+.6*support),
-    ((params.cfg.y&131072u)!=0u) && !cosineSample && !noProposal);
+// A dark observation may just have missed a softbox. Short first-hit
+// distances on several same-surface rays also indicate a nearby blocker.
+// Use the distances already gathered for AO to reduce the weight of a
+// bright cache entry. A single ray or a missing observation cannot do so.
+let shortHits=smoothstep(1.,3.,aoNeighCnt)*
+    (1.-smoothstep(.12,.61,aoNeighSum/max(1.,aoNeighCnt)));
+let contactTrust=.55*shortHits*smoothstep(1.,3.,mismatch);
+var evidence=select(contactTrust,1.,broadArea);
+// For a concentrated environment, the earlier brightness of a matching
+// surface can confirm conflicting receivers. Only reuse confidence here.
+if(concentratedArea && matched && !resetHistory){
+    let history=luma(histInd)/max(.01,histW);
+    let prevGap=(estimate-history)/(.004+.10*estimate+.35*scaleErr);
+    let variation=smoothstep(.08,.30,patchMoments.z);
+    // Keep current contact evidence when the first history sample arrives.
+    // Replacing it here can brighten a contact again on the second draw.
+    evidence=max(evidence,variation*priorMatchSupport*smoothstep(1.5,3.5,min(mismatch,prevGap)));
+}
+let reliability=select(1.,mix(1.,limit,(.4+.6*support)*evidence),!cosineSample && !noProposal);
 
-let freshWeight=reliability*(select(1.,1./(1.+.65*sampleAge),movingSource));
+// On a broad sky, several consistent cosine samples on this surface
+// can already localize the bounce better than the sparse world cache.
+// Keep the original prior at reveals with poor support, across high
+// variance, or where a ray may have missed a concentrated light.
+let rayConfidence=select(0.,confidence*(1.-smoothstep(.36,1.1,relativeSpread)),cosineSample);
+// Under broad illumination, trust consistent fresh rays more when the
+// prior exceeds them by more than the neighborhood's sampling error.
+let rayTrust=.52+.35*smoothstep(.4,1.8,mismatch);
+// Rectangular lights use the current world estimate through a glide.
+// Attenuating it a second time during motion changes the mix on release.
+let freshWeight=(1.-rayTrust*rayConfidence)*reliability*(select(1.,1./(1.+.65*sampleAge),movingSource && !panelSource));
 curIndirect=mix(curIndirect,prior.xyz,freshWeight*saturate(sedgeMix+sgGate*clamp(sgY0,-.45,.45)));
 curIndirect*=1.+freshWeight*sgGate*clamp(sgY1,-.076,.076);
 
@@ -1135,7 +1309,7 @@ curIndirect*=1.+freshWeight*sgGate*clamp(sgY1,-.076,.076);
   var correctedAge=0.0;
   if(useDelta && rawIrrad.w>=0.0 && matched && priorAge>=4.0 && motionPx<0.01 &&
      geom.w>=0.0 && roughness>0.25 && !isGlassOrMirror && dot(worldNorm,geomNorm)>0.97){
-    let diff=relightingDelta(worldPos,geomNorm,geom.w);
+    let diff=relightingDelta(worldPos,geomNorm,max(owner,geom.w));
     let estimate=max(vec3f(0.0),lastBounce+diff.xyz);
     let guard=1.0-smoothstep(0.25,0.85,abs(luma(estimate-curIndirect))/max(0.025,luma(curIndirect)));
     let agreement=guard*diff.w;
@@ -1191,6 +1365,7 @@ curIndirect*=1.+freshWeight*sgGate*clamp(sgY1,-.076,.076);
   }
   var outInd = curIndirect;
   var outSpec = curSpec;
+  var sparseGloss = 0.;
   var outHitDist = curHitDist;
   var outMom = curMoments;
   var outHistLen = 1.0+correctedAge;
@@ -1203,19 +1378,33 @@ curIndirect*=1.+freshWeight*sgGate*clamp(sgY1,-.076,.076);
     var prevI = histInd * invW;
     var prevS = histSpec * invW;
     var prevM = histMom * invW;
+    if(carried.w>0.){
+      // Shift both moments by the predicted change. This adds no sample
+      // and preserves the variance used to guide spatial reconstruction.
+      let before=luma(prevI);
+      prevI=mix(prevI,carried.xyz,carried.w);
+      let d=luma(prevI)-before;
+      prevM=vec4f(prevM.x+d,prevM.y+d*(2.*prevM.x+d),prevM.zw);
+    }
     var follows=0.;
-    if((params.cfg.y&262144u)!=0u && movingSource && matched && !resetHistory &&
-       !newBounce && !isGlassOrMirror && motionPx<.5 && geom.w==0. && roughness>.25 &&
-       rawIrrad.w>=3. && rawIrrad.w<=5. && params.world.x>0. && params.world.z>.001 &&
+    let steadyReceiver=(params.cfg.y&262144u)!=0u && movingSource && matched && !resetHistory &&
+       !newBounce && !isGlassOrMirror && motionPx<.5 && geom.w==0. && roughness>.25;
+    if(steadyReceiver && cosineSample && !noProposal && params.world.x>0. && params.world.z>.001 &&
        dot(geomNorm,worldNorm)>.97){
-       let transport=relightingDelta(worldPos,geomNorm,0.);
+       let transport=relightingDelta(worldPos,geomNorm,owner);
        let scale=.006+.08*(length(prevI)+length(indMean))+.4*length(indStd);
        let pending=max(vec3f(0.),prevI+transport.xyz);
        let error=length(pending-indMean);
        let agreement=1.-smoothstep(1.5,3.5,error/scale);
        follows=agreement*transport.w*(1.-smoothstep(.02,.5,motionPx));
-       let next=mix(prevI,pending,follows);
-       let d=luma(next-prevI);
+       // Move the color immediately when the local change is coherent.
+       // The faster moment recovers persistent shifts beyond the RGB cap.
+       let slope=length(transport.xyz);
+       let cap=.0011+.018*length(prevI);
+       let velocity=clamp(prevM.x-luma(prevI),-cap,cap);
+       let trendShare=prevI*(velocity/max(.008,luma(prevI)));
+       let next=max(vec3f(0.),prevI+follows*((pending-prevI)*min(1.,cap/max(.00001,slope))+.10*trendShare));
+       let d=luma(pending-prevI)*follows;
        // Change only the mean. A deterministic shift adds no variance.
        prevM=vec4f(prevM.x+d,prevM.y+d*(2.*prevM.x+d),prevM.zw);
        prevI=next;
@@ -1237,7 +1426,7 @@ curIndirect*=1.+freshWeight*sgGate*clamp(sgY1,-.076,.076);
         let prevVirtUV = vec2<f32>(prevVirtNdc.x * 0.5 + 0.5, 0.5 - prevVirtNdc.y * 0.5);
         let virtMotionUV = prevVirtUV - curVirtUV;
         let prevSpecUV = centerUV + virtMotionUV;
-        if (prevSpecUV.x > 0.001 && prevSpecUV.x < 0.999 && prevSpecUV.y > 0.001 && prevSpecUV.y < 0.999) {
+        if (historyOnScreen(prevSpecUV)) {
           let spF = prevSpecUV * vec2<f32>(f32(traceW), f32(traceH)) - vec2<f32>(0.5);
           let sp0 = vec2<i32>(floor(spF));
           let sFrac = clamp(spF - vec2<f32>(sp0), vec2<f32>(0.0), vec2<f32>(1.0));
@@ -1473,6 +1662,37 @@ curIndirect*=1.+freshWeight*sgGate*clamp(sgY1,-.076,.076);
        let rate=mix(.06,.19,smoothstep(.38,1.25,length(localI-prevI)/(.009+.055*(length(prevI)+length(localI))+.40*length(indStd))));
        alphaInd=mix(alphaInd,min(alphaInd,rate),follows*persistence);
     }
+    // When a matte patch stays in view, speed up only if the current
+    // observation corroborates the trend in the faster moments. Release
+    // the history clamp on isolated excursions. Direct visibility and
+    // specular motion have their own update paths.
+    if(canFilter && steadyReceiver) {
+      let level=length(prevI)+length(localI);
+      let trend=prevM.x-luma(prevI);
+      let speed=abs(trend)/(.001+.012*level);
+      let signal=luma(localI-prevI);
+      let persistent=smoothstep(.0,.8,signal*trend/max(1.e-9,trend*trend));
+      let activity=persistent*smoothstep(.9,3.,speed);
+      let supportRatio=length(indMean-prevI)/(.004+.03*level+.42*length(indStd));
+      let release=max(smoothstep(2.,5.,supportRatio)*activity,smoothstep(.035,.5,motionPx));
+      let rate=mix(.033+.16*activity,.38,release);
+      alphaInd=min(alphaInd,rate);
+      clampedPrevI=mix(prevI,clampedPrevI,release);
+    }
+    // A thin surface can have only one or two compatible neighbors.
+    // Their range is a poor bound on a noisy bounce. For small glides
+    // on a matched surface, trust the reprojected color and keep taking
+    // fresh samples. Restore full response with support or displacement.
+    if(qr_prismWeave && lightGlide && matched && !resetHistory && !isGlassOrMirror && motionPx<.4){
+      let tracking=1.-smoothstep(.015,.4,motionPx);
+      if(canUseAge && rawIrrad.w>=0. && indNeighCnt<7.){
+        let sparse=(1.-smoothstep(3.,7.,indNeighCnt))*tracking;
+        clampedPrevI=mix(clampedPrevI,prevI,sparse);
+        alphaInd=mix(alphaInd,min(alphaInd,minAlphaInd),sparse);
+      }
+      // A reflection uses a separate set of lobe-compatible samples.
+      sparseGloss=(1.-smoothstep(3.,7.,nCnt))*tracking*smoothstep(.22,.36,roughness);
+    }
     outInd = mix(clampedPrevI,localI,alphaInd);
     // Combine samples from the existing geometry-tested neighborhood before
     // updating history. Use continuous sky coverage so a single new miss
@@ -1495,13 +1715,17 @@ curIndirect*=1.+freshWeight*sgGate*clamp(sgY1,-.076,.076);
       let reliable=smoothstep(.28,.54,roughness)*persistence*(1.-smoothstep(.13,.48,delta));
       specResponse=mix(specResponse,min(specResponse,.11),reliable);
     }
+    if(sparseGloss>0.){
+      clampedPrevS=mix(clampedPrevS,prevS,sparseGloss);
+      specResponse=mix(specResponse,min(specResponse,minAlphaSpec),sparseGloss);
+    }
     outSpec = mix(clampedPrevS, specObservation, specResponse);
 
     // V52 Preserve sign: negative physHitDist for mirrors, 0.0 for glass, positive smoothed physHitDist for glossy!
     let prevPhysHit = abs(histHitDist);
     let smoothPhysHit = select(curPhysHitDist, mix(prevPhysHit, curPhysHitDist, max(alphaSpec, 0.25)), prevPhysHit > 0.001);
     outHitDist = select(select(smoothPhysHit, -smoothPhysHit, isMirror), 0.0, isGlass);
-    outMom = mix(prevM.rg, curMoments, max(alphaInd, mix(.08,.46,persistence)));
+    outMom = mix(prevM.rg, curMoments, max(alphaInd, mix(.08,select(.46,.16,steadyReceiver),persistence)));
     // On off-checkerboard pixels, hold converged prevM.a smoothly so AO has zero checkerboard flicker!
     outAO = select(prevM.a, mix(prevM.a, curAO, baseAlpha), hasFreshAO);
     // A reused sample is not a new Monte Carlo observation. Preserve
@@ -1530,7 +1754,7 @@ curIndirect*=1.+freshWeight*sgGate*clamp(sgY1,-.076,.076);
     // Update the old screen estimate with the *change* at the same
     // diffuse surface in both Gaussian solves. A shared proposal is
     // usable even if the moving shutter was outside the camera frustum.
-    let change=relightingDelta(worldPos,geomNorm,0.0);
+    let change=relightingDelta(worldPos,geomNorm,owner);
     let fresh=rawIrrad.w>=0.0;
     let shifted=max(lastBounce+change.xyz,vec3f(0.0));
     let observation=select(select(0.18,0.30,qr_driftCorrection),0.24,qr_transportTrial);
@@ -1602,6 +1826,12 @@ curIndirect*=1.+freshWeight*sgGate*clamp(sgY1,-.076,.076);
       outDir=select(outDir,filtered,eligible);
     }
   }
+  if(qr_prismWeave){
+    // Repeating the same pair adds no new visibility information. Feed
+    // the surface-aware spatial filter directly, even on the first draw.
+    let panels=(vec3u(params.cfg.y>>12u)&vec3u(1u,2u,4u))!=vec3u(0u);
+    outDir=select(outDir,curDirect,panels);
+  }
   var dirVar = dirSpatialVar / max(effDirLen * 0.65, 1.0);
   if (params.cfg.z == 2u && dirSpatialVar > 0.002) {
     // Boost penumbra variance floor strictly inside active moving shadow edges so A-Trous Pass 0..2 fuses them velvet-smooth!
@@ -1638,9 +1868,19 @@ curIndirect*=1.+freshWeight*sgGate*clamp(sgY1,-.076,.076);
     let e2=dot(outSpec-specMean,outSpec-specMean);
     let r=dot(specStd,specStd)/max(nCnt-1.,1.)+.0025*dot(specMean,specMean)+.0001;
     let innovation=select(e2/(e2+.25*r),1.,resetHistory);
-    let w=smoothstep(.065,.145,roughness)*(1.-smoothstep(.38,.55,roughness))*max(innovation,moveTPre);
+    // The correction reuses the same samples. A sparse, bright outlier
+    // must not undo the temporal update by acting as fresh evidence here.
+    let w=(1.-sparseGloss)*smoothstep(.065,.145,roughness)*
+      (1.-smoothstep(.38,.55,roughness))*max(innovation,moveTPre);
     outSpec=mix(outSpec,arcMean,w*select(smoothstep(3.,7.,nCnt)*mix(.23,.78,smoothstep(.2,.98,specLumStd/(specLumMean+.006))),1.,glossMean));
     outHitDist=mix(outHitDist,curHitDist,select(0.,w,glossMean));
+  }
+  // A rigid surface can reproject onto itself even when the refracted
+  // background moved. The wavelet reconstructs these fixed GGX sites
+  // in the current frame. Preserve both the new path and its key.
+  if (isGlass && curHitDist > 0.) {
+    outSpec = curSpec4.rgb;
+    outHitDist = curHitDist;
   }
   textureStore(outSpecTex, tCoord, vec4<f32>(outSpec, outHitDist));
   textureStore(outMomentsTex, tCoord, vec4<f32>(outMom.x, outMom.y, outHistLen, outAO));

@@ -63,7 +63,8 @@ fn mirrorDetail(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocat
   // Adjacent pixels can enter the glossy footprint. Invalidate the history
   // slot before any early return so hidden geometry cannot leave a sample.
   let local=params.transBounds.w>.5 || ((params.counts2.z&0x2000u)!=0u && params.tuning.w>.5 && params.transBounds.x>0.);
-  let refineMetal=qr_filament && (params.transBounds.z>0. || local);
+  // Leave native glossy samples from the trace pass intact on mirror frames.
+  let refineMetal=qr_filament && params.transBounds.z>=0. && (params.transBounds.z>0. || local);
   if(refineMetal){textureStore(rawSpecOut,c,vec4f(0.));}
   let wn=textureLoad(worldNormTex,c,0);
   let gloss=refineMetal && wn.w>.055 && wn.w<select(.30,.41,local);
@@ -182,6 +183,6 @@ fn mirrorDetail(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocat
     textureStore(rawSpecOut,c,vec4f(storeSpecular(value,demod,r),select(-1.0,-2.-dist,gloss)));
     return;
   }
-  let spec=evalIndirectSpecular(origin,n,gn,v,ndv,r,am.w,f0,demod,x.g,sun,vec2u(t),params.counts.z,count,params.counts2.x);
+  let spec=evalIndirectSpecular(origin,n,gn,v,ndv,r,am.w,f0,demod,x.g,sun,vec2u(t),params.counts.z,count,params.counts2.x,false);
   textureStore(rawSpecOut,c,vec4f(storeSpecular(spec.rgb,demod,r),spec.w));
 }

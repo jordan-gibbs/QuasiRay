@@ -670,3 +670,10 @@ fn evalPhysicalSky(dir: vec3<f32>, sunDir: vec3<f32>, baseSky: vec3<f32>, skyInt
   sky = sky + vec3<f32>(1.0, 0.90, 0.72) * mieHalo;
   return sky * skyInt;
 }
+
+// History taps clamp their integer footprints and validate geometry
+// separately. A fixed UV inset discards the outermost texel centers
+// above 500 pixels and resets those histories on every frame.
+fn historyOnScreen(uv: vec2f) -> bool {
+  return all(uv >= vec2f(0.0)) && all(uv < vec2f(1.0));
+}

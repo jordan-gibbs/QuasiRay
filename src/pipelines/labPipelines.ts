@@ -4,6 +4,7 @@ import {
   abs,
   ambientOcclusion,
   cameraPosition,
+  cameraFar,
   clamp,
   context,
   cross,
@@ -41,6 +42,7 @@ import {
   output,
   outputStruct,
   pass,
+  positionView,
   positionWorld,
   pow,
   property,
@@ -189,6 +191,7 @@ export class LabPipelines {
   private hybridRenderH = 2;
   private gbufferMRT: any;
   private hybridGbufferMRT: any;
+  private linearGbufferMRT: any;
   private hybridContextNode: any = null;
   private readonly geometryLights:THREE.Object3D[]=[];
   private readonly geometryMasks:number[]=[];
@@ -270,8 +273,8 @@ export class LabPipelines {
   private width = 2;
   private height = 2;
 
-  constructor(renderer: THREE.WebGPURenderer, { enableNeuralTextures = false, rasterSlot }:
-    {enableNeuralTextures?:boolean, rasterSlot?:(obj:THREE.Object3D)=>number} = {}) {
+  constructor(renderer: THREE.WebGPURenderer, { enableNeuralTextures = false, rasterSlot, liveOnly = false }:
+    {enableNeuralTextures?:boolean, rasterSlot?:(obj:THREE.Object3D)=>number, liveOnly?:boolean} = {}) {
     this.renderer = renderer;
 
     this.fallbackBlackTex = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1, THREE.RGBAFormat);
@@ -534,12 +537,19 @@ export class LabPipelines {
       .onObjectUpdate(({ object }: any) => object?.userData?.__bvhObjectId ?? 0);
     const glassPixel = safeTransOrSss.greaterThan(0.05);
     const scatterPixel = safeTransOrSss.lessThan(-0.05);
-    // Opaque pixels have a reserved interval in matExtra.r. Slots 0..15
-    // divided by 1024 are exact in fp16 and below the glass cutoff. Keep
-    // the original values on transmissive and subsurface materials.
+    // Preserve round(tag * 1024) for all motion consumers. A moving slot
+    // has 64 exact fp16 substeps below its centre. In slot zero, two
+    // negative fp16 exponent ranges hold all 2048 static receiver IDs.
+    // The photon pass uses the same code in units of 1 / 2^23.
     const materialTag = rasterSlot ? select(glassPixel.or(scatterPixel), safeTransOrSss,
       uniform(0).onReference((f:any)=>f?.object ?? null)
-        .onObjectUpdate(({object}:any)=>rasterSlot(object)/1024)) : safeTransOrSss;
+        .onObjectUpdate(({object}:any)=>{
+          const slot = rasterSlot(object);
+          const id = object.userData?.__bvhObjectId ?? 0;
+          if (slot) return (slot * 128 - (id & 63)) / 131072;
+          if (!id) return 0;
+          return -(id <= 1024 ? 1023 + id : 2 * (id - 1)) / 8388608;
+        })) : safeTransOrSss;
 
     const safeInvAttenOrThick = Fn((builder: any) => {
       const mat = builder?.material ?? builder?.context?.material;
@@ -881,6 +891,11 @@ export class LabPipelines {
       albedoMet: select(glassPixel, vec4(diffuseColor.rgb, glassMaterial), vec4(synthAlbedo, safeMetalness)),
     });
 
+    // Conventional perspective depth rounds nearby surface layers to the
+    // same float far from the eye. Encode view distance in the existing
+    // float depth attachment. Clipping and material positions are unchanged.
+    this.linearGbufferMRT=this.hybridGbufferMRT.merge(mrt({depth:positionView.z.negate().div(cameraFar)}));
+
     // Two-attachment live linear output RT: [0] = liveLinearHDR, [1] = vec4(rawIndirectHDR, ao)
     this.liveLinearRT = new THREE.RenderTarget(2, 2, {
       count: 2,
@@ -961,8 +976,6 @@ export class LabPipelines {
       const vigDenom = float(1.0).add(r2.mul(this.uLensVignette));
       const lensVig = float(1.0).div(vigDenom.mul(vigDenom));
       const liveLinear = vec3(liveR, liveG, liveB).mul(lensVig);
-      const rawGiAo = this.liveRawGiTexNode.sample(uvCoord);
-      const refLinear = this.refTexNode.sample(uvCoord).rgb;
 
       // Match the progressive canvas. The display quad already bypasses renderer conversion.
       // Keep both inputs in linear HDR until this step and apply a single output transform.
@@ -978,6 +991,19 @@ export class LabPipelines {
         previewOutput(select(this.uViewMode.equal(0), liveLinear.mul(gain), liveCenter)),
         tonemapAndSrgb(liveLinear, this.uToneMapper)
       );
+
+      // Break up coherent quantization contours on 8-bit displays. Stable
+      // interleaved gradient noise, shared by all channels, half a code either
+      // side of zero. Never send this signal back to the radiance history.
+      const ij = floor(screenCoordinate.xy);
+      const cell = fract(dot(ij,vec2(.06711056,.00583715)));
+      const offset = fract(cell.mul(52.9829189)).sub(.5).mul(1 / 255);
+      // The SDK presents only the live view. Stop building its shader here,
+      // before the second and third tone maps and the comparison metrics.
+      if (liveOnly) return vec4(liveSrgb.add(offset), 1.0);
+
+      const rawGiAo = this.liveRawGiTexNode.sample(uvCoord);
+      const refLinear = this.refTexNode.sample(uvCoord).rgb;
       const refSrgb = select(
         preview,
         previewOutput(refLinear),
@@ -1018,14 +1044,6 @@ export class LabPipelines {
           )
         )
       );
-
-
-      // Break up coherent quantization contours on 8-bit displays. Stable
-      // interleaved gradient noise, shared by all channels, half a code either
-      // side of zero. Never send this signal back to the radiance history.
-      const ij = floor(screenCoordinate.xy);
-      const cell = fract(dot(ij,vec2(.06711056,.00583715)));
-      const offset = fract(cell.mul(52.9829189)).sub(.5).mul(1 / 255);
       return vec4(select(this.uViewMode.equal(0), outCol.add(offset), outCol), 1.0);
     });
 
@@ -1035,6 +1053,13 @@ export class LabPipelines {
     this.displayMat.depthWrite = false;
     this.displayMat.toneMapped = false;
     this.displayQuad = new THREE.QuadMesh(this.displayMat);
+  }
+
+  /** Topology edits can reassign object, material and motion IDs without
+   * changing a mesh's transform. Three caches object uniforms on static
+   * draws, so invalidate the hybrid bindings when those IDs are rebuilt. */
+  public invalidateSceneBindings(): void {
+    this.hybridContextNode.needsUpdate = true;
   }
 
   private ensureHybridGbufferSize(w: number, h: number): void {
@@ -1052,9 +1077,28 @@ export class LabPipelines {
     }
   }
 
+  // A light changes Three's material program even with shadow maps off.
+  // Compile and draw with exactly the same light-free G-buffer layout.
+  private renderGeometry(scene: THREE.Scene, camera: THREE.PerspectiveCamera): void {
+    const lights=this.geometryLights,masks=this.geometryMasks;
+    let count=0;
+    try{
+      scene.traverseVisible(obj=>{
+        if(!(obj as THREE.Light).isLight)return;
+        lights[count]=obj;
+        masks[count++]=obj.layers.mask;
+        obj.layers.mask=0;
+      });
+      this.renderer.render(scene,camera);
+    }finally{
+      for(let i=0;i<count;i++)lights[i].layers.mask=masks[i];
+      lights.length=0;
+    }
+  }
+
   /** Warm Three's material variants on the real MRT without advancing lighting,
    * jitter, or reconstruction history. Skip scenes with render side effects. */
-  public primeMaterials(scene: THREE.Scene, camera: THREE.PerspectiveCamera): void {
+  public primeMaterials(scene: THREE.Scene, camera: THREE.PerspectiveCamera, linearDepth=false): void {
     let hooks = false;
     scene.traverseVisible(obj => {
       if (obj.onBeforeRender !== THREE.Object3D.prototype.onBeforeRender ||
@@ -1077,9 +1121,9 @@ export class LabPipelines {
       scene.background = new THREE.Color(0);
       this.ensureHybridGbufferSize(this.width, this.height);
       if (this.hybridContextNode) (renderer as any).contextNode = this.hybridContextNode;
-      renderer.setMRT(this.hybridGbufferMRT);
+      renderer.setMRT(linearDepth ? this.linearGbufferMRT : this.hybridGbufferMRT);
       renderer.setRenderTarget(this.hybridGbufferRT);
-      renderer.render(scene, new THREE.PerspectiveCamera().copy(camera, false));
+      this.renderGeometry(scene, new THREE.PerspectiveCamera().copy(camera, false));
     } finally {
       (renderer as any).contextNode = context;
       renderer.setMRT(mrt);
@@ -1374,13 +1418,19 @@ export class LabPipelines {
 
     if (framePlan.useViewOffset) {
       // Bit-exact @pmndrs/upscaler Three.js jitter convention (x right, y down in render pixels)
+      // Jitter in render pixels inside the caller's existing sub-view.
+      // Replacing its projection would send the raster and ray paths
+      // through different parts of the scene on tiled or subpixel views.
+      const view = savedView?.enabled ? savedView : null;
+      const width = view?.width ?? framePlan.renderW;
+      const height = view?.height ?? framePlan.renderH;
       camera.setViewOffset(
-        framePlan.renderW,
-        framePlan.renderH,
-        framePlan.jx,
-        framePlan.jy,
-        framePlan.renderW,
-        framePlan.renderH
+        view?.fullWidth ?? width,
+        view?.fullHeight ?? height,
+        (view?.offsetX ?? 0) + framePlan.jx * (width / framePlan.renderW),
+        (view?.offsetY ?? 0) + framePlan.jy * (height / framePlan.renderH),
+        width,
+        height
       );
     } else if (framePlan.jx !== 0 || framePlan.jy !== 0) {
       camera.projectionMatrix.elements[8] += (framePlan.jx * 2.0) / Math.max(2, framePlan.renderW);
@@ -1388,6 +1438,7 @@ export class LabPipelines {
       camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
     }
     this.jitteredProjMatrix.copy(camera.projectionMatrix);
+    const linearDepth=hybridEngine.useLinearDepth(camera,settings);
 
     // 1. Lightweight Jittered Geometry + Emissive + Depth32Float G-Buffer MRT pass at Render Res R
     const prevCtxNode = (this.renderer as any).contextNode;
@@ -1395,28 +1446,12 @@ export class LabPipelines {
       if (this.hybridContextNode) {
         (this.renderer as any).contextNode = this.hybridContextNode;
       }
-      this.renderer.setMRT(this.hybridGbufferMRT);
+      this.renderer.setMRT(linearDepth ? this.linearGbufferMRT : this.hybridGbufferMRT);
       this.renderer.setRenderTarget(this.hybridGbufferRT);
       this.renderer.clear();
-    const renderGeometry=()=>{
-      const lights=this.geometryLights,masks=this.geometryMasks;
-      let count=0;
-      try{
-        sceneHandle.scene.traverseVisible(obj=>{
-          if(!(obj as THREE.Light).isLight)return;
-          lights[count]=obj;
-          masks[count++]=obj.layers.mask;
-          obj.layers.mask=0;
-        });
-        this.renderer.render(sceneHandle.scene,camera);
-      }finally{
-        for(let i=0;i<count;i++)lights[i].layers.mask=masks[i];
-        lights.length=0;
-      }
-    };
     hybridEngine.overlayColor=undefined;
     if(!hybridEngine.hasForwardAlpha){
-      renderGeometry();
+      this.renderGeometry(sceneHandle.scene,camera);
     }else{
       const scene=sceneHandle.scene,r=this.renderer,base=this.hybridGbufferRT;
       const transparent=new Set<THREE.Material>(),opaque=new Set<THREE.Material>();
@@ -1430,7 +1465,7 @@ export class LabPipelines {
       const auto=r.autoClear,background=scene.background;
       try{
         for(const m of transparent)m.visible=false;
-        renderGeometry();
+        this.renderGeometry(scene,camera);
         if(transparent.size){
           for(const m of transparent)m.visible=true;
           for(const m of opaque)m.visible=false;
@@ -1502,7 +1537,8 @@ export class LabPipelines {
         needRawGiDebug,
         this.width,
         this.height,
-        sceneHandle.trackEnvironmentReflections
+        sceneHandle.trackEnvironmentReflections,
+        linearDepth
       );
       if (hybridEngine.finalLinearThreeTex && hybridEngine.finalRawGiThreeTex) {
         this.liveLinearTexNode.value = hybridEngine.finalLinearThreeTex;

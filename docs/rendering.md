@@ -16,6 +16,8 @@ For the optional dynamic path, see [moving lights and persistent transport](reli
 
 The Gaussian samples come from the input mesh. A scan, training pass or saved splat file is unnecessary. Rasterization determines primary visibility. The WGSL code performs ray traversal itself, so an application can use the browser's WebGPU API without a separate ray tracing extension.
 
+The [opaque trace shader](../src/experiments/shaders/hybridTrace.wgsl) runs twice on the same scheduled pixels. The first dispatch traces reflections for both checkerboards. It stores each result at full precision in the first four values of the pixel’s pending GI reservoir. The second dispatch reads that result before writing the complete reservoir. It samples a diffuse bounce or an explicit light according to the scheduled job. Both stages derive the sample count from the same inputs. A miss, glass surface or reused history can skip reflection work because its lighting path never reads that temporary value.
+
 The [SDK](../src/sdk/QuasiRayRenderer.ts), [kitchen](../src/showcaseMain.ts) and [lab](../src/main.ts) share the same hybrid engine, material pass, jitter and display pipeline. [Shared defaults](../src/pipelines/hybridSettings.ts) keep their starting settings aligned. The kitchen disables caustics and extra glass samples for its opaque subject. The lab also has comparison modes and scene-specific controls. Match lighting, camera, exposure, material preparation and quality before comparing images between the three.
 
 ## Loading a scene without spoiling the first frame

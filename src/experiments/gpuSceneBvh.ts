@@ -1,5 +1,6 @@
 import * as THREE from 'three/webgpu';
 import { GAUSSIAN_FLOATS, GaussianProxyHierarchy } from '../proxy/meshToGaussianProxy';
+import { fitShadowBound, MAX_BOUND_FACES } from './shadowBounds';
 
 /**
  * V16 112-byte 4-Wide SoA Leaf-Free SAH BVH4 Node (7 x vec4 = 28 floats/u32s, 16-byte aligned):
@@ -133,6 +134,7 @@ export interface DynamicInstanceEntry {
   transLocalCenter: THREE.Vector3;
   transLocalRadius: number;
   photonAxes: number[] | null;
+  shadowBound: Float32Array | null;
   /** Triples [emissiveSlot, triIdx, slot] stored per dynamic emissive triangle */
   emissiveCount: number;
   emissiveMap: Uint32Array; // pairs [emissiveSlot, triIdx]
@@ -169,6 +171,8 @@ export interface GpuSceneBvhData {
   hasRefractor: boolean;
   transmissiveBoundsCenter: THREE.Vector3;
   transmissiveBoundsRadius: number;
+  /** World-space glass bounds for the static shell and each active rigid root. */
+  transmissionSpheres: Float32Array;
   // v1.0 Multi-Object 2-Level Dynamic BLAS/TLAS metadata (up to 16 instances!)
   instanceCount: number;        // 1 if static-only, up to 16 with dynamic instances
   instanceUniformData: Float32Array; // MAX_TLAS_INSTANCES * TLAS_INSTANCE_FLOATS
@@ -813,6 +817,11 @@ export function refitDynamicInstances(bvh: GpuSceneBvhData): void {
   let mergedTy = bvh.staticTransCenter.y;
   let mergedTz = bvh.staticTransCenter.z;
   let mergedTr = bvh.staticTransRadius;
+  const spheres = bvh.transmissionSpheres;
+  let nextSphere = hasMergedTrans ? 4 : 0;
+  // The static sphere stays in slot zero. Clear inactive or hidden roots
+  // when the compact list shrinks, including a singular transform.
+  spheres.fill(0, nextSphere);
   let anyDynEmissive = false;
 
   for (let di = 0; di < dynList.length; di++) {
@@ -901,6 +910,9 @@ export function refitDynamicInstances(bvh: GpuSceneBvhData): void {
       const yz = Math.abs(m4*m8+m5*m9+m6*m10);
       const maxScale = Math.sqrt(Math.max(sx*sx+xy+xz, sy*sy+xy+yz, sz*sz+xz+yz));
       const dynWRadius = Math.max(1e-4, entry.transLocalRadius * maxScale);
+      _refitDynTransCenter.toArray(spheres, nextSphere);
+      spheres[nextSphere + 3] = dynWRadius;
+      nextSphere += 4;
 
       if (!hasMergedTrans) {
         mergedTx = _refitDynTransCenter.x;
@@ -1086,6 +1098,7 @@ export function buildGpuSceneBvh(
     maxTris: number;
     triCount: number;
     rawGeom: Float32Array;
+    shadowEnds?: Float32Array;
     rawShade: Float32Array;
     rawSkipNee: Uint8Array;
     centroids: Float32Array;
@@ -1267,6 +1280,7 @@ export function buildGpuSceneBvh(
     if (b.rawTris > 0) {
       b.maxTris = Math.min(b.rawTris + 16, safeLimit + 32_768);
       b.rawGeom = new Float32Array(b.maxTris * TRI_GEOM_FLOATS);
+      if (b.rawTris <= MAX_BOUND_FACES) b.shadowEnds = new Float32Array(b.maxTris * 6);
       b.rawShade = new Float32Array(b.maxTris * TRI_SHADE_FLOATS);
       b.rawSkipNee = new Uint8Array(b.maxTris);
       b.centroids = new Float32Array(b.maxTris * 3);
@@ -1754,6 +1768,10 @@ export function buildGpuSceneBvh(
 
           if (isDynamic) {
             const b = dynBucket!;
+            if (b.shadowEnds) {
+              vB.toArray(b.shadowEnds, writeIdx * 6);
+              vC.toArray(b.shadowEnds, writeIdx * 6 + 3);
+            }
             if (mnX < b.localMin.x) b.localMin.x = mnX;
             if (mnY < b.localMin.y) b.localMin.y = mnY;
             if (mnZ < b.localMin.z) b.localMin.z = mnZ;
@@ -1853,6 +1871,7 @@ export function buildGpuSceneBvh(
       transmissiveTriCount: 0, hasRefractor:false,
       transmissiveBoundsCenter: new THREE.Vector3(0, 0, 0),
       transmissiveBoundsRadius: 0,
+      transmissionSpheres: new Float32Array(MAX_TLAS_INSTANCES * 4),
       instanceCount: 1,
       instanceUniformData: emptyInst,
       dynamicInstances: [],
@@ -2372,6 +2391,7 @@ export function buildGpuSceneBvh(
       localBoundsMax: b.localMax,
       hasTransmissive: hasTrans,
       transLocalCenter: new THREE.Vector3(tcx, tcy, tcz),
+      shadowBound: b.shadowEnds ? fitShadowBound(b.rawGeom, b.shadowEnds, b.triCount, b.localMin, b.localMax) : null,
       photonAxes: hasTrans ? [rx,ry,rz].map(v=>v*Math.sqrt(ellipsoidSq)*1.00001) : null,
       transLocalRadius: hasTrans ? Math.max(1e-4, Math.sqrt(transMaxDistSq)) : 0,
       emissiveCount: 0,
@@ -2381,6 +2401,7 @@ export function buildGpuSceneBvh(
       prevModelMatrix: initMat.clone(),
       movedThisFrame: false,
     });
+    b.shadowEnds = undefined;
   }
 
   const staticTransCenter = new THREE.Vector3(stcx, stcy, stcz);
@@ -2471,6 +2492,11 @@ export function buildGpuSceneBvh(
     return slot===undefined?[]:[{...m,slot}];
   });
   const firstDyn = dynamicInstances[0] ?? null;
+  const transmissionSpheres = new Float32Array(MAX_TLAS_INSTANCES * 4);
+  if (staticHasTransmissive) {
+    staticTransCenter.toArray(transmissionSpheres);
+    transmissionSpheres[3] = staticTransRadius;
+  }
   const bvhData: GpuSceneBvhData = {
     coverageMasks, nodeCount,
     triCount,
@@ -2492,6 +2518,7 @@ export function buildGpuSceneBvh(
     transmissiveTriCount: staticTransTriCount + totalDynTransCount, hasRefractor,
     transmissiveBoundsCenter: staticTransCenter.clone(),
     transmissiveBoundsRadius: staticTransRadius,
+    transmissionSpheres,
     instanceCount: 1 + dynamicInstances.length,
     instanceUniformData,
     dynamicInstances,

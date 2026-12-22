@@ -52,6 +52,26 @@ export async function gpuTarget(width,height,{timestamps=true,minimumLimits=fals
     readback.unmap()
     return bytes
   }
+  // Sample the actual raster winner. A mesh's projected extent can
+  // include other objects, holes or a background visible past its rim.
+  async function glassMask(gi) {
+    const texture=gi.engine.cachedGbufRefs[4]
+    assert(texture.width===width && texture.height===height && texture.format==='rgba16float')
+    const stride=Math.ceil(width*8/256)*256
+    const read=device.createBuffer({size:stride*height,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ})
+    try{
+      const cmd=device.createCommandEncoder()
+      cmd.copyTextureToBuffer({texture},{buffer:read,bytesPerRow:stride},[width,height])
+      device.queue.submit([cmd.finish()])
+      await read.mapAsync(GPUMapMode.READ)
+      const material=new Uint16Array(read.getMappedRange())
+      const mask=new Uint8Array(width*height)
+      for(let y=0;y<height;y++)for(let x=0;x<width;x++){
+        mask[y*width+x]=T.DataUtils.fromHalfFloat(material[y*stride/2+x*4])>.05
+      }
+      return mask
+    }finally{read.destroy()}
+  }
   function newRenderer() {
     const canvas={width,height,style:{},addEventListener(){},removeEventListener(){},setAttribute(){}}
     const context={canvas,configure(){},unconfigure(){},getCurrentTexture:()=>target}
@@ -67,7 +87,7 @@ export async function gpuTarget(width,height,{timestamps=true,minimumLimits=fals
     if(errors.length)throw Error(errors[0])
     return submitted
   }
-  return {device,errors,resize,pixels,newRenderer,renderFrame,bgra:format.startsWith('bgra'),
+  return {device,errors,resize,pixels,glassMask,newRenderer,renderFrame,bgra:format.startsWith('bgra'),
     adapter:adapter.info?.description || adapter.info?.architecture || 'WebGPU',
     dispose(){readback.destroy();target.destroy();device.destroy()}}
 }

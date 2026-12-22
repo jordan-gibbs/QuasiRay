@@ -52,7 +52,8 @@ export class SkyCoverage {
   private maskLayout?:GPUBuffer
   private maskImage?:GPUTextureView
   private maskFilter?:GPUSampler
-  get hasMasks(){return !!this.maskLayout}
+  private blended=false
+  get hasBlendedMasks(){return !!this.maskLayout && this.blended}
   setMasks(layout:Float32Array|undefined,atlas:GPUTexture){
     this.dropCaps()
     this.maskLayout?.destroy()
@@ -73,6 +74,9 @@ export class SkyCoverage {
     this.maskLayout=gpu.createBuffer({label:'Mask table',size:layout.byteLength,
         usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST})
     gpu.queue.writeBuffer(this.maskLayout,0,layout.buffer as ArrayBuffer)
+    // Material policies follow the 64 atlas rectangles. A negative cutoff
+    // denotes fractional opacity, where the depth samples alone are insufficient.
+    this.blended=layout.some((v,i)=>i>=256 && i%4===0 && v<0)
     this.maskImage=atlas.createView()
   }
   private raster!:GPURenderPipeline

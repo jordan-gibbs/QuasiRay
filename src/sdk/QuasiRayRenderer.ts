@@ -1,7 +1,7 @@
 import * as THREE from 'three/webgpu';
 import { version } from '../../package.json';
 import { movingRoots, TLAS_INSTANCE_FLOATS } from '../experiments/gpuSceneBvh';
-import { buildGaussianProxyFromScene, type GaussianProxyHierarchy } from '../proxy/meshToGaussianProxy';
+import { buildGaussianProxyFromScene } from '../proxy/meshToGaussianProxy';
 import { HybridGaussianPtEngine, type HybridPtSettings, type UpscaleMode } from '../experiments/hybridGaussianPtEngine';
 import {
   classifyGpuAdapter, HardwareGovernor, QUALITY_TIERS,
@@ -81,7 +81,6 @@ export class QuasiRayRenderer {
   private pipelines: LabPipelines | null = null;
   private governor: HardwareGovernor | null = null;
   private hwClass: AdapterClassification | null = null;
-  private hierarchy: GaussianProxyHierarchy | null = null;
   private dynamicObjects: THREE.Object3D[];
   private dynamicMatrixSnapshots: Float32Array[] = [];
   private lightDescriptors: SceneLightDescriptor[] = [];
@@ -133,15 +132,17 @@ export class QuasiRayRenderer {
     this.setBloom(options.bloom?.strength ?? 0, options.bloom?.threshold);
   }
 
-  public async init(): Promise<void> {
+  /** Optionally populate the scene while common pipelines compile. The first
+   * call owns loading. All concurrent callers wait for the same upload. */
+  public async init({ loadScene }: { loadScene?: (scene: THREE.Scene) => Promise<void> } = {}): Promise<void> {
     if (this.disposed) throw new Error('QuasiRayRenderer has been disposed.');
-    return this.pendingInit ??= this.initialize().catch(error => {
+    return this.pendingInit ??= this.initialize(loadScene).catch(error => {
       this.dispose();
       throw error;
     });
   }
 
-  private async initialize(): Promise<void> {
+  private async initialize(loadScene?: (scene: THREE.Scene) => Promise<void>): Promise<void> {
     if (!this.renderer.hasInitialized()) await this.renderer.init();
     if (this.disposed) throw new Error('Renderer disposed during initialization.');
     const device = (this.renderer.backend as { device?: GPUDevice }).device;
@@ -152,9 +153,9 @@ export class QuasiRayRenderer {
     this.governor = new HardwareGovernor(this.hwClass.initialTier);
     this.governor.setMode(this.options.quality ?? 'auto');
     this.engine = new HybridGaussianPtEngine(device, this.dynamicLighting,
-      this.dynamicLighting ? { variant: 'prismWeave' } : undefined, this.scene);
+      this.dynamicLighting ? { variant: 'prismWeave' } : undefined, loadScene ? undefined : this.scene);
     this.engine.profiler.calibrateForAdapter(name);
-    this.pipelines = new LabPipelines(this.renderer, { enableNeuralTextures: false, rasterSlot: this.engine.rasterSlot });
+    this.pipelines = new LabPipelines(this.renderer, { liveOnly: true, rasterSlot: this.engine.rasterSlot });
     this.pipelines.setToneMapper(this.toneMappingMode);
     this.pipelines.setMicroDetailStrength(0);
     this.setLensOptics(this.options.lensOptics?.vignette ?? 0, this.options.lensOptics?.chromaticAberration ?? 0);
@@ -162,21 +163,32 @@ export class QuasiRayRenderer {
     const size = this.renderer.getDrawingBufferSize(this.drawSize);
     this.setSize(size.width, size.height);
     const environment = this.options.hdri ? this.setHdri(this.options.hdri) : Promise.resolve();
+    // Keep decoding and network I/O off the shader critical path. Do not
+    // traverse partial geometry for either BVH upload or material warmup.
+    const assets = loadScene ? Promise.resolve().then(() => {
+      if (!this.disposed) return loadScene(this.scene);
+    }) : Promise.resolve();
     if (this.dynamicLighting) {
       // Queue common shaders first. The CPU can now upload the scene while
       // those compile. Its real triangle counts select the trace pair.
       const engine = this.engine, pipelines = this.pipelines;
-      const geometry = Promise.resolve().then(() => {
+      const geometry = assets.then(() => {
         if (this.disposed) return;
         this.rebuildScene();
         return engine.prepareScenePipelines(this.settings.upscaleMode ?? 'tsr-quality');
       });
-      const materials = environment.then(() => {
-        if (!this.disposed) pipelines.primeMaterials(this.scene, this.camera);
+      const materials = Promise.all([environment, assets]).then(() => {
+        if (!this.disposed) pipelines.primeMaterials(this.scene, this.camera, engine.useLinearDepth(this.camera,this.settings));
       });
-      await Promise.all([engine.ready, geometry, materials]);
+      // If shared work finishes first, overlap the default opaque pair
+      // with the rest of the download. Never inspect the partial scene.
+      const shared = engine.ready.then(() => {
+        if (loadScene && !this.disposed && !engine.bvhData) return engine.prepareOpaqueTraces();
+      });
+      await Promise.all([shared, geometry, materials]);
     } else {
-      await Promise.all([this.engine.ready, environment]);
+      const reconstruction = this.engine.prepareScenePipelines(this.settings.upscaleMode ?? 'tsr-quality');
+      await Promise.all([this.engine.ready, environment, assets, reconstruction]);
       if (!this.disposed) this.rebuildScene();
     }
     if (this.disposed) throw new Error('Renderer disposed during initialization.');
@@ -314,20 +326,21 @@ export class QuasiRayRenderer {
     const budget = this.options.proxyBudget ?? (this.dynamicLighting ? 3 * baseBudget : baseBudget);
     const world = this.engine.worldSupported;
     const excluded = world ? new Set(movingRoots(this.scene, this.dynamicObjects)) : undefined;
-    this.hierarchy = buildGaussianProxyFromScene(this.scene, budget, true, world, excluded);
-    // The live fallback must sample moving surfaces too. This also covers
-    // all-dynamic scenes, where there is no static domain to precompute.
-    if (world && !this.engine.fitsWorld(this.hierarchy.l0Count)) {
-      this.hierarchy = buildGaussianProxyFromScene(this.scene, budget, true);
+    let hierarchy = buildGaussianProxyFromScene(this.scene, budget, true, world, excluded);
+    if (world && hierarchy.l0Count && !this.engine.fitsWorld(hierarchy.l0Count)) {
+      hierarchy = buildGaussianProxyFromScene(this.scene, budget, true);
     }
-    this.engine.uploadSceneAndProxy(this.scene, this.hierarchy, this.dynamicObjects, this.hwClass?.maxSafeTriangles);
+    // Defer sampling the full scene when every mesh belongs to a rigid root.
+    this.engine.uploadSceneAndProxy(this.scene, hierarchy, this.dynamicObjects,
+      this.hwClass?.maxSafeTriangles, world && !hierarchy.l0Count ? budget : undefined);
+    if (this.initialized) this.pipelines?.invalidateSceneBindings();
     this.engine.setInteriorAperture(this.options.interiorAperture ?? null);
     this.dynamicMatrixSnapshots = (this.engine.bvhData?.dynamicInstances ?? [])
       .map(d => new Float32Array(d.root.matrixWorld.elements));
     this.governor?.notifySceneLoaded();
   }
 
-  /** Prime newly required glass or resolve kernels during an editor scene change. */
+  /** Prime material, visibility and reconstruction passes after changing the scene. */
   public async prepareScene({ allMaterials = false }: { allMaterials?: boolean } = {}): Promise<void> {
     await this.engine?.prepareScenePipelines(this.settings.upscaleMode ?? 'tsr-quality', allMaterials);
   }
@@ -420,7 +433,7 @@ export class QuasiRayRenderer {
       lighting: this.dynamicLighting ? 'dynamic' : 'standard',
       est3060Ms: Number((totalMs * (prof?.scaleTo3060 ?? 1)).toFixed(2)),
       triangles: bvh?.triCount ?? 0,
-      gaussiansL0: this.hierarchy?.l0Count ?? 0,
+      gaussiansL0: this.engine?.receiverCount ?? 0,
       instanceCount: bvh?.instanceCount ?? 1,
       atlasSize: [bvh?.atlasWidth ?? 1, bvh?.atlasHeight ?? 1],
       hdriName: this.engine?.getHdriName() ?? 'Scene Default',

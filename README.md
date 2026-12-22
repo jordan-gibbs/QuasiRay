@@ -6,13 +6,15 @@ QuasiRay is a real-time WebGPU renderer for Three.js. It traces rays against ord
 
 [![QuasiRay. Ray tracing approximation in your browser. Pink and cyan orbs illuminate a glass sphere at dusk.](docs/hero.png)](https://quasiray.pages.dev/#dusk)
 
-[Live lighting demo](https://quasiray.pages.dev/) · [SDK guide](docs/sdk.md) · [Dynamic lighting](docs/relighting.md) · [How it works](docs/rendering.md) · [Scene notes](docs/scenes.md) · [Hosting](docs/hosting.md)
+[Live lighting demo](https://quasiray.pages.dev/) · [Watch the 18-second demo](https://quasiray.pages.dev/quasiray.mp4) · [Download the SDK](https://quasiray.pages.dev/quasiray-0.2.0-alpha.2.tgz) · [SDK guide](docs/sdk.md) · [Dynamic lighting](docs/relighting.md) · [How it works](docs/rendering.md) · [Scene notes](docs/scenes.md) · [Hosting](docs/hosting.md)
 
 ## Try moving the lights
 
 Open the [white studio](https://quasiray.pages.dev/) and click the board to drop a light. Pause it, then drag it past the lime. In the [courtyard](https://quasiray.pages.dev/#dusk), switch to [daylight](https://quasiray.pages.dev/#daylight) and move the sun. The camera and orbs stay in place so you can see how shadows, reflections and bounced light change.
 
-Both scenes use the 0.2 alpha SDK's optional `lighting: 'dynamic'` mode.
+Both scenes use the SDK's optional `lighting: 'dynamic'` mode. **0.2.0-alpha.2** improves how reflections, contact shadows and bounced light respond as objects move. The studio now loads models while WebGPU prepares shaders.
+
+The [demo video in this repo](docs/quasiray.mp4) runs through both scenes at 1080p. It was captured frame by frame with the Ultra preset and encoded for 60 fps playback. See [how we measure browser performance](docs/relighting.md) for live timing.
 
 Each pair shows the same view with different lighting. Select an image to see it at full resolution.
 
@@ -59,7 +61,7 @@ The lighting demo and kitchen show still previews when WebGPU is unavailable. Fo
 
 ## Add it to a Three.js project
 
-Build a local npm archive with `npm run pack:sdk`. Install the resulting `.tgz` in your app alongside Three.js r187. The archive includes JavaScript, WGSL and type declarations. Scene assets stay in this repository.
+Download [QuasiRay 0.2.0-alpha.2](https://quasiray.pages.dev/quasiray-0.2.0-alpha.2.tgz) or build a local npm archive with `npm run pack:sdk`. Install the `.tgz` in your app alongside Three.js r187. The archive includes JavaScript, WGSL and type declarations. Scene assets stay in this repository.
 
 ```ts
 import { QuasiRayRenderer } from 'quasiray';

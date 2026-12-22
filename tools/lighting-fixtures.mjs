@@ -6,8 +6,26 @@ export const cases = [
   'plaster', 'rough-metal', 'polished', 'clear-glass', 'amber-glass', 'two-lenses',
   'paint', 'ceramic', 'texture', 'alpha-cutout', 'transparent-sheet', 'skin',
   'sun', 'panel', 'one-emitter', 'three-emitters', 'eight-lights', 'dark',
-  'tiny', 'large', 'instanced', 'dynamic-only', 'split-level', 'moving-glass',
+  'tiny', 'large', 'instanced', 'dynamic-only', 'split-level', 'moving-glass', 'frosted-glass',
 ];
+
+// Use identical dielectric inputs in the browser and Cycles comparisons.
+export function applyGlassRoughness(scene, value) {
+  if (value == null) return;
+  const roughness = Number(value);
+  if (!String(value).trim() || !(roughness >= 0 && roughness <= 1)) {
+    throw new Error('Choose glass roughness from 0 to 1');
+  }
+  let changed = false;
+  scene.traverseVisible(o => {
+    if (o.isMesh && o.material.transmission > .05) {
+      o.material.roughness = roughness;
+      changed = true;
+    }
+  });
+  if (!changed) throw new Error('Scene has no transmissive surfaces');
+  return roughness;
+}
 
 function surface(options) {
   return new T.MeshPhysicalMaterial({ color: 0xbc3b21, roughness: .45, ...options });
@@ -52,7 +70,7 @@ export function fixture(kind) {
   }
   const glass = kind.includes('glass') || kind === 'two-lenses';
   const material = surface( glass ? {
-    color: 0xffffff, transmission: 1, thickness: 1, roughness: .015, ior: 1.5,
+    color: 0xffffff, transmission: 1, thickness: 1, roughness: kind === 'frosted-glass' ? .32 : .015, ior: 1.5,
     attenuationColor: kind === 'amber-glass' ? 0xff962a : 0xeaffff, attenuationDistance: 1.5,
   } : {
     'rough-metal': { metalness: .97, roughness: .52, color: 0xd8a96b },

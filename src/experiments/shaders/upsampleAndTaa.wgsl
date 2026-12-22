@@ -120,6 +120,84 @@ fn jointGain(estimate:f32,contact:f32,cosine:f32)->f32{
   // loss to 0.032 before weighting, even when the prior predicts a gain.
   return estimate+.72*trust*max(-.032,-.155-estimate);
 }
+// For a smooth convex occluder the last visible sample can be well
+// above its closest approach to the receiver. Fit the local curvature
+// in the direction of the tap. On a circular arc dp = radius * dn.
+// Reject discontinuities, flat faces, concave bends and poor fits.
+fn curvedContact(q:vec2i, step:vec2i, w:vec4f, delta:vec3f, face:vec4f,
+                 n:vec3f, eye:vec3f, height:f32, wide:bool)->f32{
+  let next=q+step;
+  if(any(next<vec2i(0)) || any(next>=vec2i(textureDimensions(worldPosTex)))){return 0.;}
+  let far=textureLoad(worldPosTex,next,0);
+  if(far.w!=w.w || textureLoad(geomNormTex,next,0).w!=face.w){return 0.;}
+  let m=textureLoad(worldNormTex,q,0).xyz;
+  let farNormal=textureLoad(worldNormTex,next,0).xyz;
+  let dn=farNormal-m;
+  let dp=far.xyz-w.xyz;
+  let dn2=dot(dn,dn);
+  let along=dot(dp,dn);
+  let agreement=along*along/max(1.e-14,dot(dp,dp)*dn2);
+  if(dn2<=1.e-5 || along<=0. || agreement<=.92 || dot(m,face.xyz)<.95 ||
+     abs(textureLoad(matExtraTex,q,0).r)>=.05){return 0.;}
+
+  let radius=along/dn2;
+  let center=delta-radius*m;
+  // Fade at the projected tangent, accounting for the direction of
+  // the sample. A diagonal tap may barely cross a silhouette.
+  let side=cross(center,eye);
+  let distance=length(side);
+  let span=dot(cross(delta,eye),side)/max(1.e-6,distance);
+  if(span<=0.){return 0.;}
+  let rim=1.-smoothstep(0.,1.,(distance-radius)/span);
+  // A convex patch fully above the plane subtends a cosine-weighted
+  // fraction cos(theta) * (radius / distance)^2 of the hemisphere.
+  let lift=dot(center,n)/radius;
+  let k=radius*inverseSqrt(max(1.e-8,dot(center,center)));
+  let coverage=lift*k*k*k;
+  let facing=smoothstep(.2,.55,-dot(n,m))*smoothstep(.04,.23,height);
+  let fit=smoothstep(.92,.99,agreement)*smoothstep(.81,.98,lift);
+  // The finish map also uses negative alpha for packed material data.
+  let emission=textureLoad(emissiveTex,q,0);
+  if(emission.a>=0. && any(emission.rgb>vec3f(0.))){return 0.;}
+  if(!wide){return fit*facing*rim*smoothstep(.55,.95,coverage);}
+
+  // An arc reconstructed from farther away covers a wider range of
+  // solid angles. Reduce its influence as the second sample approaches
+  // a silhouette or turns away from the receiving surface.
+  let visible=smoothstep(.04,.34,dot(eye,farNormal));
+  let towards=1.-smoothstep(0.,.18,dot(n,farNormal));
+  return .85*fit*facing*rim*visible*towards*smoothstep(.3,.9,coverage);
+}
+
+// Leave at least 41% of the original diffuse bounce in this estimate.
+// A local arc cannot account for all the light behind a silhouette.
+const contactLimit:f32=-.59;
+
+fn projectedContact(c:vec2i,hi:vec2i,p:vec3f,n:vec3f,eye:vec3f,r2:f32)->f32{
+  // A convex object resting on a plane has its local center above the
+  // contact along n. Differentiate the perspective divide to look in
+  // that direction, including the off-axis term. A fixed fraction of
+  // clip w gives the same angular reach at different output sizes.
+  let proj=params.curViewProj*vec4f(n,0.);
+  let halfSize=.5*vec2f(hi+1);
+  let direction=halfSize*vec2f(proj.x,-proj.y)-(vec2f(c)+.5-halfSize)*proj.w;
+  let step=vec2i(round(.034*direction));
+  let q=c+step;
+  if(any(q<vec2i(0)) || any(q>hi)){return 0.;}
+  let face=textureLoad(geomNormTex,q,0);
+  if(dot(n,face.xyz)>=-.16){return 0.;}
+  let w=textureLoad(worldPosTex,q,0);
+  let delta=w.xyz-p;
+  // As with the near taps, unrelated surfaces can line up in the
+  // image. Fade beyond the near neighborhood in world space before
+  // fitting an arc across a depth discontinuity.
+  let d2=dot(delta,delta);
+  let height=dot(n,delta)*inverseSqrt(max(1.e-8,d2));
+  if(w.w<=.5 || height<=.04 || d2>=.0144*r2){return 0.;}
+  let local=1.-smoothstep(.0064*r2,.0144*r2,d2);
+  return local*curvedContact(q,step,w,delta,face,n,eye,height,true);
+}
+
 fn reachCorrection(c:vec2i,p:vec3f,owner:f32,diff:vec3f,total:vec3f,ambientField:vec3f,albedo:vec3f)->f32{
  let basePlane=textureLoad(geomNormTex,c,0);let N=basePlane.xyz;
  let V=params.cameraPos.xyz-p;
@@ -138,6 +216,7 @@ fn reachCorrection(c:vec2i,p:vec3f,owner:f32,diff:vec3f,total:vec3f,ambientField
   let mu=dot(ambientField,Y);
   let divisor=max(1,i32(params.cfg.x));
  var pairs=0u;var closestPlane=0.;
+ var enclosed=0.;
   let projectionAxis=vec3f(params.curViewProj[0].w,params.curViewProj[1].w,params.curViewProj[2].w);
   var seam=0.;
  for(var i=0;i<8;i++){
@@ -154,6 +233,10 @@ fn reachCorrection(c:vec2i,p:vec3f,owner:f32,diff:vec3f,total:vec3f,ambientField
    let valid=select(0.,min(1.,turn*2.)*cover,w.w>.5 && dot(m,m)>.5);
    let pair=vec3f(h,g,h*g)*valid;
    mean+=vec4f(pair,valid);
+   // The outer taps give a wider baseline for the normal derivative.
+   if(i>=4 && pair.x>.04 && turn>1.18){
+     enclosed=max(enclosed,curvedContact(q,offsets[i],w,delta,nextPlane,N,V*inverseSqrt(r2),pair.x,false));
+   }
     if(jointOwner(owner,w.w,basePlane.w,nextPlane.w)){seam=max(seam,jointSupport(N,m,delta,V,projectionAxis,select(3.,5.,i>=4),valid));}
    peak=max(peak,pair);
    other+=pair.x*vec3f(select(0.,1.,i<4),turn,cover);
@@ -177,7 +260,10 @@ fn reachCorrection(c:vec2i,p:vec3f,owner:f32,diff:vec3f,total:vec3f,ambientField
  }
 
  if(mean.w>.12){pylonCoverage=aperture(c,p,textureLoad(worldNormTex,c,0).xyz,r2,albedo);}
- if(mean.x<=0. && peak.z<=0.){return 0.;}
+ let eye=V*inverseSqrt(r2);
+ if(cosine>.08){enclosed=max(enclosed,projectedContact(c,hi,p,N,eye,r2));}
+ let trust=enclosed*smoothstep(.08,.42,cosine);
+ if(mean.x<=0. && peak.z<=0.){return contactLimit*trust;}
  while(pairs!=0u){
    let i=i32(firstTrailingBit(pairs));
    pairs=pairs&(pairs-1u);
@@ -224,7 +310,7 @@ fn reachCorrection(c:vec2i,p:vec3f,owner:f32,diff:vec3f,total:vec3f,ambientField
 
  }
  let support=min(1.,peak.z+(1.75/8.)*mean.x)*clamp((cosine-.02)*8.,0.,1.);
- if(support<=0.){return 0.;}
+ if(support<=0.){return contactLimit*trust;}
  mean*=1./8.;
  let y=vec3f(.2126,.7152,.0722);
  let ratio=clamp(dot(y,diff)/(.002+dot(y,total)),0.,1.);
@@ -265,7 +351,9 @@ z+=mat4x4f(vec4f(2.340683490e-1,-2.671707235e-2,-2.400771379e-1,1.592434645e-1),
 z+=mat4x4f(vec4f(-1.960132569e-1,4.656825066e-1,-5.543732047e-1,6.299934983e-1),vec4f(0.000000000e+0,0.000000000e+0,0.000000000e+0,0.000000000e+0),vec4f(-1.127181798e-1,-1.101447493e-1,-5.788691044e-1,-9.355235100e-2),vec4f(2.970012724e-1,4.634210110e+0,-1.583261490e+0,-8.042285442e-1))*v5;
 signedChange+=dot(max(z,vec4f(0.)),vec4f(-9.807739407e-2,-3.183425665e-1,-4.911526740e-1,5.863668323e-1));}
 let estimate=clamp(initial+support*clamp(signedChange,-.45,.45),-.75,.58)*select(1.,closestPlane*(1.18-.12*closestPlane),totalW>0.);
-  return jointGain(estimate,seam,cosine);
+  let base=jointGain(estimate,seam,cosine);
+  // Bound the diffuse correction once, even if both scales saw the arc.
+  return mix(base,min(base,contactLimit),trust);
 }
 // Pass 5 (V9 Full-Res Principled BSDF & Volumetric Compositor — Dual-Lobe Clearcoat + Anisotropic Brushed Metal
 //         + Directional L1-SH Surfel Normal-Map Indirect Contrast + Volumetric Sunbeam God Rays + HDRI Sky Dome
@@ -697,64 +785,73 @@ fn evalSkyBackground(uv: vec2<f32>, px: vec2<i32>) -> vec3<f32> {
   return max(bg, vec3<f32>(0.0));
 }
 
-// O(1) Gaussian Caustic Splat Field Lookup (invoked ONLY when caustics are active -> zero cost & zero voxel seams on opaque scenes!)
+// Reconstruct only on the mesh that received the photon. Foreground
+// surfaces can be much thinner than a single photon cell.
 
-fn photonAxes(v:vec3f, bucket:u32)->vec3f {
-  if(bucket < 2u){return v.yzx;}
-  if(bucket < 4u){return v.zxy;}
-  return v;
-}
-fn photonKey(p:vec3f, slope:vec2f, xy:vec2i, bucket:u32)->u32 {
-  let depth=p.z+dot(vec2f(xy)-p.xy,slope);
-  let cell=vec3i(xy,i32(floor(depth+.5)));
-  let folded=(cell << vec3u(1)) ^ (cell >> vec3u(31));
-  return max(hashCell4(folded,bucket,0xffffffffu),1u);
-}
-const photonMask=262143u;
-const probes=48u;
-fn photonSlot(key:u32, j:u32)->u32{
-  return (key+j*((key>>16u)|1u))&photonMask;
-}
-
-fn photonLookup(key:u32,w:f32,m:ptr<function,vec3f>)->vec3f{
+fn photonLookup(key:vec2u,w:f32,m:ptr<function,vec3f>)->vec3f{
   for(var j=0u;j<probes;j++){
-    let record=causticSmooth[photonSlot(key,j)];
-    if(record.w==key){
-      let d=causticSmooth[(photonSlot(key,j))+photonMask+1u];
+    let slot=photonSlot(key.x,j);
+    let record=causticSmooth[slot];
+    if(record.w==key.y){
+      let d=causticSmooth[slot+photonMask+1u];
       *m+=vec3f(bitcast<vec3i>(d.xyz))*w;
       return vec3f(record.rgb);
     }
     if(record.w==0u){break;}
     if(j==0u){
-      let mask=causticSmooth[(key&photonMask)+photonMask+1u].w;
-      if((mask & (1u<<((key>>18u)&31u)))==0u){break;}
+      let mask=causticSmooth[(key.x&photonMask)+photonMask+1u].w;
+      if((mask & photonHint(key.x))==0u){break;}
     }
   }
   return vec3f(0.);
 }
-fn waveRead(pos:vec3f,normal:vec3f,m:ptr<function,vec3f>,step:f32,layer:u32)->vec3f{
-  let bucket=normalBucket6(normal);
+// Adjacent tangent planes can land in different depth slices. Fade in
+// the other estimate only near the half-cell boundary. Its luminance
+// controls the blend so an empty slice never halves a valid contribution.
+fn findFlux(p:vec3f,slope:vec2f,xy:vec2i,bucket:u32,w:f32,m:ptr<function,vec3f>)->vec3f {
+  let depth=p.z+dot(vec2f(xy)-p.xy,slope);
+  let z=floor(depth+.5);
+  let residual=depth-z;
+  var primary=vec3f(0.);
+  let near=photonLookup(photonKey(vec3i(xy,i32(z)),bucket),w,&primary);
+  if(bucket<=photonLayerMask || abs(residual)<=.20){*m+=primary;return near;}
+  let t=smoothstep(.20,.50,abs(residual));
+  var other=vec3f(0.);
+  let far=photonLookup(photonKey(vec3i(xy,i32(z+sign(residual))),bucket),w,&other);
+  let Y=vec3f(.2126,.7152,.0722);
+  let strength=sqrt(vec2f(dot(near,Y),dot(far,Y)));
+  let blend=t*strength.y/max(strength.x+strength.y,.000001);
+  *m+=mix(primary,other,blend);
+  return mix(near,far,blend);
+}
+fn photonBinOccupied(p:vec3f,layer:u32)->bool{
+  let token=photonBinTag(vec3i(floor(p/photonBinWidth)),layer);
+  let mask=causticSmooth[photonMask+1u+(token&photonMask)].w;
+  return (mask&photonHint(token))!=0u;
+}
+fn waveRead(pos:vec3f,normal:vec3f,m:ptr<function,vec3f>,step:f32,bucket:u32)->vec3f{
   let n=photonAxes(normal,bucket);
   if(abs(n.z)<.1){return vec3f(0.);}
   let slope=-n.xy/n.z;
   let p=photonAxes(pos,bucket)/step;
+  if(!photonBinOccupied(p,bucket)){return vec3f(0.);}
   let xy=vec2i(floor(p.xy));
   let k=fract(p.xy);
-  let a=photonLookup(photonKey(p,slope,xy,bucket+layer),(1.-k.x)*(1.-k.y),m);
-  let b=photonLookup(photonKey(p,slope,xy+vec2i(1,0),bucket+layer),k.x*(1.-k.y),m);
-  let c=photonLookup(photonKey(p,slope,xy+vec2i(0,1),bucket+layer),(1.-k.x)*k.y,m);
-  let d=photonLookup(photonKey(p,slope,xy+vec2i(1,1),bucket+layer),k.x*k.y,m);
+  let a=findFlux(p,slope,xy,bucket,(1.-k.x)*(1.-k.y),m);
+  let b=findFlux(p,slope,xy+vec2i(1,0),bucket,k.x*(1.-k.y),m);
+  let c=findFlux(p,slope,xy+vec2i(0,1),bucket,(1.-k.x)*k.y,m);
+  let d=findFlux(p,slope,xy+vec2i(1,1),bucket,k.x*k.y,m);
   return mix(mix(a,b,k.x),mix(c,d,k.x),k.y);
 }
 
 // A quadratic partition of unity on the receiver plane. Both energy and
 // the incoming first moment share one C1 reconstruction across cell edges.
-fn waveBroad(pos:vec3f,normal:vec3f,m:ptr<function,vec3f>,step:f32)->vec3f{
-  let bucket=normalBucket6(normal);
+fn waveBroad(pos:vec3f,normal:vec3f,m:ptr<function,vec3f>,step:f32,bucket:u32)->vec3f{
   let n=photonAxes(normal,bucket);
   if(abs(n.z)<.1){return vec3f(0.);}
   let slope=-n.xy/n.z;
   let p=photonAxes(pos,bucket)/step;
+  if(!photonBinOccupied(p,bucket+6u)){return vec3f(0.);}
   let mid=vec2i(floor(p.xy+.5));
   let t=p.xy-vec2f(mid);
   let lo=.5*(.5-t)*(.5-t);
@@ -767,21 +864,48 @@ fn waveBroad(pos:vec3f,normal:vec3f,m:ptr<function,vec3f>,step:f32)->vec3f{
     for(var x=0;x<3;x++){
       let weight=u[x]*v[y];
       let xy=mid+vec2i(x-1,y-1);
-      rgb+=weight*photonLookup(photonKey(p,slope,xy,bucket+6u),weight,m);
+      rgb+=weight*findFlux(p,slope,xy,bucket+6u,weight,m);
     }
   }
   return rgb;
 }
-fn queryCausticField(pos:vec3f, normal:vec3f,m:ptr<function,vec3f>)->vec3f{
+fn queryCausticField(pos:vec3f, normal:vec3f,m:ptr<function,vec3f>,material:vec4f)->vec3f{
+  let tag=select(u32(abs(material.r)*8388608.),131072u+u32(material.b),material.r < -.05);
+  let owner=select(0u,tag*16u,qr_rasterSlots);
   let step=bitcast<f32>(params.cfg2.z);
-  let a=waveRead(pos,normal,m,max(.003,step*.75),0u);
+  var wide=true;
   if(params.lights[0].posType.w<.5){
-    var wide=false;
+    wide=false;
     for(var i=0u;i<params.cfg2.x;i++){wide=wide || params.rects[i].v.w>0. || params.lights[i].posType.w>=.5;}
-    if(!wide){return a;}
   }
-  let b=waveBroad(pos,normal,m,step*2.0);
-  return a+b;
+  // Project once per contributing axis. Cross-fade near the boundaries
+  // of the six normal buckets, keeping RGB and its moment in lockstep.
+  let main=normalBucket6(normal);
+  let major=main>>1u;
+  let a=abs(normal);
+  let weight=smoothstep(vec3f(photonAxisMin),vec3f(.9),a/a[major]);
+  // Untracked surfaces use the nearest projection and depth. With
+  // one supported axis there is no need to normalize or keep looping.
+  let single=owner==0u || dot(weight,vec3f(1.))<=1.;
+  var denom=0.;
+  var energy=vec3f(0.);
+  for(var i=0u;i<3u;i++){
+    let coord=(i+major)%3u;
+    let bucket=owner+2u*coord+u32(normal[coord]<0.);
+    let w=weight[coord];
+    if(w==0.){continue;}
+    var local=vec3f(0.);
+    var E=waveRead(pos,normal,&local,max(.003,step*.75),bucket);
+    if(wide){E+=waveBroad(pos,normal,&local,step*2.,bucket);}
+    if(single){*m=local;return E;}
+    let grey=dot(E,vec3f(.2126,.7152,.0722));
+    let scale=sqrt(w*grey);
+    denom+=scale;
+    *m+=scale*w*local;
+    energy+=scale*w*E;
+  }
+  *m/=max(denom,1.e-12);
+  return energy/max(denom,1.e-12);
 }
 
 // V18 O(1) Surfel L1-SH Dominant Incoming Light Direction Lookup (restores full-res 4K normal-map diffuse contrast indoors!)
@@ -1330,7 +1454,15 @@ var<private> dominantGlint:vec4f;
   // During split lighting only, the uncommitted TAA history surface
   // carries render-grid samples on optical discontinuities.
   let curvedMetal=qr_filament && (u32(params.reflections.w)&256u)!=0u && roughness>.055 && roughness<select(.30,.41,(u32(params.reflections.w)&1024u)!=0u);
-  if(split && (u32(params.reflections.w)&32u)!=0u && met>=select(.90,.35,curvedMetal && (u32(params.reflections.w)&1024u)!=0u) &&
+  if(split && (u32(params.reflections.w)&2048u)!=0u && met>.35 && roughness>.055 &&
+     roughness<nativeMetalLimit && abs(matExtra.r)<=.05 && matExtra.g<=.05){
+    // Small curved surfaces reflect narrow highlights even with satin finishes.
+    // Wide, nearly planar lobes retain the smoother trace-grid estimator.
+    let fade=glossTraceWeight(c,roughness);
+    if(fade<1.){
+      specSample=mix(loadMirrorDetail(c,specSample),specSample,fade);
+    }
+  }else if(split && (u32(params.reflections.w)&32u)!=0u && met>=select(.90,.35,curvedMetal && (u32(params.reflections.w)&1024u)!=0u) &&
      (roughness<=.055 || curvedMetal) && abs(matExtra.r)<=.05 && matExtra.g<=.05){
     let detail=loadMirrorDetail(c,specSample);
     specSample=select(detail,mix(specSample,detail,select(.78,.90,(u32(params.reflections.w)&1024u)!=0u)),curvedMetal);
@@ -1597,7 +1729,7 @@ var<private> dominantGlint:vec4f;
   var causticIrrad = vec3<f32>(0.0);
   if (params.cfg2.z != 0u && !isGlass) {
     var moment=vec3f(0.);
-    let energy=queryCausticField(posF,normF,&moment);
+    let energy=queryCausticField(posF,normF,&moment,matExtra);
     causticIrrad=energy*diffAlbedo*(1./65536.);
     let power=dot(energy,vec3f(.2126,.7152,.0722));
     if(power>1. && dot(moment,moment)>1.){
@@ -2158,7 +2290,7 @@ fn main(
       let motionPx = length(motionUV * vec2<f32>(f32(fullW), f32(fullH)));
       moveT = smoothstep(0.12, 2.2, motionPx);
 
-      if (prevUV.x > 0.001 && prevUV.x < 0.999 && prevUV.y > 0.001 && prevUV.y < 0.999) {
+      if (historyOnScreen(prevUV)) {
         // V12/V20 Zero-Pulse Per-Object Rigid-Body TAA History Lookup:
         let tap1Col = textureLoad(taaHistTex, px, 0).rgb;
         let histCol = select(

@@ -332,7 +332,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation
       let centerUV = (vec2<f32>(f32(tx), f32(ty)) + vec2<f32>(0.5)) / vec2<f32>(f32(traceW), f32(traceH));
       let prevUV = centerUV + motionUV;
 
-      if (prevUV.x > 0.001 && prevUV.x < 0.999 && prevUV.y > 0.001 && prevUV.y < 0.999) {
+      if (historyOnScreen(prevUV)) {
         let ptx = clamp(i32(floor(prevUV.x * f32(traceW))), 0, i32(traceW) - 1);
         let pty = clamp(i32(floor(prevUV.y * f32(traceH))), 0, i32(traceH) - 1);
 

@@ -15,18 +15,11 @@
     let nh=t1c*t1+height*t2+sqrt(max(0.,1.-t1c*t1c-height*height))*vh;
     return vec4f(normalize(vec3f(alpha*nh.xy,max(0.,nh.z))),1.-2.*beta*y);
  }
- var<private> cedarBonus:bool;
-var<private> loomSingle:bool;
-// Pass 2 (V16 Razor-Lean Zero-Register-Spill Opaque & SSS Trace Kernel + 2-Level Dynamic BLAS/TLAS BVH4
-//         + HDRI Environment Sampling + 4-Candidate RIS Emissive NEE + L1-SH Guided GI + Independent RGB Shadows):
-//   - Exact FP32 worldPos from hardware depth32float + geometric-normal 2mm ray bias (ZERO crease/bump self-escape!)
-//   - Glass gets direct visibility here. Dedicated glassTrace handles reflection and refraction.
-//   - 2-Level Dynamic BLAS/TLAS 4-Wide SoA BVH4 traversal (up to 16 instances) with 32-entry BVH stacks
-//   - Independent Per-Light RGB shadow channels + checkerboard soft shadows (-50% shadow BVH rays!)
-//   - Isotropic PCG-scrambled pixelR2Sample everywhere -> ZERO diagonal orb rippling!
-//   - 4-Candidate RIS Emissive-Triangle NEE + Backlit Botanical Subsurface Scattering (SSS, matExtra.r < -0.05)
-//   - Surfel L1-SH Guided 1-Bounce Indirect Candidate (50/50 1-Sample MIS) -> feeds ReSTIR GI spatiotemporal resampling
-//   - 2-Ray Stratified GGX VNDF on shiny/metallic surfaces with HDRI / Physical Sky environment radiance
+var<private> cedarBonus: bool;
+var<private> loomSingle: bool;
+
+// Pass 2 shades opaque and subsurface surfaces. Glass receives direct
+// visibility here and uses glassTrace for reflection and refraction.
 
 struct TraceParams {
   dims:        vec4<u32>, // 0..15:   x = traceW, y = traceH, z = fullW, w = fullH
@@ -35,7 +28,7 @@ struct TraceParams {
   cameraPos:   vec4<f32>, // 48..63:  xyz = world cam pos, w = cellSize
   tuning:      vec4<f32>, // 64..79:  x = giGain, y = specGain, z = skyIntensity, w = hasHdriEnv (>0.5)
   skyColor:    vec4<f32>, // 80..95:  xyz = linear sky radiance, w = hdriExposure
-  transBounds: vec4<f32>, // 96..111: x = inverse bounce gain, y = shelter available, z = sky moment valid
+  transBounds: vec4<f32>, // 96..111: x = inverse bounce gain, y = shelter available, z = sky moment (1) or native metal (-1), w = local guide
   lights:      array<Light, 8>,         // 112..367  (256 bytes)
   atlasRects:  array<vec4<f32>, 64>,    // 368..1391 (1024 bytes)
   instances:        array<TlasInstance, 16>, // 1392..3951 (2560 bytes)
@@ -46,6 +39,8 @@ struct TraceParams {
   rects: array<RectFrame, 8>,
   lightMotion: vec4<u32>, // reusable channels, translated source, glide, recovering disks
   visit: VisitSet,
+  emitterBounds:vec4f,
+  shadowBounds:array<vec4f,32>,
 };
 
 @group(0) @binding(0) var<uniform> params: TraceParams;
@@ -320,14 +315,13 @@ fn shadowProbe(orig: vec3<f32>, dir: vec3<f32>, tMin: f32, tMax: f32) -> f32 {
   // With opaque geometry, a shell hit can avoid testing movable bounds.
   var visits=0u;
   let startShell=qr_deferVisits && (params.counts2.z&1u)==0u && params.instances[0].aabbMaxActive.w>=.5;
-  if(qr_instMask && !startShell){visits=instanceMask(orig,invDirW,dir,0.,tMin,tMax,0u,numInst,false);}
   for (var ii = 0u; ii < numInst; ii = ii + 1u) {
     var instIdx = numInst - 1u - ii;
     if(startShell && ii==0u){
       instIdx=0u;
     }else if(qr_instMask){
-      if(startShell && ii==1u){
-        visits=instanceMask(orig,invDirW,dir,0.,tMin,tMax,1u,numInst,false);
+      if (ii == u32(startShell)) {
+        visits = instanceMask(orig, invDirW, dir, 0., tMin, tMax, ii, numInst, false);
       }
       if(visits==0u){break;}
       instIdx=select(firstLeadingBit(visits),0u,qr_frontRay && (params.counts2.z&1u)==0u && (visits&1u)!=0u);
@@ -352,6 +346,9 @@ fn shadowProbe(orig: vec3<f32>, dir: vec3<f32>, tMin: f32, tMax: f32) -> f32 {
       let im = params.instances[instIdx].invMatrix;
       rOrig = (im * vec4<f32>(orig, 1.0)).xyz;
       rDir = (im * vec4<f32>(dir, 0.0)).xyz;
+      let known=boundVisibility(instIdx,rOrig,rDir,tMin,tMax);
+      if(known==1.){continue;}
+      if(known==0.){return select(0.,2.,params.shadowBounds[instIdx*2u+1u].w<0.);}
       rInvDir = safeInvDir(rDir);
     }
 
@@ -427,7 +424,6 @@ fn traceClosestHit(orig: vec3<f32>, dir: vec3<f32>, tMin: f32, tMaxIn: f32) -> H
   // Shell-first walkers test the movable bounds against the updated bestT.
   var visits=0u;
   let startShell=qr_deferVisits && (params.counts2.z&1u)==0u && params.instances[0].aabbMaxActive.w>=.5;
-  if(qr_instMask && !startShell){visits=instanceMask(orig,invDirW,dir,0.,tMin,tMaxIn,0u,numInst,false);}
   // Fuse lets each lane advance across the remaining instances as soon
   // as its stack empties. The reference modes finish one instance per
   // outer iteration. Both consume the same mask in the same order.
@@ -451,8 +447,10 @@ fn traceClosestHit(orig: vec3<f32>, dir: vec3<f32>, tMin: f32, tMaxIn: f32) -> H
         if(startShell && ii==0u){
           instIdx=0u;
         }else if(qr_instMask){
-          if(startShell && ii==1u){
-            visits=instanceMask(orig,invDirW,dir,0.,tMin,bestT,1u,numInst,false);
+          // Build the mask once, on the first non-shell visit. When the shell
+          // went first, its hit can shorten the search for movable geometry.
+          if (ii == u32(startShell)) {
+            visits = instanceMask(orig, invDirW, dir, 0., tMin, bestT, ii, numInst, false);
           }
           if(visits==0u){cursor=numInst;break;}
           instIdx=select(firstLeadingBit(visits),0u,qr_frontRay && (params.counts2.z&1u)==0u && (visits&1u)!=0u);
@@ -1005,23 +1003,9 @@ fn evalDirectAtHitTextured(hitPos: vec3<f32>, hitNorm: vec3<f32>, hitAlbedo: vec
 }
 
 fn shadeMobileDiffuse(sHit:HitInfo,numLights:u32)->vec3f{
-  // A reflected rigid surface is absent from the static spatial hash.
-  // Reuse its live indirect field through its compact BLAS triangle.
-  let ids = mobileCandidates(sHit.triIdx);
-  var mass = 0.0;
-  var bounce = vec3f(0.0);
-  for (var i = 0u; i < 4u; i++) {
-    if (ids[i] == 0xffffffffu) { continue; }
-    let g = gaussians[ids[i]];
-    let w = mobileWeight(g, sHit.pos, sHit.geomNormal);
-    bounce += w * g.indirectSu.xyz;
-    mass += w;
-  }
-  // Use real light visibility even if no mobile anchor is compatible.
-  // Only a confirmed ray miss can see the unobstructed environment.
-  let light = evalDirectIrradAtHit(sHit.pos, sHit.normal, sHit.geomNormal, numLights);
-  let diffuse = sampleHitAlbedo(sHit) * (1.0 - sHit.metalness);
-  return (light.diffuse + bounce / max(mass, 1e-4)) * diffuse;
+  let light=evalDirectIrradAtHit(sHit.pos,sHit.normal,sHit.geomNormal,numLights);
+  let diffuse=sampleHitAlbedo(sHit)*(1.-sHit.metalness);
+  return (light.diffuse+movingIndirect(sHit))*diffuse;
 }
 
 fn shadeTexturedHit(hit: HitInfo, numLights: u32, sunDir: vec3<f32>, incident: vec3<f32>) -> vec3<f32> {
@@ -1245,21 +1229,29 @@ fn opalShade(hit:HitInfo,numLights:u32,sunDir:vec3f,incident:vec3f,albedo:vec3f,
   return diffuse - f * keyDiffuse + glint * (1.0 - hit.metalness);
 }
 
-// Helper: trace a single analytical light's soft shadow visibility with Cycles 3.0 Chiang (2019) Shadow Terminator Offset!
-// Eliminates blocky triangular self-shadowing artifacts on coarse low-poly curved meshes near the shadow terminator.
-// Keep the receiver lift, portal test and shadow interval identical when
-// the contact pass assigns the four directional samples to separate lanes.
+// Both finite and distant lights use the same normal lift and BVH walk.
+// Keep the aperture test exclusive to the sun, and stop local rays at
+// the sampled emitter. An occluder behind it cannot shadow the receiver.
+fn lightProbe(L: Light, worldNorm: vec3f, geomNorm: vec3f, origin: vec3f,
+              lDir: vec3f, minNdl: f32, isSSS: bool, d: f32, d2: f32) -> f32 {
+  let ndl = dot(worldNorm, lDir);
+  if (!(ndl > minNdl)) { return 0.0; }
+  let solar = L.posType.w >= 0.5;
+  if (!qr_visibility) {
+    let flux = select(L.colorInt.xyz / max(d2, 0.08), L.colorInt.xyz, solar);
+    if (!(calcLuma(flux) * max(ndl, select(0.0, 0.22, isSSS)) > select(0.0035, 0.001, solar))) { return 0.0; }
+  }
+  let smoothLift = max(ndl - dot(geomNorm, lDir), 0.0);
+  let termOrig = origin + worldNorm * min(smoothLift * 0.005, 0.003);
+  if (solar && !canReachExterior(termOrig, lDir)) { return 0.0; }
+  let tStart = 0.0003 + min(smoothLift * 0.004, 0.003);
+  let tEnd = select(max(d - 0.001, tStart + 0.0001), 140.0, solar);
+  return shadowProbe(termOrig, lDir, tStart, tEnd);
+}
+
 fn directionalProbe(L: Light, worldNorm: vec3f, geomNorm: vec3f, origin: vec3f,
                     lDir: vec3f, minNdl: f32, isSSS: bool) -> f32 {
-  let ndl = dot(worldNorm, lDir);
-  if (ndl > minNdl && (qr_visibility || calcLuma(L.colorInt.xyz) * max(ndl, select(0.0, 0.22, isSSS)) > 0.001)) {
-    let smoothLift = max(ndl - dot(geomNorm, lDir), 0.0);
-    let termOrig = origin + worldNorm * min(smoothLift * 0.005, 0.003);
-    if (!canReachExterior(termOrig, lDir)) { return 0.0; }
-    let tStart = 0.0003 + min(smoothLift * 0.004, 0.003);
-    return shadowProbe(termOrig, lDir, tStart, 140.0);
-  }
-  return 0.0;
+  return lightProbe(L, worldNorm, geomNorm, origin, lDir, minNdl, isSSS, 0., 0.);
 }
 
 fn traceSingleLightShadowSample(
@@ -1274,34 +1266,22 @@ fn traceSingleLightShadowSample(
   let L = params.lights[li];
   let minNdl = select(0.001, -0.02, isSSS);
 
+  var lDir: vec3f;
+  var d = 0.;
+  var d2 = 0.;
   if (L.posType.w < 0.5) {
     var lPos = L.posType.xyz;
     if (L.posType.w < -0.5) { lPos = rectPosition(L, params.rects[li], uShadow); }
     let toL = sampleShadowVector(lPos - worldPos, L.colorInt.w, uShadow);
-    let d2 = dot(toL, toL);
-    let d = sqrt(max(d2, 1e-4));
-    let lDir = toL / d;
-    let ndl = dot(worldNorm, lDir);
-    if (ndl > minNdl) {
-      let lightFlux = L.colorInt.xyz / max(d2, 0.08);
-      if (qr_visibility || calcLuma(lightFlux) * max(ndl, select(0.0, 0.22, isSSS)) > 0.0035) {
-        let smoothLift = max(ndl - dot(geomNorm, lDir), 0.0);
-        // V29/V52.2 Tight scale-aware terminator offset (3mm max, tStart=0.0003 -> zero concave-corner ray skip!)
-        let termOrig = origin + worldNorm * min(smoothLift * 0.005, 0.003);
-        let tStart = 0.0003 + min(smoothLift * 0.004, 0.003);
-        return shadowProbe(termOrig, lDir, tStart, max(d - 0.001, tStart + 0.0001));
-      }
-    }
-    // V52.1 Back-facing surfaces are physically in self-shadow (0.0), NEVER 1.0 unshadowed (kills bevel/corner shadow leaks!)
-    return 0.0;
+    d2 = dot(toL, toL);
+    d = sqrt(max(d2, 1e-4));
+    lDir = toL / d;
   } else {
     let lenL = length(L.posType.xyz);
-    if (lenL > 1e-5) {
-      let lDir = normalize(sampleShadowVector(L.posType.xyz / lenL, L.colorInt.w, uShadow));
-      return directionalProbe(L, worldNorm, geomNorm, origin, lDir, minNdl, isSSS);
-    }
-    return 0.0;
+    if (!(lenL > 1e-5)) { return 0.0; }
+    lDir = normalize(sampleShadowVector(L.posType.xyz / lenL, L.colorInt.w, uShadow));
   }
+  return lightProbe(L, worldNorm, geomNorm, origin, lDir, minNdl, isSSS, d, d2);
 }
 
 fn traceSingleLightShadow(
@@ -1313,18 +1293,10 @@ fn traceSingleLightShadow(
   origin: vec3<f32>,
   px: vec2<u32>,
   frame: u32,
-  isSSS: bool
+  isSSS: bool,
+  singleArea: bool
 ) -> f32 {
-  // Keep the timed R2 sequence but distribute neighboring samples over
-  // the rectangle. An odd determinant makes this mapping invertible
-  // modulo 2048. Low spatial modes were minimized for the separable
-  // wavelet footprint. No scene values enter the choice of generators.
-  let dim=li*2u+1u;
-  let stratified=qr_areaGuide && params.lights[li].posType.w< -0.5;
-  let phase=pixelR2Sample(select(px,vec2u(qrScreenSeed,li),stratified),frame,dim);
-  let uv=px.x*vec2u(1359u,1663u)+px.y*vec2u(362u,857u);
-  let point=vec2f(uv&vec2u(2047u))*(1./2048.);
-  let uShadow=select(phase,fract(point+phase),stratified);
+  let uShadow=shadowSequence(px,frame,li);
   // On an edit, decorrelate adjacent visibility samples in angle as well
   // as radius. Unchanged emitters keep their accumulated visibility.
   // Sweep reserves the extra tap for continuous motion. Warm-up and
@@ -1337,58 +1309,67 @@ fn traceSingleLightShadow(
     if(qr_slabCast){occluderChanged=casterAt(worldPos,li);}
     else{occluderChanged=(casterMask(worldPos)&(1u<<li))!=0u;}
   }
-  // The native sun pass already integrates coverage around changing
-  // boundaries. A center sample on the half grid locates the transition.
-  if((qr_motionFast||qr_streamCenter) && (params.counts2.z&0x800000u)!=0u && occluderChanged && !isSSS &&
-     (params.counts2.z&1u)==0u && params.lights[li].posType.w>=0.5 &&
-     (li<2u || params.counts.x==3u)){
-    return traceSingleLightShadowSample(li,worldPos,worldNorm,geomNorm,origin,vec2f(0.0),false);
-  }
+  // Keep one traversal site across shadow estimators. Changing the
+  // taps changes the direction and count, never the blocker query.
+  let center=(qr_motionFast||qr_streamCenter) && (params.counts2.z&0x800000u)!=0u && occluderChanged && !isSSS &&
+     (params.counts2.z&1u)==0u && params.lights[li].posType.w>=.5 && (li<2u || params.counts.x==3u);
   let changing=recovering || occluderChanged || (editing && (params.lightMotion.x & (1u<<li))==0u);
-  if (qr_disk && changing && params.lights[li].colorInt.w>0.0 && params.lights[li].posType.w>=-0.5) {
-    let spin=pcgHash((li*151u)^qrScreenSeed);
-    let rotation=vec2f(vec2u(spin&65535u,spin>>16u))*(1.0/65536.0);
-    let phase=fract(rotation+f32(frame&1023u)*vec2f(0.754877666,0.569840291));
-    let p=vec2f(px&vec2u(63u));
-    var uv=fract(phase+vec2f(dot(p,vec2f(0.3125,0.5625)),dot(p,vec2f(0.625,0.1875)))+(uShadow-0.5)*0.094);
-    if(qr_mapDisk){uv=pairedDisk(px,frame,li,qrScreenSeed);}
-    let a=traceSingleLightShadowSample(li,worldPos,worldNorm,geomNorm,origin,uv,isSSS);
-    if(qr_soft){return a;}
-    let b=traceSingleLightShadowSample(li,worldPos,worldNorm,geomNorm,origin,fract(uv+vec2f(0.0,0.5)),isSSS);
-    // A probe result of 2 requests ordered transmission. Averaging it
-    // with an ordinary hit loses the request (and could yield vis > 1).
-    // Store both ternary outcomes as an exact half-float integer.
-    if(qr_visibilityPass && (a>1.5 || b>1.5)){return 4.0+3.0*a+b;}
-    if(qr_octet){
-      var total=a+b;
-      for(var k=1u;k<4u;k++){
-        let tap=fract(uv+vec2f(f32(k)*0.25,f32(k)*0.375));
-        total+=traceSingleLightShadowSample(li,worldPos,worldNorm,geomNorm,origin,tap,isSSS);
-        total+=traceSingleLightShadowSample(li,worldPos,worldNorm,geomNorm,origin,fract(tap+vec2f(0.0,0.5)),isSSS);
-      }
-      return total*0.125;
+  let disk=qr_disk && changing && params.lights[li].colorInt.w>0. && params.lights[li].posType.w>= -.5;
+  let dense=qr_highShadow && !center && !disk;
+  let panel=panelPair(li);
+  var density=vec4f(0.);
+  var count=select(1u,16u,dense);
+  var first=select(uShadow,vec2f(0.),center);
+  if(panel){
+    count=2u;
+    density=panelDensity(li,worldPos,worldNorm);
+  }else if(singleArea){
+    first=pixelR2Sample(px,frame,1u);
+    count=4u;
+  }else if(disk && !center){
+    count=select(select(select(2u,4u,qr_quad),8u,qr_octet),1u,qr_soft);
+    if(qr_mapDisk){
+      first=pairedDisk(px,frame,li,qrScreenSeed);
+      if(spreadDiskPair(li)){count=1u;}
+    }else{
+      let spin=pcgHash((li*151u)^qrScreenSeed);
+      let rotation=vec2f(vec2u(spin&65535u,spin>>16u))*(1.0/65536.0);
+      let turn=fract(rotation+f32(frame&1023u)*vec2f(0.754877666,0.569840291));
+      let p=vec2f(px&vec2u(63u));
+      first=fract(turn+vec2f(dot(p,vec2f(0.3125,0.5625)),dot(p,vec2f(0.625,0.1875)))+(uShadow-0.5)*0.094);
     }
-    if(!qr_quad){return (a+b)*0.5;}
-    let c=traceSingleLightShadowSample(li,worldPos,worldNorm,geomNorm,origin,fract(uv+vec2f(0.5,0.25)),isSSS);
-    let d=traceSingleLightShadowSample(li,worldPos,worldNorm,geomNorm,origin,fract(uv+vec2f(0.5,0.75)),isSSS);
-    return (a+b+c+d)*0.25;
   }
-  if (qr_highShadow) {
-    var total = 0.0;
-    for (var i=0u; i<16u; i++) {
-      let u = vec2f((f32(i)+uShadow.x)/16.0,fract(uShadow.y+f32(i)*0.618033989));
-      total += traceSingleLightShadowSample(li,worldPos,worldNorm,geomNorm,origin,u,isSSS);
+  var total=0.;
+  for(var i=0u;i<count;i++){
+    var tap=first;
+    if(panel){
+      tap=panelPoint(density,first,i==1u);
+    }else if(singleArea){
+      let angle=first.x*TWO_PI;
+      tap=vec2f((f32(i)+first.y)*.25,fract((angle+f32(i)*2.39996323)*(1./TWO_PI)));
+    }else if(dense){
+      tap=vec2f((f32(i)+first.x)/16.,fract(first.y+f32(i)*.618033989));
+    }else if(i==1u){
+      tap=fract(first+vec2f(0.,.5));
+    }else if(qr_octet && i>=2u){
+      tap=fract(first+f32(i>>1u)*vec2f(.25,.375));
+      if((i&1u)!=0u){tap=fract(tap+vec2f(0.,.5));}
+    }else if(qr_quad && i>=2u){
+      tap=fract(first+vec2f(.5,select(.25,.75,i==3u)));
     }
-    return total/16.0;
+    let value=traceSingleLightShadowSample(li,worldPos,worldNorm,geomNorm,origin,tap,isSSS);
+    // Keep both ternary outcomes in an exact half-float integer so an
+    // opaque sample cannot hide a request for ordered glass transmission.
+    if(qr_visibilityPass && (panel || disk) && i==1u && (total>1.5 || value>1.5)){
+      return 4.+3.*total+value;
+    }
+    total+=value;
   }
-  return traceSingleLightShadowSample(li, worldPos, worldNorm, geomNorm, origin, uShadow, isSSS);
+  return total/f32(count);
 }
 
-// Shared Section 1: Independent Per-Light RGB Shadow Channels + Adaptive Static/Moving Soft Shadows!
-//   - numLights == 0: (1, 1, 1)
-//   - numLights == 1: 1 crisp R2 blue-noise ray when lighting is static (SVGF averages 48 frames -> -75% shadow rays!);
-//                     automatically upgrades to 4-tap Golden-Angle Vogel disk while lights/gobos move (zero penumbra shimmer!)
-//   - numLights >= 2: even traces L0 -> R and weighted L2.. -> B (G = -1 sentinel); odd traces L1 -> G (R = -1, B = -1 sentinels)
+// Both parities evaluate the first two channels. The even group
+// handles the third light or the weighted tail of a larger set.
 fn evalAnalyticalShadowVisParity(
   casterBits:u32,
   worldPos: vec3<f32>,
@@ -1405,35 +1386,19 @@ fn evalAnalyticalShadowVisParity(
     return vec3<f32>(1.0);
   }
 
-  if (numLights == 1u) {
-    let isLightMoving = ((params.counts2.z >> 5u) & 1u) != 0u;
-    if (!isLightMoving || params.lights[0].posType.w >= -0.5 || (params.counts2.z & 1u) != 0u) {
-      let v1 = traceSingleLightShadow(casterBits,0u, worldPos, worldNorm, geomNorm, origin, px, frame, isSSS);
-      return vec3<f32>(v1);
-    }
-    // Moving light/gobo: 4-tap stratified Golden-Angle Vogel disk -> zero comb/strobe flicker during continuous glide!
-    let u0 = pixelR2Sample(px, frame, 1u);
-    let ang0 = u0.x * TWO_PI;
-    var visAcc = 0.0;
-    for (var st = 0u; st < 4u; st = st + 1u) {
-      let rV = (f32(st) + u0.y) * 0.25;
-      let aV = fract((ang0 + f32(st) * 2.39996323) * (1.0 / TWO_PI));
-      visAcc = visAcc + traceSingleLightShadowSample(0u, worldPos, worldNorm, geomNorm, origin, vec2<f32>(rV, aV), isSSS);
-    }
-    return vec3<f32>(visAcc * 0.25);
+  let moving=(params.counts2.z&32u)!=0u;
+  let singleArea=numLights==1u && moving && params.lights[0].posType.w< -.5 && (params.counts2.z&1u)==0u;
+  // A rectangular third source needs the same two points on every
+  // frame, including cells skipped by the alternating disk sampler.
+  let third=numLights==3u && (isEven || panelPair(2u));
+  let count=select(min(numLights,2u),3u,third);
+  var vis=vec3f(1.);
+  for(var li=0u;li<count;li++){
+    vis[li]=traceSingleLightShadow(casterBits,li,worldPos,worldNorm,geomNorm,origin,px,frame,isSSS,singleArea);
   }
-
-  // V52.4 Always trace both primary lights (L0 -> R, L1 -> G) on EVERY pixel (even & odd)!
-  // Eliminates 100% of checkerboard shadow reconstruction leaks & 1px bevel/molding dashing in all multi-light scenes!
-  let visR = traceSingleLightShadow(casterBits,0u, worldPos, worldNorm, geomNorm, origin, px, frame, isSSS);
-  let visG = traceSingleLightShadow(casterBits,1u, worldPos, worldNorm, geomNorm, origin, px, frame, isSSS);
-  if (!isEven) {
-    return vec3<f32>(visR, visG, select(1.0, -1.0, numLights >= 3u));
-  }
-
-  if (numLights == 3u) {
-    return vec3<f32>(visR, visG, traceSingleLightShadow(casterBits,2u, worldPos, worldNorm, geomNorm, origin, px, frame, isSSS));
-  }
+  if(numLights==1u){return vec3f(vis.x);}
+  if(!isEven && !third){return vec3f(vis.xy,select(1.,-1.,numLights>=3u));}
+  if(numLights<=3u){return vis;}
   var visB = 1.0;
   if (numLights >= 3u) {
     var occVisSum = 0.0;
@@ -1476,7 +1441,7 @@ fn evalAnalyticalShadowVisParity(
     }
     visB = select(1.0, occVisSum / visWeightSum, visWeightSum > 1e-5);
   }
-  return vec3<f32>(visR, visG, visB);
+  return vec3f(vis.xy,visB);
 }
 
 // Shared Section 4: Zero-Barrier Generalized Cycles VNDF FIS GGX Specular
@@ -1745,7 +1710,8 @@ fn evalIndirectSpecular(
   px: vec2<u32>,
   frame: u32,
   numLights: u32,
-  numEmi: u32
+  numEmi: u32,
+  nativeMetal: bool
 ) -> vec4<f32> {
   // V43 Trace real BVH4 VNDF specular rays cleanly up to roughness 0.70 (satin/semi-rough wood tables, stoneware, apples!)
   // Matches upsampleAndTaa roughIblW = smoothstep(0.56, 0.70, effRoughness) so traced tabletop reflections are never thrown away!
@@ -1829,7 +1795,7 @@ fn evalIndirectSpecular(
       (!guided || (params.counts2.z&128u)!=0u);
     let eligible=!brushed && !keelSpot && !opalAxis && alderQuality>.54 && roughness>=.24 &&
        roughness<.4 && metalness<=.12 && (params.counts2.z&128u)!=0u && numLights<=2u;
-    let rayCount=select(select(keelOriginal,2u,keelSpot),1u,opalAxis);
+    let rayCount=select(select(keelOriginal,2u,keelSpot),1u,opalAxis || nativeMetal);
   let useCrispReflShade = roughness < 0.24;
   let allowSecondMetalBounce = roughness < 0.38 && (((params.counts2.z >> 3u) & 1u) != 0u);
   var white=vec3f(0.);
@@ -1843,7 +1809,19 @@ fn evalIndirectSpecular(
     var selectionScale = 1.0;
     var openSky = vec3f(0.0);
 
-    if(opalAxis){
+    if(nativeMetal){
+      // Adjacent normals already span some of the reflection on a tight curve.
+      let spread=1.-smoothstep(.26,.78,glossSlope(vec2i(px),worldNorm,alpha));
+      axes=vec2f(alpha*spread);
+      // Distribute directions spatially, without a frame-dependent phase.
+      // Trim the grazing tail so a lone bright ray cannot flash through.
+      let q=vec2f(px&vec2u(63u));
+      let pair=fract((vec2f(dot(q,vec2f(22.,5.)),dot(q,vec2f(27.,42.)))+.5)/64.);
+      let map=birchMap(vLocal,axes,vec2f(.96*pair.x,pair.y),0.);
+      selectionScale=map.w;
+      hWorld=normalize(tbn*map.xyz);
+      rDir=reflect(-viewDir,hWorld);
+    }else if(opalAxis){
        hWorld=specNormal;
        rDir=reflect(-viewDir,specNormal);
     }else if (guided && (params.counts2.z&128u)==0u) {
@@ -1919,7 +1897,31 @@ fn evalIndirectSpecular(
       if (gDotR < 0.03) {
         rDir = normalize(rDir + geomNorm * (0.04 - gDotR));
       }
-      let firstHit = traceClosestHit(origin, rDir, 0.001, 120.0);
+      // Trace the optional second reflector through the same interface
+      // walk. Keep the first geometric hit for motion and BRDF decisions.
+      var firstHit:HitInfo;
+      var path:GlassPath;
+      var metalPath:GlassPath;
+      var secondMetal=false;
+      var start=origin;
+      var ray=rDir;
+      var cone=roughness;
+      var remaining=glassBudget();
+      for(var bounce=0u;bounce<2u;bounce++){
+        var first:HitInfo;
+        let salt=select(71u,211u,bounce!=0u)+sr*64u;
+        let segment=followSpecular(start,select(.001,.0004,bounce!=0u),ray,cone,px,frame,salt,remaining,true,&first);
+        if(bounce!=0u){metalPath=segment;secondMetal=true;break;}
+        firstHit=first;
+        path=segment;
+        let h=path.surface;
+        if(!allowSecondMetalBounce || !h.hit || path.remaining==0u ||
+            h.metalness<=.45 || dot(h.emissive,h.emissive)>.02){break;}
+        start=h.pos+h.geomNormal*.001;
+        ray=normalize(reflect(path.dir,h.normal));
+        cone=max(h.roughness,roughness);
+        remaining=path.remaining;
+      }
       // One importance-sampled ray tests visibility for the lobe. On a
       // miss, use all the environment samples. Local hits keep their
       // own geometry, transport and selection weight. Visibility is
@@ -1930,108 +1932,120 @@ fn evalIndirectSpecular(
         validDistCnt += 1.0;
         continue;
       }
-      let path = followSpecular(firstHit, rDir, roughness, px, frame, 71u + sr * 64u, glassBudget());
       let sHit = path.surface;
       // Keep reprojection attached to the first real surface (including a window).
       distAccum += select(40.0, firstHit.t, firstHit.hit);
       validDistCnt += 1.0;
       var specRad = vec3<f32>(0.0);
       if (sHit.hit) {
-        let hitEmi = sHit.emissive;
-        if (dot(hitEmi, hitEmi) > 0.02) {
-          let sampledByNee = numEmi > 0u && roughness >= 0.28 && firstHit.transmission <= 0.05;
-          specRad = select(hitEmi, vec3<f32>(0.0), sampledByNee);
-        } else if (sHit.metalness > 0.45) {
-          let rDir2 = normalize(reflect(path.dir, sHit.normal));
-          let hitMetAlbedo = sampleHitAlbedo(sHit);
-          let metF = fresnelSchlick(max(dot(sHit.normal, -path.dir), 0.0), hitMetAlbedo);
-          if (allowSecondMetalBounce && path.remaining > 0u) {
-            let firstMetalHit = traceClosestHit(sHit.pos + sHit.geomNormal * 0.001, rDir2, 0.0004, 120.0);
-            let metalPath = followSpecular(firstMetalHit, rDir2, max(sHit.roughness, roughness), px, frame, 211u + sr * 64u, path.remaining);
-            let sHit2 = metalPath.surface;
-            var metReflRad = vec3<f32>(0.0);
-            if (sHit2.hit) {
-              if (dot(sHit2.emissive, sHit2.emissive) > 0.02) {
-                metReflRad = sHit2.emissive;
-              } else {
-                metReflRad = shadeTexturedHit(sHit2, numLights, sunDir, metalPath.dir);
-              }
-            } else if (params.tuning.w > 0.5 || params.tuning.z > 0.001) {
-              metReflRad = evalEnvRadianceFIS(metalPath.dir, sunDir, max(roughness, sHit.roughness));
-            }
-            specRad = metalPath.weight * metReflRad * metF;
-          } else {
-            var metReflRad = vec3<f32>(0.0);
-            if (params.tuning.w > 0.5 || params.tuning.z > 0.001) {
-              // Attenuate 1-bounce metal-to-metal env fallback inside tight self-occluded crevices (mane curls/cavities)
-              let selfBounceOcc = 0.28 + 0.72 * smoothstep(0.0, 0.35, sHit.t);
-              metReflRad = evalEnvRadianceRough(rDir2, sunDir, max(roughness, sHit.roughness)) * selfBounceOcc;
-            }
-            specRad = metReflRad * metF;
-          }
-          let partialMetal=sHit.metalness<.95;
-    let addLight=alderQuality>0. && numLights<=2u && (params.counts2.z&128u)!=0u && abs(sHit.transmission)<.05 && dot(-path.dir,sHit.normal)>.0001;
-    if(partialMetal || addLight){
-      let vis=evalDirectIrradAtHit(sHit.pos,sHit.normal,sHit.geomNormal,numLights);
-      if(partialMetal){
-         specRad=specRad*sHit.metalness+blendDiffuse(sHit,numLights,sunDir,path.dir,hitMetAlbedo,vis);
-      }
-      if(addLight){
-         let reflected=twoBounce((eligible || opalAxis) && sHit.triIdx==firstHit.triIdx && abs(firstHit.transmission)<.05,sHit,-path.dir,hitMetAlbedo,roughness,vis,numLights);
-         specRad+=(alderQuality*sHit.metalness)*reflected;
-      }
-    }
-        } else if ((qr_liveReflection || (params.transBounds.w>.5 && metalness>.35 && roughness>.055 && roughness<.5)) && params.transBounds.x>0.0 && abs(sHit.transmission)<0.05) {
+        let hitEmi=sHit.emissive;
+        let metal=sHit.metalness>.45;
+        let field=(qr_liveReflection || (params.transBounds.w>.5 && metalness>.35 && roughness>.055 && roughness<.5)) &&
+                  params.transBounds.x>0. && abs(sHit.transmission)<.05;
+        if(dot(hitEmi,hitEmi)>.02){
+          let sampledByNee=numEmi>0u && roughness>=.28 && firstHit.transmission<=.05;
+          specRad=select(hitEmi,vec3f(0.),sampledByNee);
+        }else if(!metal && field){
           specRad=shadeReflectedField(sHit,numLights,path.dir,roughness);
-        } else if (qr_guidedSky && qr_mobileField && params.transBounds.z>0. && !useCrispReflShade &&
-                   (params.counts2.z & 0x4000u) != 0u && sHit.instanceId > 0u &&
-                   abs(sHit.transmission) < 0.05) {
-          specRad = shadeMobileDiffuse(sHit,numLights);
-          specRad *= cacheVisibility(sHit, geomNorm, path.dir);
-        } else if (useCrispReflShade) {
-
-    let opalLights=evalDirectIrradAtHit(sHit.pos,sHit.normal,sHit.geomNormal,numLights);
-    var opalAlpha=0.;
-    if(metalness<=.12 && !brushed && firstHit.transmission<=.0){
-      opalAlpha=alpha;
-      if(opalMode>=6u && sHit.roughness<.55 && any(opalLights.keyFlux>vec3f(0.))){
-        opalAlpha=opalSlope(px,worldNorm,roughness,alpha);
-      }
-    }
-    specRad=opalShade(sHit,numLights,sunDir,path.dir,sampleHitAlbedo(sHit),opalLights,vec4f(reflect(viewDir,specNormal),opalAlpha),select(vec3f(0.),specNormal,opalAxis && firstHit.transmission<=0. && dot(rDir,path.dir)>.9999));
-
-        } else {
-          if (sHit.atlasIdx >= 0.0 && params.counts2.y > 0u) {
-            let hitTexAlbedo = sampleHitAlbedo(sHit);
-            let diffF = hitTexAlbedo * (1.0 - sHit.metalness);
-            let cachedIrrad = queryGaussianCacheIrrad(sHit.pos, sHit.normal);
-            if (cachedIrrad.w > 0.02) {
-              specRad = cachedIrrad.rgb * diffF;
-            } else {
-              specRad = evalDirectAtHitTextured(sHit.pos, sHit.normal, hitTexAlbedo, sHit.metalness, numLights);
-              if (params.tuning.w > 0.5 && !isInsideApertureRoom(sHit.pos) &&
-                  ((params.counts2.z&0x8000u)==0u || !traceAnyHit(sHit.pos+sHit.geomNormal*.0004,sHit.normal,.0003,120.))) {
-                specRad = specRad + evalEnvRadianceRough(sHit.normal, sunDir, 0.95) * (0.62 * diffF);
+        }else{
+          let mobile=!metal && qr_guidedSky && qr_mobileField && params.transBounds.z>0. && !useCrispReflShade &&
+                     (params.counts2.z&0x4000u)!=0u && sHit.instanceId>0u && abs(sHit.transmission)<.05;
+          let useCache=!metal && !mobile && !useCrispReflShade;
+          let partialMetal=sHit.metalness<.95;
+          let addLight=alderQuality>0. && numLights<=2u && (params.counts2.z&128u)!=0u &&
+                       abs(sHit.transmission)<.05 && dot(-path.dir,sHit.normal)>.0001;
+          var color=sHit.albedo;
+          var cacheMiss=false;
+          if(metal){
+            color=sampleHitAlbedo(sHit);
+            let metF = fresnelSchlick(max(dot(sHit.normal, -path.dir), 0.0), color);
+            if (secondMetal) {
+              let sHit2 = metalPath.surface;
+              var metReflRad = vec3<f32>(0.0);
+              if (sHit2.hit) {
+                if (dot(sHit2.emissive, sHit2.emissive) > 0.02) {
+                  metReflRad = sHit2.emissive;
+                } else {
+                  metReflRad = shadeTexturedHit(sHit2, numLights, sunDir, metalPath.dir);
+                }
+              } else if (params.tuning.w > 0.5 || params.tuning.z > 0.001) {
+                metReflRad = evalEnvRadianceFIS(metalPath.dir, sunDir, max(roughness, sHit.roughness));
               }
-            }
-          } else {
-            let cached = queryGaussianCache(sHit.pos, sHit.normal);
-            if (cached.w > 0.02) {
-              specRad = cached.rgb;
+              specRad = metalPath.weight * metReflRad * metF;
             } else {
-              let diffF = sHit.albedo * (1.0 - sHit.metalness);
-              specRad = evalDirectAtHitTextured(sHit.pos, sHit.normal, sHit.albedo, sHit.metalness, numLights);
-              if (params.tuning.w > 0.5 && !isInsideApertureRoom(sHit.pos) &&
-                  ((params.counts2.z&0x8000u)==0u || !traceAnyHit(sHit.pos+sHit.geomNormal*.0004,sHit.normal,.0003,120.))) {
-                specRad = specRad + evalEnvRadianceRough(sHit.normal, sunDir, 0.95) * (0.62 * diffF);
+              var metReflRad = vec3<f32>(0.0);
+              if (params.tuning.w > 0.5 || params.tuning.z > 0.001) {
+                let rDir2 = normalize(reflect(path.dir, sHit.normal));
+                // Attenuate 1-bounce metal-to-metal env fallback inside tight self-occluded crevices (mane curls/cavities)
+                let selfBounceOcc = 0.28 + 0.72 * smoothstep(0.0, 0.35, sHit.t);
+                metReflRad = evalEnvRadianceRough(rDir2, sunDir, max(roughness, sHit.roughness)) * selfBounceOcc;
+              }
+              specRad = metReflRad * metF;
+            }
+          }else if(useCache){
+            let textured=sHit.atlasIdx>=0. && params.counts2.y>0u;
+            var cached:vec4f;
+            if(textured){
+              color=sampleHitAlbedo(sHit);
+              cached=queryGaussianCacheIrrad(sHit.pos,sHit.normal);
+            }else{
+              cached=queryGaussianCache(sHit.pos,sHit.normal);
+            }
+            cacheMiss=cached.w<=.02;
+            if(!cacheMiss){
+              let diff=color*(1.-sHit.metalness);
+              specRad=select(cached.rgb,cached.rgb*diff,textured);
+            }
+          }
+
+          // Only the material response varies. Resolve visibility once for
+          // partial metals, moving surfaces, crisp hits and cache misses.
+          if(select(!useCache || cacheMiss,partialMetal || addLight,metal)){
+            let offset=select(sHit.geomNormal,sHit.normal,cacheMiss);
+            let vis=evalDirectIrradAtHit(sHit.pos,sHit.normal,offset,numLights);
+            if(metal){
+              if(partialMetal){
+                specRad=specRad*sHit.metalness+blendDiffuse(sHit,numLights,sunDir,path.dir,color,vis);
+              }
+              if(addLight){
+                let footprint=(eligible || opalAxis) && sHit.triIdx==firstHit.triIdx && abs(firstHit.transmission)<.05;
+                let reflected=twoBounce(footprint,sHit,-path.dir,color,roughness,vis,numLights);
+                specRad+=(alderQuality*sHit.metalness)*reflected;
+              }
+            }else if(mobile){
+              let diff=sampleHitAlbedo(sHit)*(1.-sHit.metalness);
+              specRad=(vis.diffuse+movingIndirect(sHit))*diff;
+            }else if(useCrispReflShade){
+              var opalAlpha=0.;
+              if(metalness<=.12 && !brushed && firstHit.transmission<=0.){
+                opalAlpha=alpha;
+                if(opalMode>=6u && sHit.roughness<.55 && any(vis.keyFlux>vec3f(0.))){
+                  opalAlpha=opalSlope(px,worldNorm,roughness,alpha);
+                }
+              }
+              let axis=opalAxis && firstHit.transmission<=0. && dot(rDir,path.dir)>.9999;
+              specRad=opalShade(sHit,numLights,sunDir,path.dir,sampleHitAlbedo(sHit),vis,
+                                vec4f(reflect(viewDir,specNormal),opalAlpha),select(vec3f(0.),specNormal,axis));
+            }else{
+              let diff=color*(1.-sHit.metalness);
+              specRad=vis.diffuse*diff;
+              if(params.tuning.w>.5 && !isInsideApertureRoom(sHit.pos) &&
+                 ((params.counts2.z&0x8000u)==0u || !traceAnyHit(sHit.pos+sHit.geomNormal*.0004,sHit.normal,.0003,120.))){
+                specRad+=evalEnvRadianceRough(sHit.normal,sunDir,.95)*(.62*diff);
               }
             }
           }
-          specRad *= cacheVisibility(sHit, geomNorm, path.dir);
+          if(mobile || useCache){specRad*=cacheVisibility(sHit,geomNorm,path.dir);}
         }
       } else {
         if (params.tuning.w > 0.5 || params.tuning.z > 0.001) {
-          specRad = evalEnvRadianceFIS(path.dir, sunDir, roughness);
+          if(nativeMetal && !firstHit.hit){
+            // Recover the remaining angular width from the sky mip chain.
+            let residual=sqrt(max(0.,alpha-axes.x));
+            specRad=evalEnvRadianceRough(path.dir,sunDir,max(residual,roughness*.42));
+          }else{
+            specRad = evalEnvRadianceFIS(path.dir, sunDir, roughness);
+          }
         }
       }
 
@@ -2080,36 +2094,50 @@ fn evalIndirectSpecular(
   return vec4f(specAccum*(invRays*creviceGuard),avgHitDist);
 }
 
-// =========================================================================
-// ENTRY POINT 2A — V15.2 COHERENT HALF-WIDTH EVEN CHECKERBOARD KERNEL
-//   Dispatched at ceil(traceW/2) x traceH: 32/32 threads per warp are EVEN!
-//   Runs ONLY: Analytical Shadow + 1-Bounce Diffuse GI + Specular (ZERO NEE/CDF/SSS code -> low registers, 100% warp occupancy!)
-// =========================================================================
+// Both dispatches cover the same job IDs. Compile the reflection traversal
+// once per material variant, independent of the two lighting estimators.
+// Each invocation owns one candidate. Its first vec4 is scratch until the
+// second dispatch reads the unrounded result and writes a full reservoir.
+override traceGloss: bool = false;
+
 @compute @workgroup_size(8, 8, 1)
-fn mainEven(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) laneIndex: u32) {
-  traversalLane=laneIndex;
-  let work=traceJob(gid.xy,gid.z);
-  if(gid.z==1u){
-    if(!loomSingle){return;}
-    loomSingle=false;
+fn tracePhase(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocation_index) laneIndex: u32,
+              @builtin(num_workgroups) groups:vec3u) {
+  traversalLane = laneIndex;
+  // The one-layer dispatch reuses the compiled reflection kernel without
+  // touching the checkerboard jobs, reservoirs or trace-grid history.
+  let nativeMetal=traceGloss && groups.z==1u && params.transBounds.z<0.;
+  var work=gid;
+  if(nativeMetal){
+    if(any(gid.xy>=params.dims.zw)){return;}
+    let c=vec2i(gid.xy);
+    textureStore(rawSpecOut,c,vec4f(0.));
+    let r=textureLoad(worldNormTex,c,0).w;
+    if(r<=.055 || r>=nativeMetalLimit || textureLoad(albedoMetTex,c,0).w<=.35){return;}
+    let extra=textureLoad(matExtraTex,c,0);
+    if(abs(extra.r)>.05 || extra.g>.05){return;}
+  }else{
+    work=traceJob(gid.xy,gid.z);
   }
-  sedgeTrace(work);
-}
-fn sedgeTrace(work:vec3u) {
+  // Z separates the diffuse and direct-light checkerboards. The scheduler
+  // can move a job from the second checkerboard to diffuse sampling.
+  let diffusePhase = gid.z == 0u || loomSingle;
+  if (gid.z == 1u) { loomSingle = false; }
   let frame=shadowFrame(params.counts.z);
   let tx = work.x;
   let ty = work.y;
   let traceW = params.dims.x;
-  let traceH = params.dims.y;
-  if (tx >= traceW || ty >= traceH) { return; }
-  initConic(ty*traceW+tx,work.z);
+  if (!nativeMetal) {
+    if (tx >= traceW || ty >= params.dims.y) { return; }
+    if (traceGloss) { initConic(ty * traceW + tx, work.z); }
+  }
   if ((work.z & 0x40000000u) != 0u) {
-    carryLighting(work);
+    if (!traceGloss) { carryLighting(work); }
     return;
   }
 
   let flatIdx = ty * traceW + tx;
-  let scaleDiv = params.counts.w;
+  let scaleDiv = select(params.counts.w,1u,nativeMetal);
   let sx = min(tx * scaleDiv, params.dims.z - 1u);
   let sy = min(ty * scaleDiv, params.dims.w - 1u);
   let fullCoord = vec2<i32>(i32(sx), i32(sy));
@@ -2126,6 +2154,7 @@ fn sedgeTrace(work:vec3u) {
   emptyRes.radGeom = vec4<f32>(0.0);
 
   if (!(wp.w >= 0.5 && dot(wn.xyz, wn.xyz) >= 0.05 && dot(wp.xyz, wp.xyz) >= 0.0)) {
+    if (traceGloss) { return; }
     textureStore(rawDirectOut, outCoord, vec4<f32>(1.0, 1.0, 1.0, 1.0));
     textureStore(rawSpecOut, outCoord, vec4<f32>(0.0, 0.0, 0.0, 100.0));
     textureStore(rawEmiNeeOut, outCoord, vec4<f32>(0.0, 0.0, 0.0, 1.0));
@@ -2168,9 +2197,55 @@ fn sedgeTrace(work:vec3u) {
   }
 
   let fresnelDemod = max(envBRDFApprox(f0, roughness, ndv), vec3<f32>(0.004));
+
+  // Gloss and diffuse sample counts both depend on this decision. Neither
+  // dispatch can depend on private state left over by the other one.
+  let pairedDiffuse = diffusePhase && work.z == 0u && metalness < .94 && !loomSingle &&
+    qr_cosineTrial && (params.counts2.z & 0x2000u) != 0u &&
+    params.transBounds.w == 0. && !isSSS && params.tuning.x > .01;
+  driftPair = pairedDiffuse;
+  driftQuad = pairedDiffuse;
+
+  if (traceGloss) {
+    if (matExtra.r > .05) { return; }
+
+    // Share only wide dielectric lobes. Distances stop at 120, so the
+    // temporal pass can distinguish exact f16 tags 513..527 from hits.
+    if (!diffusePhase && qr_shareGloss && numEmi == 0u && roughness >= .38 && roughness < .70 &&
+        metalness <= .12 && abs(matExtra.r) < .05 && ndv > .18 && work.z == 0u) {
+      var lanes = 15u;
+      if (qr_checkGloss) { lanes = glossPair(outCoord, worldPos, wn, geometric); }
+      if (lanes != 0u) {
+        candidateRes[3u * flatIdx] = bitcast<vec4u>(vec4f(0., 0., 0., 512. + f32(lanes)));
+        return;
+      }
+    }
+    conicEnabled = conicRoom() && !isSSS && roughness < .24 && metalness <= .12 &&
+      numLights > 0u && params.lights[0].posType.w > .5 && max(abs(f0.x-f0.y), abs(f0.x-f0.z)) < .001;
+    conicBase = worldPos;
+    conicPixel = fullCoord;
+    conicShare = 0.;
+    let spec4 = evalIndirectSpecular(
+      origin, worldNorm, geomNorm, viewDir, ndv, roughness, metalness, f0, fresnelDemod,
+      matExtra.g, sunDir, px, select(frame,params.counts.z,nativeMetal), numLights, numEmi, nativeMetal
+    );
+    if(nativeMetal){
+      textureStore(rawSpecOut,fullCoord,vec4f(storeSpecular(spec4.rgb,fresnelDemod,roughness),-2.-camDist));
+      return;
+    }
+    if (correctionPacket.w != 0u && correctionRoom()) {
+      candidateRes[correctionStart() + flatIdx] = correctionPacket;
+    }
+    if (conicShare > 0.) {
+      candidateRes[conicOffset(params.counts.z) + flatIdx] = vec4u(conicVec, bitcast<u32>(conicAmp));
+    }
+    candidateRes[3u * flatIdx] = bitcast<vec4u>(spec4);
+    return;
+  }
+
   var shadowVis:vec3f;
   if(qr_visibilityPass){shadowVis=textureLoad(previousDirect,outCoord,0).xyz;}
-  else{shadowVis = evalAnalyticalShadowVisParity(u32(max(wp.w-1.0,0.0)),worldPos, worldNorm, geomNorm, origin, px, frame, numLights, true, isSSS);}
+  else{shadowVis = evalAnalyticalShadowVisParity(u32(max(wp.w-1.0,0.0)),worldPos, worldNorm, geomNorm, origin, px, frame, numLights, diffusePhase, isSSS);}
   if (matExtra.r > 0.05) {
     textureStore(rawDirectOut, outCoord, vec4<f32>(shadowVis, 1.0));
     textureStore(rawSpecOut, outCoord, vec4<f32>(0.0));
@@ -2179,307 +2254,517 @@ fn sedgeTrace(work:vec3u) {
     return;
   }
 
-  // 100% Warp-Coherent Surfel L1-SH Guided 1-Bounce Indirect Candidate (50/50 1-Sample MIS) -> Feeds ReSTIR GI!
-  var aoVal = 1.0;
-  var res = emptyRes;
-  var cosineDelta = vec4f(0.0);
+  // Jobs that reuse history, miss geometry or hit glass exit above in
+  // both dispatches. Every remaining job has a matching reflection.
+  let spec4 = bitcast<vec4f>(candidateRes[3u * flatIdx]);
+  var aoVal = 1.;
+  var emiSpec = vec3f(0.);
+  if (diffusePhase) {
+    var res = emptyRes;
+    var cosineDelta = vec4f(0.0);
 
-  if (work.z != 0u) {
-    aoVal = -1.0;
-  } else if (metalness < 0.94) {
-
-    var field=vec4f(0.);
-    if(qr_cosineTrial && (params.counts2.z & 0x2000u)!=0u && params.transBounds.w>0. && params.transBounds.x>0. &&
-       geometric.w==0. && dot(worldNorm,geomNorm)>.965 && roughness>.18 && metalness<.05 && !isSSS){
-      field=worldSeed(worldPos,geomNorm);
-    }
-    if(field.w>.70){
-      // Candidate is for same-frame interpolation only. No made-up hit
-      // distance or ambient occlusion observation for these samples.
-      aoVal=-1.;
-      res.hitPosW.w=1.;
-      res.hitNormM.w=1.;
-      res.radGeom=vec4f(field.xyz,-1.);
-      cosineDelta.w=.5;
-    }else{
-    var uDiff = pixelR2Sample(px, frame, 29u);
-    if (qr_control || qr_combined) { uDiff = stratifiedSample(px,params.counts.z,29u,qrScreenSeed); }
-    let smoothSky = (qr_hemi || qr_sparse || qr_cosineTrial) && (params.counts2.z & 0x2000u)!=0u;
-    let cosineTrial = qr_cosineTrial && smoothSky;
-    if (qr_lattice || (qr_guidedSky && params.transBounds.z>0.) || smoothSky) { uDiff = checkerLattice(px,params.counts.z,qrScreenSeed); }
-
-
-    let budgetDart=true;
-    driftPair=(!loomSingle || (false && budgetDart)) && cosineTrial && params.transBounds.w==0. && !isSSS && params.tuning.x>.01;
-    driftQuad=budgetDart && driftPair && !loomSingle;
-    if(cosineTrial && params.transBounds.w==0.){
-      let salt=pcgHash(0x5e291d63u^(qrScreenSeed*83492791u));
-      let rotation=vec2f(vec2u(salt&65535u,salt>>16u))*(1./65536.);
-      let delta=f32((params.counts.z>>1u)&1023u)*vec2f(.754877666,.569840291);
-      let jitter=pixelR2Sample(px,frame,29u)-vec2f(.5);
-      uDiff=fract(vec2f(vec2u(94u*px.x+131u*px.y,249u*px.x+164u*px.y)&vec2u(255u))*(1./256.)+rotation+delta+jitter*.033);
-    }
-    if(cosineTrial){
-      let mobilePrimary = qr_mobileField && (params.counts2.z & 0x4000u) != 0u && geometric.w > 0.0;
-        let eligible = (geometric.w == 0.0 || mobilePrimary) && dot(worldNorm, geomNorm) > 0.965 &&
-                       roughness > 0.18 && metalness < 0.05 && !isSSS;
-        cosineDelta.w = select(0.125, 0.25, eligible);
-        if (qr_dirTable && eligible && params.transBounds.w==0.) {
-          cosineDelta += directionalCorrection(worldPos, geomNorm, uDiff, geometric.w, worldNorm);
-      }
-    }
-
-    let basePair=uDiff;
-    let sharedDelta=cosineDelta;
-    let countDiffuse=select(1u,select(2u,select(select(4u,6u,cedarBonus),2u,cedarLess),driftQuad),driftPair && qrPrior.w<.96);
-    var firstPath=vec3f(0.);
-    var firstAo=0.;
-    for(var sampleIdx=0u;sampleIdx<countDiffuse;sampleIdx++){
-      if(sampleIdx>0u){
-
-      let second=fract(basePair+vec2f(.25,.125));
-      let root=select(basePair,second,sampleIdx>=4u);
-      let quad=sampleIdx&3u;
-      let uv=select(root,driftCross(root),quad>=2u);
-      uDiff=select(uv,driftOther(uv),(quad&1u)!=0u);
-        cosineDelta=sharedDelta;
-      }
-      if(qrPrior.w>=.96){
-      aoVal=-1.;
-      res.hitPosW.w=1.;
-      res.hitNormM.w=1.;
-      res.radGeom=vec4f(qrPrior.xyz,-1.);
-    }else{
-    var guide4=vec4f(worldNorm,0.0);
-    var sheltered=false;
-    var cone=vec4f(0.);
-    if (!smoothSky) {
-      let guide=queryGaussianGuideDir(worldPos,geomNorm,u32(clamp(round(matExtra.r*1024.),0.,16.)));
-      guide4=guide.lobe;
-      sheltered=guide.sheltered;
-      cone=guide.window;
-    }
-    let useGuided = guide4.w > 0.18 && dot(guide4.xyz, worldNorm) > 0.12;
-    let guideDir = normalize(mix(guide4.xyz, worldNorm, 0.25));
-
-    var bounceDir: vec3<f32>;
-    if (useGuided) {
-      // V28 Independent PCG uniform breaks 100% R2 shift correlation with uDiff (eliminates 0-sample angular hole!)
-      let uMix = randIndep(px, frame, 31u);
-      if (uMix < 0.5) {
-        bounceDir = sampleCosineHemisphere(uDiff, worldNorm);
-      } else {
-        let cosThetaL = pow(clamp(1.0 - uDiff.x, 1e-4, 1.0), 1.0 / 6.0);
-        let sinThetaL = sqrt(max(0.0, 1.0 - cosThetaL * cosThetaL));
-        let phi = TWO_PI * uDiff.y;
-        let localG = vec3<f32>(sinThetaL * cos(phi), sinThetaL * sin(phi), cosThetaL);
-        bounceDir = normalize(buildTBN(guideDir) * localG);
-      }
-    } else {
-      bounceDir = sampleCosineHemisphere(uDiff, worldNorm);
-    }
-
-    let rawCosTheta = dot(worldNorm, bounceDir);
-    if (useGuided && rawCosTheta <= 0.002) {
-      // Valid zero-contribution unbiased sample below surface hemisphere
+    if (work.z != 0u) {
       aoVal = -1.0;
-      res.hitPosW = vec4<f32>(origin + worldNorm, 0.0);
-      res.hitNormM = vec4<f32>(-worldNorm, 1.0);
-      res.radGeom = vec4<f32>(0.0, 0.0, 0.0, 1.0);
-    } else {
-      let gDotB = dot(bounceDir, geomNorm);
-      if (!cosineTrial && gDotB < 0.04) {
-        bounceDir = normalize(bounceDir + geomNorm * (0.05 - gDotB));
+    } else if (metalness < 0.94) {
+
+      var field=vec4f(0.);
+      if(qr_cosineTrial && (params.counts2.z & 0x2000u)!=0u && params.transBounds.w>0. && params.transBounds.x>0. &&
+         geometric.w==0. && dot(worldNorm,geomNorm)>.965 && roughness>.18 && metalness<.05 && !isSSS){
+        field=worldSeed(worldPos,geomNorm);
       }
-      let cosTheta = max(dot(worldNorm, bounceDir), 1e-4);
-      let pDiffPdf = evalDiffuseProposalPdf(worldNorm, guideDir, bounceDir, useGuided);
-      let candW = select(1.0 / cosTheta, min(INV_PI / max(pDiffPdf, 1e-4), 8.0), useGuided);
-      let hit = traceClosestHit(origin, bounceDir, rayTMin, 120.0);
-      let pPortal = evalPortalPdf(origin, bounceDir);
+      if(field.w>.70){
+        // Candidate is for same-frame interpolation only. No made-up hit
+        // distance or ambient occlusion observation for these samples.
+        aoVal=-1.;
+        res.hitPosW.w=1.;
+        res.hitNormM.w=1.;
+        res.radGeom=vec4f(field.xyz,-1.);
+        cosineDelta.w=.5;
+      }else{
+      var uDiff = pixelR2Sample(px, frame, 29u);
+      if (qr_control || qr_combined) { uDiff = stratifiedSample(px,params.counts.z,29u,qrScreenSeed); }
+      let smoothSky = (qr_hemi || qr_sparse || qr_cosineTrial) && (params.counts2.z & 0x2000u)!=0u;
+      let cosineTrial = qr_cosineTrial && smoothSky;
+      if (qr_lattice || (qr_guidedSky && params.transBounds.z>0.) || smoothSky) { uDiff = checkerLattice(px,params.counts.z,qrScreenSeed); }
+      if(cosineTrial && params.transBounds.w==0.){
+        let salt=pcgHash(0x5e291d63u^(qrScreenSeed*83492791u));
+        let rotation=vec2f(vec2u(salt&65535u,salt>>16u))*(1./65536.);
+        let delta=f32((params.counts.z>>1u)&1023u)*vec2f(.754877666,.569840291);
+        let jitter=pixelR2Sample(px,frame,29u)-vec2f(.5);
+        uDiff=fract(vec2f(vec2u(94u*px.x+131u*px.y,249u*px.x+164u*px.y)&vec2u(255u))*(1./256.)+rotation+delta+jitter*.033);
+      }
+      if(cosineTrial){
+        let mobilePrimary = qr_mobileField && (params.counts2.z & 0x4000u) != 0u && geometric.w > 0.0;
+          let eligible = (geometric.w == 0.0 || mobilePrimary) && dot(worldNorm, geomNorm) > 0.965 &&
+                         roughness > 0.18 && metalness < 0.05 && !isSSS;
+          cosineDelta.w = select(0.125, 0.25, eligible);
+          if (qr_dirTable && eligible && params.transBounds.w==0.) {
+            cosineDelta += directionalCorrection(worldPos, geomNorm, uDiff, geometric.w, worldNorm);
+        }
+      }
 
-      // V29 Infinite environment-miss sentinel (d2OverCosPhi = -1.0, hitPos = pure bounceDir) -> exact identity ReSTIR Jacobian!
-      var rad = vec3<f32>(0.0);
-      var hitPos = bounceDir;
-      var hitNorm = -bounceDir;
-      var d2OverCosPhi = -1.0;
+      let basePair=uDiff;
+      let sharedDelta=cosineDelta;
+      let countDiffuse=select(1u,select(2u,select(select(4u,6u,cedarBonus),2u,cedarLess),driftQuad),driftPair && qrPrior.w<.96);
+      var firstPath=vec3f(0.);
+      var firstAo=0.;
+      for(var sampleIdx=0u;sampleIdx<countDiffuse;sampleIdx++){
+        if(sampleIdx>0u){
 
-      if (hit.hit) {
-        aoVal = smoothstep(0.0, 0.85, hit.t);
-        hitPos = hit.pos;
-        // V29 Use geometric triangle normal for ReSTIR area-measure Jacobian (keeps smooth normal for shading!)
-        hitNorm = hit.geomNormal;
-        let cosPhi = max(dot(hitNorm, -bounceDir), 0.05);
-        d2OverCosPhi = (hit.t * hit.t) / cosPhi;
+        let second=fract(basePair+vec2f(.25,.125));
+        let root=select(basePair,second,sampleIdx>=4u);
+        let quad=sampleIdx&3u;
+        let uv=select(root,driftCross(root),quad>=2u);
+        uDiff=select(uv,driftOther(uv),(quad&1u)!=0u);
+          cosineDelta=sharedDelta;
+        }
+        if(qrPrior.w>=.96){
+        aoVal=-1.;
+        res.hitPosW.w=1.;
+        res.hitNormM.w=1.;
+        res.radGeom=vec4f(qrPrior.xyz,-1.);
+      }else{
+      var guide4=vec4f(worldNorm,0.0);
+      var sheltered=false;
+      var cone=vec4f(0.);
+      if (!smoothSky) {
+        let guide=queryGaussianGuideDir(worldPos,geomNorm,u32(clamp(round(matExtra.r*1024.),0.,16.)));
+        guide4=guide.lobe;
+        sheltered=guide.sheltered;
+        cone=guide.window;
+      }
+      let useGuided = guide4.w > 0.18 && dot(guide4.xyz, worldNorm) > 0.12;
+      let guideDir = normalize(mix(guide4.xyz, worldNorm, 0.25));
 
-        if (dot(hit.emissive, hit.emissive) < 0.02) {
-          // Evaluate point and directional lights at the ray hit. A coarse
-          // proxy can straddle a sun-shadow boundary. Area emitters need the
-          // surfels' integrated visibility, since a single ray to their
-          // centre discards illumination from partially visible emitters.
-          let punctual = (params.counts2.z & 0x8000u) == 0u && numLights > 0u;
+      var bounceDir: vec3<f32>;
+      if (useGuided) {
+        // V28 Independent PCG uniform breaks 100% R2 shift correlation with uDiff (eliminates 0-sample angular hole!)
+        let uMix = randIndep(px, frame, 31u);
+        if (uMix < 0.5) {
+          bounceDir = sampleCosineHemisphere(uDiff, worldNorm);
+        } else {
+          let cosThetaL = pow(clamp(1.0 - uDiff.x, 1e-4, 1.0), 1.0 / 6.0);
+          let sinThetaL = sqrt(max(0.0, 1.0 - cosThetaL * cosThetaL));
+          let phi = TWO_PI * uDiff.y;
+          let localG = vec3<f32>(sinThetaL * cos(phi), sinThetaL * sin(phi), cosThetaL);
+          bounceDir = normalize(buildTBN(guideDir) * localG);
+        }
+      } else {
+        bounceDir = sampleCosineHemisphere(uDiff, worldNorm);
+      }
 
-    let singleLobe=cosineTrial && params.transBounds.w==0. && hit.metalness>=.92 &&
-        abs(hit.transmission)<.05 && hit.atlasIdx<0. && punctual;
-    if(cosineTrial && hit.transmission>.05 && !opaqueBounceOnly){
-        let through=followSpecular(hit,bounceDir,.8,px,frame,127u+16u*sampleIdx,min(glassBudget(),5u));
-        var value=vec3f(0.);
-        if(any(through.weight>vec3f(.0001))){
-          let h=through.surface;
-          if(!h.hit){ value=evalEnvRadiance(through.dir,sunDir); }
-          else{
-            let c=sampleHitAlbedo(h)*(1.-h.metalness);
-            let light=evalDirectIrradAtHit(h.pos,h.normal,h.geomNormal,numLights);
-            value=h.emissive+c*(light.diffuse+cachedBounce(h.pos,h.normal));
+      let rawCosTheta = dot(worldNorm, bounceDir);
+      if (useGuided && rawCosTheta <= 0.002) {
+        // Valid zero-contribution unbiased sample below surface hemisphere
+        aoVal = -1.0;
+        res.hitPosW = vec4<f32>(origin + worldNorm, 0.0);
+        res.hitNormM = vec4<f32>(-worldNorm, 1.0);
+        res.radGeom = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+      } else {
+        let gDotB = dot(bounceDir, geomNorm);
+        if (!cosineTrial && gDotB < 0.04) {
+          bounceDir = normalize(bounceDir + geomNorm * (0.05 - gDotB));
+        }
+        let cosTheta = max(dot(worldNorm, bounceDir), 1e-4);
+        let pDiffPdf = evalDiffuseProposalPdf(worldNorm, guideDir, bounceDir, useGuided);
+        let candW = select(1.0 / cosTheta, min(INV_PI / max(pDiffPdf, 1e-4), 8.0), useGuided);
+        var hit:HitInfo;
+        let through=followSpecular(origin, rayTMin, bounceDir,.8,px,frame,127u+16u*sampleIdx,
+                                   min(glassBudget(),5u),cosineTrial,&hit);
+        let pPortal = evalPortalPdf(origin, bounceDir);
+
+        // V29 Infinite environment-miss sentinel (d2OverCosPhi = -1.0, hitPos = pure bounceDir) -> exact identity ReSTIR Jacobian!
+        var rad = vec3<f32>(0.0);
+        var hitPos = bounceDir;
+        var hitNorm = -bounceDir;
+        var d2OverCosPhi = -1.0;
+
+        if (hit.hit) {
+          aoVal = smoothstep(0.0, 0.85, hit.t);
+          hitPos = hit.pos;
+          // V29 Use geometric triangle normal for ReSTIR area-measure Jacobian (keeps smooth normal for shading!)
+          hitNorm = hit.geomNormal;
+          let cosPhi = max(dot(hitNorm, -bounceDir), 0.05);
+          d2OverCosPhi = (hit.t * hit.t) / cosPhi;
+
+          if (dot(hit.emissive, hit.emissive) < 0.02) {
+            // Evaluate point and directional lights at the ray hit. A coarse
+            // proxy can straddle a sun-shadow boundary. Area emitters need the
+            // surfels' integrated visibility, since a single ray to their
+            // centre discards illumination from partially visible emitters.
+            let punctual = (params.counts2.z & 0x8000u) == 0u && numLights > 0u;
+
+      let singleLobe=cosineTrial && params.transBounds.w==0. && hit.metalness>=.92 &&
+          abs(hit.transmission)<.05 && hit.atlasIdx<0. && punctual;
+      if(cosineTrial && hit.transmission>.05 && !opaqueBounceOnly){
+          var value=vec3f(0.);
+          if(any(through.weight>vec3f(.0001))){
+            let h=through.surface;
+            if(!h.hit){ value=evalEnvRadiance(through.dir,sunDir); }
+            else{
+              let c=sampleHitAlbedo(h)*(1.-h.metalness);
+              let light=evalDirectIrradAtHit(h.pos,h.normal,h.geomNormal,numLights);
+              value=h.emissive+c*(light.diffuse+cachedBounce(h.pos,h.normal));
+            }
+          }
+          rad=max(vec3f(0.),through.weight*value);
+      }else if(singleLobe){
+         let diffuse=(1.-hit.metalness)*hit.albedo;
+         rad=reflectedIrradiance(hit)*diffuse;
+      }else{
+         rad=diffuseAtHit(hit,numLights,punctual,geomNorm,bounceDir,sunDir);
+      }
+            // Complementary MIS when window portal NEE already samples exterior sunlit courtyard geometry!
+
+          if(cosineTrial && hit.metalness>.5 && abs(hit.transmission)<.05 && hit.atlasIdx<0.){
+            let beam=seenBeam(select(0.,INV_PI*(1.-hit.metalness)/max(.5,hit.metalness),singleLobe),-bounceDir,hit.roughness,sampleHitAlbedo(hit),hit.pos,hit.normal,hit.geomNormal,numLights,0u,0u);
+            rad+=min(beam*hit.metalness,vec3f(36.));
+     if(params.transBounds.w==0. && (true)){
+      let next=reflect(bounceDir,hit.normal);
+      let viewCos=saturate(dot(-bounceDir,hit.normal));
+      if(dot(next,hit.geomNormal)>.001 && viewCos>.001){
+       let nextOrigin=hit.pos+.00048*hit.geomNormal;
+       var incoming=vec3f(0.);
+
+       if(canReachExterior(nextOrigin,next) && !traceAnyHit(nextOrigin,next,.0004,120.)){
+         incoming=evalEnvRadianceRough(next,sunDir,hit.roughness);
+       }
+       let gain=hit.metalness*envBRDFApprox(sampleHitAlbedo(hit),hit.roughness,viewCos);
+       rad+=min(vec3f(12.),max(vec3f(0.),gain*incoming));
+      }
+     }
+          }
+          if (pPortal > 0.0 && hit.pos.x < params.apertureRoomMax.w - 0.04) {
+              let misExt = pDiffPdf / max(pPortal + pDiffPdf, 1e-6);
+              rad = rad * misExt;
+            }
+          } else if (numEmi == 0u) {
+            // V52.6 Clamp unimportance-sampled emissive diffuse-bounce hits (prevents tiny bright bulbs from spraying ReSTIR fireflies!)
+            rad = min(hit.emissive, vec3<f32>(2.5));
+          }
+        } else if (params.tuning.w > 0.5) {
+          if (pPortal > 0.0) {
+            // V52.2 Prefiltered diffuse sky mip (3.5) eliminates 500x HDRI sun-disc firefly confetti on enclosed walls!
+            let rawEnv = min(textureSampleLevel(envTex, envSampler, dirToEquirectUV(bounceDir), 3.5).rgb * max(params.skyColor.w, 0.002), vec3<f32>(12.0));
+            let misSky = pDiffPdf / max(pPortal + pDiffPdf, 1e-6);
+            rad = min(rawEnv * misSky, vec3<f32>(12.0));
+          } else {
+            // Sample pre-filtered mip 1.0 on diffuse sky misses -> exact Vose-alias MIS using actual guided pDiffPdf!
+            let rawEnv = textureSampleLevel(envTex, envSampler, dirToEquirectUV(bounceDir), 1.0).rgb;
+            var pCdf = calcLuma(rawEnv) / max(params.envCdfInfo.z, 1e-6);
+            if(qr_guidedSky && cone.w>0.){pCdf=windowProbability(cone,bounceDir);}
+            let misCos = select(1.0, pDiffPdf / max(pCdf + pDiffPdf, 1e-6), params.envCdfInfo.w > 0.5);
+            // In a broad environment integrate both MIS shares with one
+            // cosine sample. The explicit sky term has unit artistic gain.
+            let total = select(misCos,misCos + (1.0-misCos)/max(params.tuning.x,0.01),smoothSky || qr_prismSky || sheltered);
+            rad = min(rawEnv * max(params.skyColor.w, 0.002) * total, vec3<f32>(44.0));
+          }
+        } else if (params.tuning.z > 0.001) {
+          let skyRad = evalPhysicalSky(bounceDir, sunDir, params.skyColor.xyz, params.tuning.z);
+          let misSky = select(1.0, pDiffPdf / max(pPortal + pDiffPdf, 1e-6), pPortal > 0.0);
+          rad = skyRad * misSky;
+        }
+
+        // V52.7 Cycles-style Clamp Indirect (12.0) on 1-bounce diffuse candidates -> kills rare secondary-bounce fireflies!
+        if (!cosineTrial) { rad = min(rad, vec3<f32>(12.0)); }
+        res.hitPosW = vec4<f32>(hitPos, candW);
+        res.hitNormM = vec4<f32>(hitNorm, 1.0);
+        res.radGeom = vec4<f32>(rad, d2OverCosPhi);
+        if (cosineTrial) {
+          // This lane has no explicit NEE. Keep the live radiance positive in
+          // candidateRes. The spare NEE target carries just the signed change.
+          // Tag eligibility independently of the sampled ray and its result.
+          if(qrPrior.w>0.){
+        let corrected=mix(cosineDelta.xyz,qrPrior.xyz-rad,qrPrior.w);
+        cosineDelta=vec4f(corrected,cosineDelta.w);
           }
         }
-        rad=max(vec3f(0.),through.weight*value);
-    }else if(singleLobe){
-       let diffuse=(1.-hit.metalness)*hit.albedo;
-       rad=reflectedIrradiance(hit)*diffuse;
-    }else if (qr_mobileField && (params.counts2.z & 0x4000u)!=0u && hit.instanceId>0u &&
-              abs(hit.transmission)<0.05 && hit.metalness<0.94) {
-            // Use current material and direct light at the actual ray hit.
-            // The surface samples supply only the missing indirect component.
-            let ids=mobileCandidates(hit.triIdx);
-            var mass=0.0;
-            var bounce=vec3f(0);
-            for(var i=0u;i<4u;i++){
-              if(ids[i]==0xffffffffu){continue;}
-              let g=gaussians[ids[i]];
-              let w=mobileWeight(g,hit.pos,hit.geomNormal);
-              bounce+=w*g.indirectSu.xyz;
-              mass+=w;
-            }
-            let light=evalDirectIrradAtHit(hit.pos,hit.normal,hit.geomNormal,numLights);
-            rad=(light.diffuse+bounce/max(mass,1e-4))*mix(sampleHitAlbedo(hit),vec3f(1.),.04*smoothstep(.38,.75,hit.roughness))*(1.0-hit.metalness);
-          } else if ((hit.instanceId == 0u && punctual) || isInsideApertureRoom(hit.pos)) {
-            let diff = mix(sampleHitAlbedo(hit),vec3f(1.),.04*smoothstep(.38,.75,hit.roughness)) * (1.0 - hit.metalness);
-            if ((params.counts2.z & 0x30000u) != 0u) {
-              rad = adaptiveHitLighting(hit, numLights) * diff;
-            } else {
-              let light = evalDirectIrradAtHit(hit.pos, hit.normal, hit.geomNormal, numLights);
-              rad = (light.diffuse + cachedBounce(hit.pos, hit.normal)) * diff;
-            }
-          } else {
-            let cached = queryGaussianCache(hit.pos, hit.normal);
-            if (cached.w > 0.02) {
-              rad = cached.rgb * mix(1.0, cacheVisibility(hit, geomNorm, bounceDir), 0.65);
-            } else {
-              let hitTexAlb = sampleHitAlbedo(hit);
-              rad = evalDirectAtHitTextured(hit.pos, hit.normal, hitTexAlb, hit.metalness, numLights);
-              if (params.tuning.w > 0.5 && hit.metalness < 0.98 &&
-                ((params.counts2.z&0x8000u)==0u || !traceAnyHit(hit.pos+hit.geomNormal*.0004,hit.normal,.0003,120.))) {
-                let envAmb = evalEnvRadianceRough(hit.normal, sunDir, 0.95) * 0.55;
-                rad += envAmb * (hitTexAlb * (1.0 - hit.metalness));
+      }
+    }
+
+
+        if(sampleIdx+1u<countDiffuse){
+          firstPath+=res.radGeom.xyz+cosineDelta.xyz;
+          firstAo+=aoVal;
+        }else if(sampleIdx>0u){
+          let scale=1./f32(countDiffuse);
+          cosineDelta=vec4f(scale*(firstPath+cosineDelta.xyz-f32(sampleIdx)*res.radGeom.xyz),cosineDelta.w);
+          aoVal=scale*(firstAo+aoVal);
+        }
+      }
+    }
+    }
+    if (work.z == 0u) {
+      writeCandidate(flatIdx,res);
+      textureStore(rawEmiNeeOut, outCoord, cosineDelta);
+    } else {
+      carryDiffuse(work);
+    }
+  } else {
+    // Explicit emitters, HDRI importance sampling and backlit SSS.
+    var emiDiffIrrad = vec3<f32>(0.0);
+
+    if (work.z == 0u && numEmi > 0u) {
+      let emiCandMode = (params.counts2.z >> 1u) & 3u;
+      let maxEmiCand = select(4u, 2u, emiCandMode >= 1u);
+      let numCand = select(1u, maxEmiCand, numEmi > 1u);
+      var wSum = 0.0;
+      var chosenFlux = vec3<f32>(0.0);
+      var chosenTargetW = 0.0;
+      var chosenLDir = vec3<f32>(0.0, 1.0, 0.0);
+      var chosenDist = 0.0;
+      var chosenNdl = 0.0;
+
+      for (var c = 0u; c < numCand; c = c + 1u) {
+        let uPick = blueR2Sample(px, frame, 17u + c * 2u);
+        let uBary = blueR2Sample(px, frame, 18u + c * 2u);
+        let uSelEmi = randIndep(px, frame, 61u + c);
+        let triIdx = sampleEmissiveTriIdx(uPick.x, numEmi);
+        let et = emissiveTris[triIdx];
+        let sr1 = sqrt(uBary.x);
+        let uB = 1.0 - sr1;
+        let vB = sr1 * uBary.y;
+        let lPos = et.v0Area.xyz + et.e1Cdf.xyz * uB + et.e2Pdf.xyz * vB;
+        let toL = lPos - worldPos;
+        let d2 = dot(toL, toL);
+        if (d2 > 0.002) {
+          let d = sqrt(d2);
+          let lDir = toL / d;
+          let ndl = dot(worldNorm, lDir);
+          let lCos = dot(et.normalP.xyz, -lDir);
+          if (ndl > 0.002 && lCos > 0.002) {
+            let pdfArea = max(et.e2Pdf.w, 1e-5);
+            let fluxC = et.emiPower.xyz * (lCos / (max(d2, 0.04) * pdfArea));
+            let wC = calcLuma(fluxC) * ndl;
+            if (wC > 1e-7) {
+              wSum = wSum + wC;
+              if (chosenTargetW <= 0.0 || uSelEmi * wSum < wC) {
+                chosenFlux = fluxC;
+                chosenTargetW = wC;
+                chosenLDir = lDir;
+                chosenDist = d;
+                chosenNdl = ndl;
               }
             }
           }
-          // Complementary MIS when window portal NEE already samples exterior sunlit courtyard geometry!
-
-        if(cosineTrial && hit.metalness>.5 && abs(hit.transmission)<.05 && hit.atlasIdx<0.){
-          let beam=seenBeam(select(0.,INV_PI*(1.-hit.metalness)/max(.5,hit.metalness),singleLobe),-bounceDir,hit.roughness,sampleHitAlbedo(hit),hit.pos,hit.normal,hit.geomNormal,numLights,0u,0u);
-          rad+=min(beam*hit.metalness,vec3f(36.));
-   if(params.transBounds.w==0. && (true)){
-    let next=reflect(bounceDir,hit.normal);
-    let viewCos=saturate(dot(-bounceDir,hit.normal));
-    if(dot(next,hit.geomNormal)>.001 && viewCos>.001){
-     let nextOrigin=hit.pos+.00048*hit.geomNormal;
-     var incoming=vec3f(0.);
-
-     if(canReachExterior(nextOrigin,next) && !traceAnyHit(nextOrigin,next,.0004,120.)){
-       incoming=evalEnvRadianceRough(next,sunDir,hit.roughness);
-     }
-     let gain=hit.metalness*envBRDFApprox(sampleHitAlbedo(hit),hit.roughness,viewCos);
-     rad+=min(vec3f(12.),max(vec3f(0.),gain*incoming));
-    }
-   }
         }
-        if (pPortal > 0.0 && hit.pos.x < params.apertureRoomMax.w - 0.04) {
-            let misExt = pDiffPdf / max(pPortal + pDiffPdf, 1e-6);
-            rad = rad * misExt;
+      }
+
+      if (wSum > 1e-7 && chosenTargetW > 1e-7) {
+        if (!traceAnyHit(origin, chosenLDir, 0.001, max(chosenDist - 0.012, 0.002))) {
+          let risScale = wSum / (f32(numCand) * chosenTargetW);
+          let flux = min(chosenFlux * risScale, vec3<f32>(32.0));
+          emiDiffIrrad = emiDiffIrrad + flux * (chosenNdl * INV_PI);
+          if (roughness >= 0.28) {
+            emiSpec = emiSpec + evalDirectGGX(worldNorm, viewDir, chosenLDir, f0, roughness) * (flux * 2.0) * chosenNdl;
           }
-        } else if (numEmi == 0u) {
-          // V52.6 Clamp unimportance-sampled emissive diffuse-bounce hits (prevents tiny bright bulbs from spraying ReSTIR fireflies!)
-          rad = min(hit.emissive, vec3<f32>(2.5));
         }
-      } else if (params.tuning.w > 0.5) {
-        if (pPortal > 0.0) {
-          // V52.2 Prefiltered diffuse sky mip (3.5) eliminates 500x HDRI sun-disc firefly confetti on enclosed walls!
-          let rawEnv = min(textureSampleLevel(envTex, envSampler, dirToEquirectUV(bounceDir), 3.5).rgb * max(params.skyColor.w, 0.002), vec3<f32>(12.0));
-          let misSky = pDiffPdf / max(pPortal + pDiffPdf, 1e-6);
-          rad = min(rawEnv * misSky, vec3<f32>(12.0));
+      }
+    }
+
+    // V29 Architectural Window Portal Importance Sampling (enclosed rooms) OR Vose Alias HDRI NEE (open scenes):
+    //   - Inside enclosed rooms with a window aperture: aims 100% of rays directly through the window opening,
+    //     streaming BOTH cool sky AND warm sunlit exterior facade bounce into the interior with exact MIS!
+    //   - Open studios / exteriors: uses O(1) Vose Alias Table HDRI NEE with exact independent RIS replacement.
+    let combinedSky = ((qr_hemi || qr_sparse || qr_cosineTrial) && (params.counts2.z & 0x2000u)!=0u) || (qr_prismSky && !isInsideApertureRoom(origin));
+    if (!combinedSky && work.z == 0u && metalness < 0.94 && (params.tuning.w > 0.5 || params.tuning.z > 0.001)) {
+      // V43 Exact same guided diffuse proposal state as Pass 2 bounce -> symmetric 1.000 MIS balance!
+      let guide=queryGaussianGuideDir(worldPos,geomNorm,u32(clamp(round(matExtra.r*1024.),0.,16.)));
+      let guide4N = guide.lobe;
+      let useGuidedN = guide4N.w > 0.18 && dot(guide4N.xyz, worldNorm) > 0.12;
+      let guideDirN = normalize(mix(guide4N.xyz, worldNorm, 0.25));
+      if (isInsideApertureRoom(origin)) {
+        let b = params.apertureBoundsYZ;
+        let area = max((b.y - b.x) * (b.w - b.z), 1e-4);
+        let uP = blueR2Sample(px, frame, 23u);
+        let winP = vec3<f32>(params.apertureRoomMax.w, mix(b.x, b.y, uP.x), mix(b.z, b.w, uP.y));
+        let toW = winP - origin;
+        let d2 = dot(toW, toW);
+        let d = sqrt(max(d2, 1e-5));
+        let pDir = toW / d;
+        let ndlP = dot(worldNorm, pDir);
+        let cosPortal = -pDir.x;
+        if (ndlP > 0.002 && cosPortal > 0.002) {
+          let pPortal = d2 / max(area * cosPortal, 1e-5);
+          let pHit = traceClosestHit(origin, pDir, rayTMin, 24.0);
+          var extRad = vec3<f32>(0.0);
+          var hasExt = false;
+          if (!pHit.hit) {
+            // V52.2 Prefiltered diffuse sky mip (3.5) eliminates blazing 500x HDRI sun-disc fireflies on enclosed walls
+            // (direct sunlight is already traced analytically by sunLight -> zero sun double-counting & zero motion speckles!)
+            if (params.tuning.w > 0.5) {
+              extRad = min(textureSampleLevel(envTex, envSampler, dirToEquirectUV(pDir), 3.5).rgb * max(params.skyColor.w, 0.002), vec3<f32>(12.0));
+            } else {
+              extRad = evalPhysicalSky(pDir, sunDir, params.skyColor.xyz, params.tuning.z);
+            }
+            hasExt = true;
+          } else if (pHit.pos.x < params.apertureRoomMax.w - 0.04) {
+            // Ray passed cleanly through window and hit sunlit exterior courtyard facade / balcony!
+            let cachedExt = queryGaussianCache(pHit.pos, pHit.normal);
+            if (cachedExt.w > 0.02) {
+              extRad = cachedExt.rgb;
+            } else {
+              let extAlb = sampleHitAlbedo(pHit);
+              extRad = evalDirectAtHitTextured(pHit.pos, pHit.normal, extAlb, pHit.metalness, numLights);
+              if (params.tuning.w > 0.5 && pHit.metalness < 0.98) {
+                extRad = extRad + evalEnvRadianceRough(pHit.normal, sunDir, 0.95) * (0.55 * extAlb * (1.0 - pHit.metalness));
+              }
+            }
+            hasExt = true;
+          }
+          if (hasExt) {
+            let pCos = ndlP * INV_PI;
+            let pDiffProp = evalDiffuseProposalPdf(worldNorm, guideDirN, pDir, useGuidedN);
+            let misPortal = pPortal / max(pPortal + pDiffProp, 1e-6);
+            emiDiffIrrad = emiDiffIrrad + min((extRad / pPortal) * pCos * misPortal, vec3<f32>(24.0));
+          }
+        }
+      } else if (!guide.sheltered && params.tuning.w > 0.5 && params.envCdfInfo.w > 0.5) {
+        let envExpGain = max(params.skyColor.w, 0.002);
+        let hdriCandMode = (params.counts2.z >> 1u) & 3u;
+        let numEnvCand = select(
+          select(4u, 2u, hdriCandMode == 1u),
+          1u,
+          hdriCandMode >= 2u
+        );
+        var wSumEnv = 0.0;
+        var chosenEnvDir = vec3<f32>(0.0, 1.0, 0.0);
+        var chosenEnvContrib = vec3<f32>(0.0);
+        var chosenEnvW = 0.0;
+
+        for (var ec = 0u; ec < numEnvCand; ec = ec + 1u) {
+          var uEnv = pixelR2Sample(px, frame, 23u + ec * 2u);
+          // The alias table flattens latitude and longitude into u.x.
+          // Give nearby checkerboard lanes distinct rows and columns.
+          // Keep the reservoir coin independent of both coordinates.
+          if (qr_control || qr_combined || qr_prismWeave) {
+            uEnv = stratifiedSkySample(px,params.counts.z,23u + ec * 2u,qrScreenSeed,max(1u,u32(params.envCdfInfo.y+0.5)));
+          }
+          let uSel = randIndep(px, frame, 79u + ec);
+          var envS:EnvSample;
+          if(qr_guidedSky && guide.window.w>0.){
+            uEnv=checkerLattice(px,params.counts.z,qrScreenSeed ^ (0x84aa9323u + 31u*ec));
+            envS=sampleWindow(guide.window,uEnv);
+          }else{envS=sampleHdriAlias(uEnv);}
+          let ndlE = dot(worldNorm, envS.dir);
+          if (ndlE > 0.002 && envS.pdf > 1e-5) {
+            let envExp = envS.rad * envExpGain;
+            let pCos = ndlE * INV_PI;
+            let pDiffProp = evalDiffuseProposalPdf(worldNorm, guideDirN, envS.dir, useGuidedN);
+            let misW = envS.pdf / max(envS.pdf + pDiffProp, 1e-6);
+            let candContrib = (envExp / envS.pdf) * pCos * misW;
+            let wC = calcLuma(candContrib);
+            if (wC > 1e-7) {
+              wSumEnv = wSumEnv + wC;
+              if (chosenEnvW <= 0.0 || uSel * wSumEnv < wC) {
+                chosenEnvDir = envS.dir;
+                chosenEnvContrib = candContrib;
+                chosenEnvW = wC;
+              }
+            }
+          }
+        }
+
+        if (wSumEnv > 1e-7 && chosenEnvW > 1e-7) {
+          if (!traceAnyHit(origin, chosenEnvDir, rayTMin, 140.0)) {
+            let risScale = wSumEnv / (f32(numEnvCand) * chosenEnvW);
+            emiDiffIrrad = emiDiffIrrad + min(chosenEnvContrib * risScale, vec3<f32>(18.0));
+          }
+        }
+      }
+    }
+
+    // Backlit Botanical / Fruit / Marble / Human Skin Subsurface Scattering (SSS)
+    let sssWeight = max(-matExtra.r, 0.0);
+    if (work.z == 0u && sssWeight > 0.05 && numLights > 0u) {
+      let profile = scatterId(matExtra.a);
+      let thickness = scatterDepth(matExtra.a);
+      let radius = scatterRadius(profile);
+      let thin = thinScatter(profile);
+      let objectId = u32(matExtra.b + 0.5);
+      let sssLightCount = min(numLights, 3u);
+
+      for (var sLi = 0u; sLi < sssLightCount; sLi = sLi + 1u) {
+        let Ls = params.lights[sLi];
+        let uSss = blueR2Sample(px, frame, 1u + sLi * 3u);
+        var lDirSss = vec3<f32>(0.0, 1.0, 0.0);
+        var lightFluxSss = vec3<f32>(0.0);
+        var maxLT = 0.0;
+        var validSssL = false;
+
+        if (Ls.posType.w < 0.5) {
+          var lPos = Ls.posType.xyz;
+          if (Ls.posType.w < -0.5) { lPos = rectPosition(Ls, params.rects[sLi], uSss); }
+          let toL = lPos - worldPos;
+          let d2 = dot(toL, toL);
+          let d = sqrt(max(d2, 1e-4));
+          lDirSss = toL / d;
+          lightFluxSss = Ls.colorInt.xyz / max(d2, 0.08);
+          if (Ls.posType.w < -0.5) { lightFluxSss *= rectCosine(params.rects[sLi], lDirSss); }
+          maxLT = max(d - 0.015, 0.005);
+          validSssL = true;
         } else {
-          // Sample pre-filtered mip 1.0 on diffuse sky misses -> exact Vose-alias MIS using actual guided pDiffPdf!
-          let rawEnv = textureSampleLevel(envTex, envSampler, dirToEquirectUV(bounceDir), 1.0).rgb;
-          var pCdf = calcLuma(rawEnv) / max(params.envCdfInfo.z, 1e-6);
-          if(qr_guidedSky && cone.w>0.){pCdf=windowProbability(cone,bounceDir);}
-          let misCos = select(1.0, pDiffPdf / max(pCdf + pDiffPdf, 1e-6), params.envCdfInfo.w > 0.5);
-          // In a broad environment integrate both MIS shares with one
-          // cosine sample. The explicit sky term has unit artistic gain.
-          let total = select(misCos,misCos + (1.0-misCos)/max(params.tuning.x,0.01),smoothSky || qr_prismSky || sheltered);
-          rad = min(rawEnv * max(params.skyColor.w, 0.002) * total, vec3<f32>(44.0));
+          let lenL = length(Ls.posType.xyz);
+          if (lenL > 1e-5) {
+            lDirSss = Ls.posType.xyz / lenL;
+            lightFluxSss = Ls.colorInt.xyz;
+            maxLT = 140.0;
+            validSssL = true;
+          }
         }
-      } else if (params.tuning.z > 0.001) {
-        let skyRad = evalPhysicalSky(bounceDir, sunDir, params.skyColor.xyz, params.tuning.z);
-        let misSky = select(1.0, pDiffPdf / max(pPortal + pDiffPdf, 1e-6), pPortal > 0.0);
-        rad = skyRad * misSky;
-      }
 
-      // V52.7 Cycles-style Clamp Indirect (12.0) on 1-bounce diffuse candidates -> kills rare secondary-bounce fireflies!
-      if (!cosineTrial) { rad = min(rad, vec3<f32>(12.0)); }
-      res.hitPosW = vec4<f32>(hitPos, candW);
-      res.hitNormM = vec4<f32>(hitNorm, 1.0);
-      res.radGeom = vec4<f32>(rad, d2OverCosPhi);
-      if (cosineTrial) {
-        // This lane has no explicit NEE. Keep the live radiance positive in
-        // candidateRes. The spare NEE target carries just the signed change.
-        // Tag eligibility independently of the sampled ray and its result.
-        if(qrPrior.w>0.){
-      let corrected=mix(cosineDelta.xyz,qrPrior.xyz-rad,qrPrior.w);
-      cosineDelta=vec4f(corrected,cosineDelta.w);
+        if (!validSssL) { continue; }
+        let back = dot(-geomNorm, lDirSss);
+        if (back <= 0.0) { continue; }
+        let inside = worldPos - geomNorm * max(0.0002, baseOff);
+        var beyond = inside;
+        var travel = 0.0;
+        var tint = exp(-vec3<f32>(thickness) / max(radius.xyz, vec3<f32>(0.25)));
+        if (!thin) {
+          // A solid has an exit surface. A nearby object or another front
+          // face cannot serve as that exit, even when its profile matches.
+          let mfp = radius.w * (1.5 + thickness * 6.0);
+          let exitHit = traceClosestHit(inside, lDirSss, 0.0001, min(maxLT, 5.0 * mfp));
+          if (!exitHit.hit || exitHit.isFrontFace || objectId == 0u || exitHit.objectId != objectId) { continue; }
+          travel = exitHit.t;
+          beyond = exitHit.pos + lDirSss * max(0.0004, baseOff);
+          tint = exp(-vec3<f32>(travel / mfp) / radius.xyz);
+        }
+        if (!traceAnyHit(beyond, lDirSss, 0.00035, max(0.0005, maxLT - travel))) {
+          let irradiance = lightFluxSss * tint * (back * sssWeight * INV_PI);
+          emiDiffIrrad += min(irradiance, vec3<f32>(18.0));
         }
       }
     }
-  }
 
-
-      if(sampleIdx+1u<countDiffuse){
-        firstPath+=res.radGeom.xyz+cosineDelta.xyz;
-        firstAo+=aoVal;
-      }else if(sampleIdx>0u){
-        let scale=1./f32(countDiffuse);
-        cosineDelta=vec4f(scale*(firstPath+cosineDelta.xyz-f32(sampleIdx)*res.radGeom.xyz),cosineDelta.w);
-        aoVal=scale*(firstAo+aoVal);
-      }
+    // Odd parity writes W=0, M=0 for diffuse pixels (ReSTIR gathers temporal + 4 fresh even neighbors), sentinel for pure metal
+    var offRes = emptyRes;
+    if (metalness < 0.94) {
+      offRes.hitPosW = vec4<f32>(0.0);
+      offRes.hitNormM = vec4<f32>(0.0);
+      offRes.radGeom = vec4<f32>(0.0);
+      aoVal = -1.0;
+    }
+    if (work.z == 0u) {
+      writeCandidate(flatIdx,offRes);
+      textureStore(rawEmiNeeOut, outCoord, vec4<f32>(emiDiffIrrad, 1.0));
+    } else {
+      carryDiffuse(work);
     }
   }
+  if (spec4.w > 512.) {
+    textureStore(rawDirectOut, outCoord, vec4f(shadowVis, aoVal));
+    textureStore(rawSpecOut, outCoord, spec4);
+    return;
   }
-  if (work.z == 0u) {
-    writeCandidate(flatIdx,res);
-    textureStore(rawEmiNeeOut, outCoord, cosineDelta);
-  } else {
-    carryDiffuse(work);
-  }
-
-  conicEnabled=conicRoom() && !isSSS && roughness<.24 && metalness<=.12 && matExtra.r<=.05 &&
-    numLights>0u && params.lights[0].posType.w>.5 && max(abs(f0.x-f0.y),abs(f0.x-f0.z))<.001;
-    conicBase=worldPos;conicPixel=fullCoord;conicShare=0.;
-    let spec4 = evalIndirectSpecular(
-    origin, worldNorm, geomNorm, viewDir, ndv, roughness, metalness, f0, fresnelDemod,
-    matExtra.g, sunDir, px, frame, numLights, numEmi
-  );
-  // V19 Zero-cost real ray-traced specular occlusion on pure metals (matches diffuse smoothstep(0, 0.85, hit.t)!)
   if (metalness >= 0.94) {
     let absSpecHit = abs(spec4.a);
     aoVal = select(smoothstep(0.0, 0.85, absSpecHit), 1.0, absSpecHit > 25.0 || absSpecHit < 0.001);
   }
+  let totalSpecDemod = storeSpecular((emiSpec / fresnelDemod) + spec4.rgb, fresnelDemod, roughness);
 
-  if(correctionPacket.w!=0u && correctionRoom()){
-    candidateRes[correctionStart()+flatIdx]=correctionPacket;
-  }
-  if(conicShare>0.){candidateRes[conicOffset(params.counts.z)+flatIdx]=vec4u(conicVec,bitcast<u32>(conicAmp));}
   textureStore(rawDirectOut, outCoord, vec4<f32>(shadowVis, aoVal));
-  textureStore(rawSpecOut, outCoord, vec4<f32>(storeSpecular(spec4.rgb, fresnelDemod, roughness), spec4.a));
+  textureStore(rawSpecOut, outCoord, vec4<f32>(totalSpecDemod, spec4.a));
 }
 
 // =========================================================================
@@ -2503,381 +2788,6 @@ fn glossPair(tc:vec2i, p:vec3f, n:vec4f, face:vec4f)->u32{
     }
   }
   return bits;
-}
-// ENTRY POINT 2B — V15.2 COHERENT HALF-WIDTH ODD CHECKERBOARD KERNEL
-//   Dispatched at ceil(traceW/2) x traceH: 32/32 threads per warp are ODD!
-//   Runs ONLY: Analytical Shadow + Emissive/O(1)-Alias HDRI NEE + SSS + Specular (ZERO 1-Bounce Diffuse!)
-// =========================================================================
-@compute @workgroup_size(8, 8, 1)
-fn mainOdd(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) laneIndex: u32) {
-  traversalLane = laneIndex;
-  let frame = shadowFrame(params.counts.z);
-  let work = traceJob(gid.xy, 1u);
-   if(loomSingle){return;}
-  let tx = work.x;
-  let ty = work.y;
-  let traceW = params.dims.x;
-  let traceH = params.dims.y;
-  if (tx >= traceW || ty >= traceH) { return; }
-  initConic(ty*traceW+tx,work.z);
-  if ((work.z & 0x40000000u) != 0u) {
-    carryLighting(work);
-    return;
-  }
-
-  let flatIdx = ty * traceW + tx;
-  let scaleDiv = params.counts.w;
-  let sx = min(tx * scaleDiv, params.dims.z - 1u);
-  let sy = min(ty * scaleDiv, params.dims.w - 1u);
-  let fullCoord = vec2<i32>(i32(sx), i32(sy));
-  let outCoord = vec2<i32>(i32(tx), i32(ty));
-
-  let wp = textureLoad(worldPosTex, fullCoord, 0);
-  let wn = textureLoad(worldNormTex, fullCoord, 0);
-  let am = textureLoad(albedoMetTex, fullCoord, 0);
-  let matExtra = textureLoad(matExtraTex, fullCoord, 0);
-
-  var emptyRes: GiReservoir;
-  emptyRes.hitPosW = vec4<f32>(0.0, 0.0, 0.0, -1.0);
-  emptyRes.hitNormM = vec4<f32>(0.0);
-  emptyRes.radGeom = vec4<f32>(0.0);
-
-  if (!(wp.w >= 0.5 && dot(wn.xyz, wn.xyz) >= 0.05 && dot(wp.xyz, wp.xyz) >= 0.0)) {
-    textureStore(rawDirectOut, outCoord, vec4<f32>(1.0, 1.0, 1.0, 1.0));
-    textureStore(rawSpecOut, outCoord, vec4<f32>(0.0, 0.0, 0.0, 100.0));
-    textureStore(rawEmiNeeOut, outCoord, vec4<f32>(0.0, 0.0, 0.0, 1.0));
-    writeCandidate(flatIdx,emptyRes);
-    return;
-  }
-
-  let worldPos = wp.xyz;
-  let worldNorm = normalize(wn.xyz);
-  let gnRaw = textureLoad(geomNormTex, fullCoord, 0).xyz;
-  let geomNorm = select(worldNorm, gnRaw, dot(gnRaw, gnRaw) > 0.1);
-  let isSSS = matExtra.r < -0.05;
-  let roughness = clamp(wn.w, 0.04, 1.0);
-  let albedo = am.rgb;
-  let metalness = clamp(am.w, 0.0, 1.0);
-  // Decode exact physical dielectric F0 = ((ior-1)/(ior+1))^2 * specularIntensity from negative matExtra.g
-  let dielecF0 = select(0.04, clamp(-matExtra.g - 0.001, 0.0, 0.16), matExtra.g < -0.0005);
-  let f0 = mix(vec3<f32>(dielecF0), albedo, metalness);
-
-  let toCam = params.cameraPos.xyz - worldPos;
-  let camDist = length(toCam);
-  let viewDir = toCam / max(camDist, 1e-5);
-  let ndv = max(dot(worldNorm, viewDir), 1e-4);
-  let normDiverge = 1.0 - max(dot(worldNorm, geomNorm), 0.0);
-  // V43/V52.2 Scale-adaptive + view-biased concave-corner ray origin (stays strictly in open air in front of BOTH walls at 90-deg corners!)
-  let baseOff = clamp(camDist * 0.0005, 0.00015, 0.002);
-  let divOff = clamp(camDist * 0.0012, 0.0003, 0.004);
-  let viewOff = clamp(camDist * 0.00045, 0.0001, 0.0018);
-  let rayTMin = clamp(camDist * 0.00022, 0.00008, 0.0005);
-  let origin = worldPos + geomNorm * (baseOff + normDiverge * divOff) + viewDir * viewOff;
-
-  let numLights = min(params.counts.x, 8u);
-  let numEmi = params.counts2.x;
-  let px = vec2<u32>(tx, ty);
-
-  var sunDir = normalize(vec3<f32>(0.3, 0.9, 0.3));
-  if (numLights > 0u && params.lights[0].posType.w >= 0.5 && dot(params.lights[0].posType.xyz, params.lights[0].posType.xyz) > 1e-6) {
-    sunDir = normalize(params.lights[0].posType.xyz);
-  }
-
-  let fresnelDemod = max(envBRDFApprox(f0, roughness, ndv), vec3<f32>(0.004));
-  var shadowVis:vec3f;
-  if(qr_visibilityPass){shadowVis=textureLoad(previousDirect,outCoord,0).xyz;}
-  else{shadowVis = evalAnalyticalShadowVisParity(u32(max(wp.w-1.0,0.0)),worldPos, worldNorm, geomNorm, origin, px, frame, numLights, false, isSSS);}
-  if (matExtra.r > 0.05) {
-    textureStore(rawDirectOut, outCoord, vec4<f32>(shadowVis, 1.0));
-    textureStore(rawSpecOut, outCoord, vec4<f32>(0.0));
-    textureStore(rawEmiNeeOut, outCoord, vec4<f32>(0.0, 0.0, 0.0, 1.0));
-    writeCandidate(flatIdx,emptyRes);
-    return;
-  }
-
-  // 100% Warp-Coherent Emissive RIS + O(1) Vose Alias HDRI NEE + Backlit SSS
-  var emiDiffIrrad = vec3<f32>(0.0);
-  var emiSpec = vec3<f32>(0.0);
-
-  if (work.z == 0u && numEmi > 0u) {
-    let emiCandMode = (params.counts2.z >> 1u) & 3u;
-    let maxEmiCand = select(4u, 2u, emiCandMode >= 1u);
-    let numCand = select(1u, maxEmiCand, numEmi > 1u);
-    var wSum = 0.0;
-    var chosenFlux = vec3<f32>(0.0);
-    var chosenTargetW = 0.0;
-    var chosenLDir = vec3<f32>(0.0, 1.0, 0.0);
-    var chosenDist = 0.0;
-    var chosenNdl = 0.0;
-
-    for (var c = 0u; c < numCand; c = c + 1u) {
-      let uPick = blueR2Sample(px, frame, 17u + c * 2u);
-      let uBary = blueR2Sample(px, frame, 18u + c * 2u);
-      let uSelEmi = randIndep(px, frame, 61u + c);
-      let triIdx = sampleEmissiveTriIdx(uPick.x, numEmi);
-      let et = emissiveTris[triIdx];
-      let sr1 = sqrt(uBary.x);
-      let uB = 1.0 - sr1;
-      let vB = sr1 * uBary.y;
-      let lPos = et.v0Area.xyz + et.e1Cdf.xyz * uB + et.e2Pdf.xyz * vB;
-      let toL = lPos - worldPos;
-      let d2 = dot(toL, toL);
-      if (d2 > 0.002) {
-        let d = sqrt(d2);
-        let lDir = toL / d;
-        let ndl = dot(worldNorm, lDir);
-        let lCos = dot(et.normalP.xyz, -lDir);
-        if (ndl > 0.002 && lCos > 0.002) {
-          let pdfArea = max(et.e2Pdf.w, 1e-5);
-          let fluxC = et.emiPower.xyz * (lCos / (max(d2, 0.04) * pdfArea));
-          let wC = calcLuma(fluxC) * ndl;
-          if (wC > 1e-7) {
-            wSum = wSum + wC;
-            if (chosenTargetW <= 0.0 || uSelEmi * wSum < wC) {
-              chosenFlux = fluxC;
-              chosenTargetW = wC;
-              chosenLDir = lDir;
-              chosenDist = d;
-              chosenNdl = ndl;
-            }
-          }
-        }
-      }
-    }
-
-    if (wSum > 1e-7 && chosenTargetW > 1e-7) {
-      if (!traceAnyHit(origin, chosenLDir, 0.001, max(chosenDist - 0.012, 0.002))) {
-        let risScale = wSum / (f32(numCand) * chosenTargetW);
-        let flux = min(chosenFlux * risScale, vec3<f32>(32.0));
-        emiDiffIrrad = emiDiffIrrad + flux * (chosenNdl * INV_PI);
-        if (roughness >= 0.28) {
-          emiSpec = emiSpec + evalDirectGGX(worldNorm, viewDir, chosenLDir, f0, roughness) * (flux * 2.0) * chosenNdl;
-        }
-      }
-    }
-  }
-
-  // V29 Architectural Window Portal Importance Sampling (enclosed rooms) OR Vose Alias HDRI NEE (open scenes):
-  //   - Inside enclosed rooms with a window aperture: aims 100% of rays directly through the window opening,
-  //     streaming BOTH cool sky AND warm sunlit exterior facade bounce into the interior with exact MIS!
-  //   - Open studios / exteriors: uses O(1) Vose Alias Table HDRI NEE with exact independent RIS replacement.
-  let combinedSky = ((qr_hemi || qr_sparse || qr_cosineTrial) && (params.counts2.z & 0x2000u)!=0u) || (qr_prismSky && !isInsideApertureRoom(origin));
-  if (!combinedSky && work.z == 0u && metalness < 0.94 && (params.tuning.w > 0.5 || params.tuning.z > 0.001)) {
-    // V43 Exact same guided diffuse proposal state as Pass 2 bounce -> symmetric 1.000 MIS balance!
-    let guide=queryGaussianGuideDir(worldPos,geomNorm,u32(clamp(round(matExtra.r*1024.),0.,16.)));
-    let guide4N = guide.lobe;
-    let useGuidedN = guide4N.w > 0.18 && dot(guide4N.xyz, worldNorm) > 0.12;
-    let guideDirN = normalize(mix(guide4N.xyz, worldNorm, 0.25));
-    if (isInsideApertureRoom(origin)) {
-      let b = params.apertureBoundsYZ;
-      let area = max((b.y - b.x) * (b.w - b.z), 1e-4);
-      let uP = blueR2Sample(px, frame, 23u);
-      let winP = vec3<f32>(params.apertureRoomMax.w, mix(b.x, b.y, uP.x), mix(b.z, b.w, uP.y));
-      let toW = winP - origin;
-      let d2 = dot(toW, toW);
-      let d = sqrt(max(d2, 1e-5));
-      let pDir = toW / d;
-      let ndlP = dot(worldNorm, pDir);
-      let cosPortal = -pDir.x;
-      if (ndlP > 0.002 && cosPortal > 0.002) {
-        let pPortal = d2 / max(area * cosPortal, 1e-5);
-        let pHit = traceClosestHit(origin, pDir, rayTMin, 24.0);
-        var extRad = vec3<f32>(0.0);
-        var hasExt = false;
-        if (!pHit.hit) {
-          // V52.2 Prefiltered diffuse sky mip (3.5) eliminates blazing 500x HDRI sun-disc fireflies on enclosed walls
-          // (direct sunlight is already traced analytically by sunLight -> zero sun double-counting & zero motion speckles!)
-          if (params.tuning.w > 0.5) {
-            extRad = min(textureSampleLevel(envTex, envSampler, dirToEquirectUV(pDir), 3.5).rgb * max(params.skyColor.w, 0.002), vec3<f32>(12.0));
-          } else {
-            extRad = evalPhysicalSky(pDir, sunDir, params.skyColor.xyz, params.tuning.z);
-          }
-          hasExt = true;
-        } else if (pHit.pos.x < params.apertureRoomMax.w - 0.04) {
-          // Ray passed cleanly through window and hit sunlit exterior courtyard facade / balcony!
-          let cachedExt = queryGaussianCache(pHit.pos, pHit.normal);
-          if (cachedExt.w > 0.02) {
-            extRad = cachedExt.rgb;
-          } else {
-            let extAlb = sampleHitAlbedo(pHit);
-            extRad = evalDirectAtHitTextured(pHit.pos, pHit.normal, extAlb, pHit.metalness, numLights);
-            if (params.tuning.w > 0.5 && pHit.metalness < 0.98) {
-              extRad = extRad + evalEnvRadianceRough(pHit.normal, sunDir, 0.95) * (0.55 * extAlb * (1.0 - pHit.metalness));
-            }
-          }
-          hasExt = true;
-        }
-        if (hasExt) {
-          let pCos = ndlP * INV_PI;
-          let pDiffProp = evalDiffuseProposalPdf(worldNorm, guideDirN, pDir, useGuidedN);
-          let misPortal = pPortal / max(pPortal + pDiffProp, 1e-6);
-          emiDiffIrrad = emiDiffIrrad + min((extRad / pPortal) * pCos * misPortal, vec3<f32>(24.0));
-        }
-      }
-    } else if (!guide.sheltered && params.tuning.w > 0.5 && params.envCdfInfo.w > 0.5) {
-      let envExpGain = max(params.skyColor.w, 0.002);
-      let hdriCandMode = (params.counts2.z >> 1u) & 3u;
-      let numEnvCand = select(
-        select(4u, 2u, hdriCandMode == 1u),
-        1u,
-        hdriCandMode >= 2u
-      );
-      var wSumEnv = 0.0;
-      var chosenEnvDir = vec3<f32>(0.0, 1.0, 0.0);
-      var chosenEnvContrib = vec3<f32>(0.0);
-      var chosenEnvW = 0.0;
-
-      for (var ec = 0u; ec < numEnvCand; ec = ec + 1u) {
-        var uEnv = pixelR2Sample(px, frame, 23u + ec * 2u);
-        if (qr_control || qr_combined) {
-          uEnv = stratifiedSkySample(px,params.counts.z,23u + ec * 2u,qrScreenSeed,max(1u,u32(params.envCdfInfo.y+0.5)));
-        }
-        let uSel = randIndep(px, frame, 79u + ec);
-        var envS:EnvSample;
-        if(qr_guidedSky && guide.window.w>0.){
-          uEnv=checkerLattice(px,params.counts.z,qrScreenSeed ^ (0x84aa9323u + 31u*ec));
-          envS=sampleWindow(guide.window,uEnv);
-        }else{envS=sampleHdriAlias(uEnv);}
-        let ndlE = dot(worldNorm, envS.dir);
-        if (ndlE > 0.002 && envS.pdf > 1e-5) {
-          let envExp = envS.rad * envExpGain;
-          let pCos = ndlE * INV_PI;
-          let pDiffProp = evalDiffuseProposalPdf(worldNorm, guideDirN, envS.dir, useGuidedN);
-          let misW = envS.pdf / max(envS.pdf + pDiffProp, 1e-6);
-          let candContrib = (envExp / envS.pdf) * pCos * misW;
-          let wC = calcLuma(candContrib);
-          if (wC > 1e-7) {
-            wSumEnv = wSumEnv + wC;
-            if (chosenEnvW <= 0.0 || uSel * wSumEnv < wC) {
-              chosenEnvDir = envS.dir;
-              chosenEnvContrib = candContrib;
-              chosenEnvW = wC;
-            }
-          }
-        }
-      }
-
-      if (wSumEnv > 1e-7 && chosenEnvW > 1e-7) {
-        if (!traceAnyHit(origin, chosenEnvDir, rayTMin, 140.0)) {
-          let risScale = wSumEnv / (f32(numEnvCand) * chosenEnvW);
-          emiDiffIrrad = emiDiffIrrad + min(chosenEnvContrib * risScale, vec3<f32>(18.0));
-        }
-      }
-    }
-  }
-
-  // Backlit Botanical / Fruit / Marble / Human Skin Subsurface Scattering (SSS)
-  let sssWeight = max(-matExtra.r, 0.0);
-  if (work.z == 0u && sssWeight > 0.05 && numLights > 0u) {
-    let profile = scatterId(matExtra.a);
-    let thickness = scatterDepth(matExtra.a);
-    let radius = scatterRadius(profile);
-    let thin = thinScatter(profile);
-    let objectId = u32(matExtra.b + 0.5);
-    let sssLightCount = min(numLights, 3u);
-
-    for (var sLi = 0u; sLi < sssLightCount; sLi = sLi + 1u) {
-      let Ls = params.lights[sLi];
-      let uSss = blueR2Sample(px, frame, 1u + sLi * 3u);
-      var lDirSss = vec3<f32>(0.0, 1.0, 0.0);
-      var lightFluxSss = vec3<f32>(0.0);
-      var maxLT = 0.0;
-      var validSssL = false;
-
-      if (Ls.posType.w < 0.5) {
-        var lPos = Ls.posType.xyz;
-        if (Ls.posType.w < -0.5) { lPos = rectPosition(Ls, params.rects[sLi], uSss); }
-        let toL = lPos - worldPos;
-        let d2 = dot(toL, toL);
-        let d = sqrt(max(d2, 1e-4));
-        lDirSss = toL / d;
-        lightFluxSss = Ls.colorInt.xyz / max(d2, 0.08);
-        if (Ls.posType.w < -0.5) { lightFluxSss *= rectCosine(params.rects[sLi], lDirSss); }
-        maxLT = max(d - 0.015, 0.005);
-        validSssL = true;
-      } else {
-        let lenL = length(Ls.posType.xyz);
-        if (lenL > 1e-5) {
-          lDirSss = Ls.posType.xyz / lenL;
-          lightFluxSss = Ls.colorInt.xyz;
-          maxLT = 140.0;
-          validSssL = true;
-        }
-      }
-
-      if (!validSssL) { continue; }
-      let back = dot(-geomNorm, lDirSss);
-      if (back <= 0.0) { continue; }
-      let inside = worldPos - geomNorm * max(0.0002, baseOff);
-      var beyond = inside;
-      var travel = 0.0;
-      var tint = exp(-vec3<f32>(thickness) / max(radius.xyz, vec3<f32>(0.25)));
-      if (!thin) {
-        // A solid has an exit surface. A nearby object or another front
-        // face cannot serve as that exit, even when its profile matches.
-        let mfp = radius.w * (1.5 + thickness * 6.0);
-        let exitHit = traceClosestHit(inside, lDirSss, 0.0001, min(maxLT, 5.0 * mfp));
-        if (!exitHit.hit || exitHit.isFrontFace || objectId == 0u || exitHit.objectId != objectId) { continue; }
-        travel = exitHit.t;
-        beyond = exitHit.pos + lDirSss * max(0.0004, baseOff);
-        tint = exp(-vec3<f32>(travel / mfp) / radius.xyz);
-      }
-      if (!traceAnyHit(beyond, lDirSss, 0.00035, max(0.0005, maxLT - travel))) {
-        let irradiance = lightFluxSss * tint * (back * sssWeight * INV_PI);
-        emiDiffIrrad += min(irradiance, vec3<f32>(18.0));
-      }
-    }
-  }
-
-  // Odd parity writes W=0, M=0 for diffuse pixels (ReSTIR gathers temporal + 4 fresh even neighbors), sentinel for pure metal
-  var offRes = emptyRes;
-  var aoVal = 1.0;
-  if (metalness < 0.94) {
-    offRes.hitPosW = vec4<f32>(0.0);
-    offRes.hitNormM = vec4<f32>(0.0);
-    offRes.radGeom = vec4<f32>(0.0);
-    aoVal = -1.0;
-  }
-  if (work.z == 0u) {
-    writeCandidate(flatIdx,offRes);
-    textureStore(rawEmiNeeOut, outCoord, vec4<f32>(emiDiffIrrad, 1.0));
-  } else {
-    carryDiffuse(work);
-  }
-
-  // Demodulated wide dielectric reflections can share one sample in a
-  // trace pair. Narrow or directional lobes always keep their own ray.
-  if(qr_shareGloss && numEmi==0u && roughness>=.38 && roughness<.70 &&
-     metalness<=.12 && abs(matExtra.r)<.05 && ndv>.18 && work.z==0u){
-    var lanes=15u;
-    if(qr_checkGloss){lanes=glossPair(outCoord,worldPos,wn,textureLoad(geomNormTex,fullCoord,0));}
-    if(lanes!=0u){
-      // The ray extent is at most 120. Integers 512..527 are represented
-      // exactly by f16. Only the temporal pass consumes this raw tag.
-      textureStore(rawDirectOut,outCoord,vec4f(shadowVis,aoVal));
-      textureStore(rawSpecOut,outCoord,vec4f(0,0,0,512.+f32(lanes)));
-      return;
-    }
-  }
-  conicEnabled=conicRoom() && !isSSS && roughness<.24 && metalness<=.12 && matExtra.r<=.05 &&
-    numLights>0u && params.lights[0].posType.w>.5 && max(abs(f0.x-f0.y),abs(f0.x-f0.z))<.001;
-    conicBase=worldPos;conicPixel=fullCoord;conicShare=0.;
-    let spec4 = evalIndirectSpecular(
-    origin, worldNorm, geomNorm, viewDir, ndv, roughness, metalness, f0, fresnelDemod,
-    matExtra.g, sunDir, px, frame, numLights, numEmi
-  );
-  if (metalness >= 0.94) {
-    let absSpecHit = abs(spec4.a);
-    aoVal = select(smoothstep(0.0, 0.85, absSpecHit), 1.0, absSpecHit > 25.0 || absSpecHit < 0.001);
-  }
-  let totalSpecDemod = storeSpecular((emiSpec / fresnelDemod) + spec4.rgb, fresnelDemod, roughness);
-
-  if(correctionPacket.w!=0u && correctionRoom()){
-    candidateRes[correctionStart()+flatIdx]=correctionPacket;
-  }
-  if(conicShare>0.){candidateRes[conicOffset(params.counts.z)+flatIdx]=vec4u(conicVec,bitcast<u32>(conicAmp));}
-  textureStore(rawDirectOut, outCoord, vec4<f32>(shadowVis, aoVal));
-  textureStore(rawSpecOut, outCoord, vec4<f32>(totalSpecDemod, spec4.a));
 }
 
 fn worldSeed(p: vec3f, n: vec3f) -> vec4f {

@@ -1,11 +1,13 @@
 // Verify the actual two showcase scenes using the packaged SDK and no
 // presentation clock. Time a steady-state queue with at most 2 frames
 // in flight. Capture the first, moving and held images outside timing.
+import { courtMotion } from './court-motion.mjs'
 import { scenes } from './load-showcase.mjs'
+import { measureReplay } from './measure-replay.mjs'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { PerspectiveCamera, Vector3 } from 'three/webgpu'
-import { QuasiRayRenderer } from '../dist-sdk/index.js'
+import {pathToFileURL} from 'node:url'
 import { gpuTarget } from './gpu-target.mjs'
 import assert from 'node:assert/strict'
 import {createCanvas,ImageData} from '@napi-rs/canvas'
@@ -18,7 +20,7 @@ import {DataTexture} from 'three/webgpu'
 import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js'
 
 
-async function scanStudio(setupStudio){
+async function scanStudio(setupStudio,world){
   globalThis.self={...globalThis.self,URL}
   globalThis.document??={createElement:()=>createCanvas(2,2)}
   globalThis.createImageBitmap=async blob=>{
@@ -28,7 +30,7 @@ async function scanStudio(setupStudio){
     return c
   }
   const parser=new GLTFLoader()
-  const studio=await setupStudio(()=>{},{
+  const studio=await setupStudio(world,()=>{},{
     async loadAsync(url){
       const bytes=await readFile(new URL('../public'+url,import.meta.url))
       return parser.parseAsync(bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.length),'')
@@ -53,23 +55,40 @@ async function scanStudio(setupStudio){
     }
   })
   if(textures.size<12)throw Error('Some scan textures are missing ('+textures.size+')')
-  return studio
 }
 const width=1920,height=1080
 // Optional offline control. Sleep briefly inside the timed region while
 // Dawn is busy to test whether rapid Node fence polling affects throughput.
 // Both runs require real queue completion and record every frame, even stalls.
 const daylight=process.argv.includes('--daylight')
+const mixed=process.argv.includes('--mixed'),lights=process.argv.includes('--lights')
+const columnOnly=process.argv.includes('--column')
+assert(Number(daylight)+Number(mixed)+Number(lights)+Number(columnOnly)<=1,'Choose only one replay mode')
+const single=mixed||lights||columnOnly
 const pace=process.argv.includes('--pace')
-const signal=new Int32Array(new SharedArrayBuffer(4))
-const frames=Number(process.env.REPLAY_FRAMES??180)
-assert(Number.isSafeInteger(frames)&&frames>=30&&frames<=1800)
-const quant=(a,p)=>+a[Math.ceil(a.length*p)-1].toFixed(3)
-function summary(a){
-  const sorted=[...a].sort((a,b)=>a-b)
-  return {fps:+(1000*a.length/a.reduce((x,y)=>x+y,0)).toFixed(1),p50:quant(sorted,.5),
-    p95:quant(sorted,.95),p99:quant(sorted,.99),max:quant(sorted,1),late:a.filter(x=>x>1000/60).length}
+const pollBackoff=process.argv.includes('--poll-backoff')
+const profile=process.argv.includes('--profile')
+const startup=process.argv.includes('--startup')
+const serialAssets=process.argv.includes('--serial-assets')
+const asyncScene=process.argv.includes('--async-scene')
+assert(!asyncScene || (startup&&!serialAssets),'Use --async-scene with --startup and without --serial-assets')
+const studioOnly=process.argv.includes('--studio')
+const assetDelay=Number(process.env.ASSET_DELAY_MS??0)
+assert(Number.isSafeInteger(assetDelay)&&assetDelay>=0&&assetDelay<=60000&&(!assetDelay||startup),
+  'ASSET_DELAY_MS simulates 0–60000 ms of model latency in --startup only')
+assert(!(studioOnly&&(daylight||single)),'Choose a court or a studio trajectory')
+const compare=process.argv.includes('--compare-motion')
+const reference=process.env.QUASIRAY_REFERENCE
+if(compare){
+  assert(reference,'Set QUASIRAY_REFERENCE to the previous SDK for --compare-motion')
+  assert(!startup&&!profile&&!pace&&!pollBackoff&&!process.argv.includes('--preview'),
+    'Run the hash comparison separately from previews and timing')
 }
+const current=new URL('../dist-sdk/index.js',import.meta.url).href
+const prior=reference?pathToFileURL(reference).href:null
+if(compare)assert.notEqual(prior,current,'Choose an earlier build, not the current SDK')
+const frames=Number(process.env.REPLAY_FRAMES??(single?360:180))
+assert(Number.isSafeInteger(frames)&&frames>=30&&frames<=1800)
 function capture(gpu,pixels,name){
   let min=255,max=0
   for(let i=0;i<pixels.length;i+=4){
@@ -91,12 +110,29 @@ async function run(){
   const gpu=await gpuTarget(width,height)
   const arch=gpu.adapter
   const up=new Vector3(0,1,0)
-  try{
-    for(const studio of daylight?[false]:[false,true]){
+  // One device and the same flight path. The optional readbacks are
+  // serialized outside the timing mode and retain only digests.
+  async function play(entry,check){
+    const {QuasiRayRenderer}=await import(entry)
+    for(const studio of studioOnly?[true]:(daylight||single)?[false]:[false,true]){
       const name=studio?'studio':daylight?'daylight':'court'
       const start=performance.now()
-      const world=studio?await scanStudio(s.setupStudio):s.makeCourt()
-      const space=new s.Space(world),balls=new s.LightBalls(space)
+      const world=studio?new s.World():s.makeCourt()
+      // Older SDKs load the full scene before init. The candidate should
+      // render the same first frame when preparation and loading overlap.
+      const overlap=studio ? (entry===current || asyncScene) && !serialAssets : asyncScene
+      let space,balls,assetMs
+      const setup=async()=>{
+        const begin=performance.now()
+        if(studio){
+          if(assetDelay)await new Promise(done=>setTimeout(done,assetDelay))
+          await scanStudio(s.setupStudio,world)
+        }
+        space=new s.Space(world)
+        balls=new s.LightBalls(space)
+        if(studio)assetMs=Math.round(performance.now()-begin)
+      }
+      if(!studio || !overlap)await setup()
       const camera=new PerspectiveCamera(40,width/height,.035,100),target=new Vector3()
       if(studio){
         s.fitStudio(camera,width/height)
@@ -110,6 +146,19 @@ async function run(){
           s.lightCourt(world,'daylight',angle,elevation,power)
         }else s.seedCourt(balls,camera,target)
       }
+      // Present the same court to the SDK as an asynchronous model. Only
+      // its availability changes. Keep the rig, geometry order and camera.
+      let loadScene=setup
+      if(!studio && overlap){
+        const children=world.scene.children.slice()
+        world.scene.remove(...children)
+        loadScene=async scene=>{
+          const begin=performance.now()
+          if(assetDelay)await new Promise(done=>setTimeout(done,assetDelay))
+          scene.add(...children)
+          assetMs=Math.round(performance.now()-begin)
+        }
+      }
       const renderer=gpu.newRenderer()
       const gi=new QuasiRayRenderer(renderer,world.scene,camera,{
         lighting:'dynamic',quality:'ultra',autoExposure:false,
@@ -117,10 +166,27 @@ async function run(){
         dynamicObjects:[...world.objects.values()],
         bloom:{strength:.022},lensOptics:{vignette:.18}
       })
+      let index=0
+      async function draw(stage){
+        await gpu.renderFrame(gi)
+        if(check){
+          const digest=createHash('sha256').update(await gpu.pixels()).digest('hex')
+          check(name+' '+stage+' frame '+(++index),digest)
+        }
+      }
       try{
-        await gi.init()
+        const beginInit=performance.now()
+        if(overlap)await gi.init({loadScene})
+        else await gi.init()
+        const initMs=Math.round(performance.now()-beginInit)
         gi.notifyLightChanged()
-        for(let i=0;i<6;i++)await gpu.renderFrame(gi)
+        await draw('initial')
+        const firstFrameMs=Math.round(performance.now()-beginInit)
+        const totalFirstMs=Math.round(performance.now()-start)
+        // Read after the first queue drain. A warm image alone could hide
+        // a different first-frame grid, exposure or missing scene light.
+        const initial=startup?capture(gpu,await gpu.pixels(),name+'-first'):undefined
+        for(let i=1;i<6;i++)await draw('opening')
         const prepMs=Math.round(performance.now()-start)
         const first=capture(gpu,await gpu.pixels(),name+'-opening')
         const info=gi.getStats()
@@ -129,9 +195,17 @@ async function run(){
         assert.equal(grid.displayW,width);assert.equal(grid.displayH,height)
         assert.equal(grid.renderW,width);assert.equal(grid.renderH,height)
         assert.equal(grid.traceW,640);assert.equal(grid.traceH,360)
+        if(startup){
+          console.log(JSON.stringify({name,arch,grid,initMs,firstFrameMs,totalFirstMs,assetMs,
+            assetDelayMs:(studio||overlap)?assetDelay:0,overlap,initial,sixth:first}))
+          assert.deepEqual(gpu.errors,[])
+          continue
+        }
         const arm=camera.position.clone().sub(target)
-        for(const pose of (studio?['key','lights']:['orbit','lights'])){
-          if(pose==='lights'){
+        const move=mixed||columnOnly?courtMotion(world,camera,target,{columnOnly}):null
+        const poses=single?[mixed?'mixed':columnOnly?'column':'lights']:studio?['key','lights']:['orbit','lights']
+        for(const pose of poses){
+          if(pose==='lights' && !single){
             if(studio){
               s.lightStudio(world,-50,.105,0xfffaff)
               gi.settings.hdriExposure=.165
@@ -139,11 +213,10 @@ async function run(){
             }else s.seedCourt(balls,camera,target)
             gi.notifyLightChanged()
           }
-          for(let i=0;i<20;i++)await gpu.renderFrame(gi)
-          const ms=[],stalls=[]
-          let last=null,rest=1
-          for(let i=0;i<frames;i++){
-            const begin=performance.now()
+          // Single-leg modes share the browser's opening trio and 30 warmup frames.
+          for(let i=0;i<(single?24:20);i++)await draw(pose+' warmup')
+          const advance=i=>{
+            if(move)move(i,frames)
             if(pose==='orbit'){
               const angle=.42*(.5-.5*Math.cos(Math.PI*i/(frames-1)))
               camera.position.copy(arm).applyAxisAngle(up,-angle).add(target)
@@ -154,36 +227,44 @@ async function run(){
               balls.advance(.5/60)
               assert.equal(balls.count,daylight && pose==='orbit'?0:3)
             }
-            gi.notifyLightGliding()
-            gi.render()
-            const submit=performance.now()-begin
-            const done=gpu.device.queue.onSubmittedWorkDone()
-            if(last){
-              if(pace && rest>0)Atomics.wait(signal,0,0,rest)
-              const wait=performance.now()
-              await last
-              const pending=performance.now()-wait
-              rest=Math.min(24,Math.max(0,rest+Math.min(2,(pending-.4)*.65)))
-            }
-            last=done
-            if(i===frames-1)await done
-            await new Promise(resolve=>setImmediate(resolve))
-            if(gpu.errors.length)throw Error(gpu.errors[0])
-            const dt=performance.now()-begin
-            if(dt>40 && stalls.length<8) stalls.push({frame:i,submitMs:+submit.toFixed(2),dtMs:+dt.toFixed(2)})
-            ms.push(dt)
           }
+          if(check){
+            for(let i=0;i<frames;i++){
+              advance(i)
+              gi.notifyLightGliding()
+              await draw(pose+' moving')
+            }
+            assert.notEqual(capture(gpu,await gpu.pixels(),name+'-'+pose),first)
+            for(let i=0;i<24;i++)await draw(pose+' held')
+            assert.deepEqual(gpu.errors,[])
+            continue
+          }
+          const measured=await measureReplay(gpu,gi,{frames,profile,pace,pollBackoff},advance)
           const moving=capture(gpu,await gpu.pixels(),name+'-'+pose)
           assert.notEqual(moving,first)
           for(let i=0;i<24;i++)await gpu.renderFrame(gi)
           const held=capture(gpu,await gpu.pixels(),name+'-'+pose+'-held')
           console.log(JSON.stringify({name,pose,arch,pace,version:info.version,prepMs,frames,grid,triangles:info.triangles,
-            links:info.worldLighting,giMs:gi.getStats().gpuGiMs,stalls,first,moving,held,...summary(ms)}))
+            links:info.worldLighting,giMs:gi.getStats().gpuGiMs,first,moving,held,...measured,
+            ...(profile?{initMs,firstFrameMs}:{})}))
         }
       }finally{
-        gi.dispose();renderer.dispose();balls.dispose();space.dispose();world.dispose()
+        gi.dispose();renderer.dispose();balls?.dispose();space?.dispose();world.dispose()
       }
     }
+  }
+  try{
+    if(!compare)return await play(startup&&prior?prior:current)
+    const expected=new Map()
+    await play(prior,(label,digest)=>expected.set(label,digest))
+    const total=expected.size
+    assert(total>frames,'Missing reference frames')
+    await play(current,(label,digest)=>{
+      assert.equal(digest,expected.get(label),'Frame mismatch at '+label)
+      expected.delete(label)
+    })
+    assert.equal(expected.size,0,'Missing candidate frames')
+    console.log('Matched '+total+' frames at 1920 × 1080 Ultra against '+reference)
   }finally{gpu.dispose()}
 }
 run().then(()=>process.exit(0),e=>{console.error(String(e.stack||e).replace(/data:text\/javascript;base64,[A-Za-z0-9/+=]+/g,'showcase-scenes'));process.exit(1)})

@@ -236,7 +236,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       let prevUV = uv + motionUV;
       let motion = length(motionUV * volSizeF);
 
-      if (prevUV.x > 0.001 && prevUV.x < 0.999 && prevUV.y > 0.001 && prevUV.y < 0.999) {
+      if (historyOnScreen(prevUV)) {
         let pCoordF = prevUV * volSizeF - vec2<f32>(0.5);
         let p0 = vec2<i32>(floor(pCoordF));
         let frac = clamp(pCoordF - vec2<f32>(p0), vec2<f32>(0.0), vec2<f32>(1.0));

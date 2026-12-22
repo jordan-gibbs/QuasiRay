@@ -51,29 +51,8 @@ fn directionalSlot(p: vec3f, key: f32) -> u32 {
   return slot;
 }
 
-// buildMobileGrid stores eight nearby IDs per cell in the rigid frame. Only
-// the inverse transform changes. Receiver positions, area, normals and links
-// are refitted by the existing mobile world solve before the trace dispatch.
-struct DirectionalCell {
-  ids: vec4u,
-  toBoundary: vec3f,
-}
-
-fn directionalCell(p: vec3f, slot: u32) -> DirectionalCell {
-  // As in reflectedMobileCell, address from the tail. An optional field
-  // may live between the angular table and this rigid grid.
-  let base = arrayLength(&hashMeta) - 132u * (params.counts2.w - slot);
-  let lo = bitcast<vec3f>(vec3u(hashMeta[base], hashMeta[base + 1u].x));
-  let inv = bitcast<vec3f>(vec3u(hashMeta[base + 2u], hashMeta[base + 3u].x));
-  let rest = (params.instances[slot].invMatrix * vec4f(p, 1.0)).xyz;
-  let uvw = (rest - lo) * inv;
-  if (any(uvw < -0.003 * inv) || any(uvw > vec3f(1.0) + 0.003 * inv)) {
-    return DirectionalCell(vec4u(0xffffffffu), vec3f(0.0));
-  }
-  let ijk = vec3u(clamp(4.0 * uvw, vec3f(0.0), vec3f(3.0)));
-  let row = base + 4u + 2u * (ijk.x + 4u * ijk.y + 16u * ijk.z);
-  let edge = min(uvw, vec3f(1.0) - uvw) / inv;
-  return DirectionalCell(vec4u(hashMeta[row], hashMeta[row + 1u]), edge);
+fn directionalCell(p:vec3f,slot:u32)->DirectionalCell{
+  return mobileCellAt(p,slot,params.counts2.w);
 }
 
 // Near a support edge the receiving patch can see a different blocker from

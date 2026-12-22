@@ -15,7 +15,7 @@ class PairedUpscaler extends UpscalerCore<GPUTexture>{
   }
 }
 
-import { GAUSSIAN_BYTES, GaussianProxyHierarchy } from '../proxy/meshToGaussianProxy';
+import { buildGaussianProxyFromScene, GAUSSIAN_BYTES, GaussianProxyHierarchy } from '../proxy/meshToGaussianProxy';
 import {
   buildGaussianHashGrid,
   buildGpuSceneBvh,
@@ -46,6 +46,7 @@ import surfaceHitWGSL from './shaders/surfaceHit.wgsl?raw';
 import traversalStackWGSL from './shaders/traversalStack.wgsl?raw';
 import traceDielectricWGSL from './shaders/traceDielectric.wgsl?raw';
 import { VISIT_BYTES,packVisits } from './instancePackets';
+import { SHADOW_BOUND_FLOATS } from './shadowBounds';
 import instanceVisitsWGSL from './shaders/instanceVisits.wgsl?raw';
 import bvhCommonWGSL from './shaders/bvhCommon.wgsl?raw';
 import reconstructPos32WGSL from './shaders/reconstructPos32.wgsl?raw';
@@ -57,15 +58,19 @@ import directionalStoreWGSL from './shaders/directionalStore.wgsl?raw';
 import directionalLookupWGSL from './shaders/directionalLookup.wgsl?raw';
 import sweptShadowWGSL from './shaders/sweptShadow.wgsl?raw';
 import { WorldTransport, directionalStride, unchangedVisibility } from './worldTransport';
+import causticGridWGSL from './shaders/causticGrid.wgsl?raw';
 import causticSplatsWGSL from './shaders/causticSplats.wgsl?raw';
 import reflectionBandWGSL from './shaders/reflectionBand.wgsl?raw';
 import lensVisibilityWGSL from './shaders/lensVisibility.wgsl?raw';
 import standardContactWGSL from './shaders/standardContact.wgsl?raw';
 import hybridTraceWGSL from './shaders/hybridTrace.wgsl?raw';
+import polishedMetalWGSL from './shaders/polishedMetal.wgsl?raw';
+import shadowBoundsWGSL from './shaders/shadowBounds.wgsl?raw';
 import sunHullWGSL from './shaders/sunHull.wgsl?raw';
 import {SunHull} from './sunHull';
 import {packAreaSources} from './areaVisibility';
 import { SunHistory } from './sunHistory';
+import { packContactMotion } from './contactMotion';
 import sunHistoryWGSL from './shaders/sunHistory.wgsl?raw';
 import contactVisibilityWGSL from './shaders/contactVisibility.wgsl?raw';
 import coneVisibilityWGSL from './shaders/coneVisibility.wgsl?raw';
@@ -111,7 +116,8 @@ import stratifiedSampleWGSL from './shaders/stratifiedSample.wgsl?raw';
 import pairedDiskWGSL from './shaders/pairedDisk.wgsl?raw';
 import diffuseTilesWGSL from './shaders/diffuseTiles.wgsl?raw';
 import { buildMobileGrid, buildMobileReceivers } from './mobileReceivers';
-import mobileLookupWGSL from './shaders/mobileLookup.wgsl?raw';
+import rigidGridWGSL from './shaders/rigidGrid.wgsl?raw';
+import mobileHelpersWGSL from './shaders/mobileLookup.wgsl?raw';
 import svgfAtrousWGSL from './shaders/svgfAtrous.wgsl?raw';
 import volumetricFogWGSL from './shaders/volumetricFog.wgsl?raw';
 import upsampleTaaWGSL from './shaders/upsampleAndTaa.wgsl?raw';
@@ -244,11 +250,11 @@ export class HybridGaussianPtEngine {
   private surfelPipeline!: GPUComputePipeline;
   private readonly directField?: DirectField;
   private readonly solar?: SunHistory;
-  private solarBuffer?: GPUBuffer;
+  private nativeVisibilityBuffer?: GPUBuffer;
   private hull?: SunHull;
-  private fitPipeline?: GPUComputePipeline;
-  private causticTracePipeline!: GPUComputePipeline;
-  private causticResolvePipeline!: GPUComputePipeline;
+  private fitPipeline?: ScenePipeline;
+  private causticTracePipeline: ScenePipeline;
+  private causticResolvePipeline: ScenePipeline;
   private ticketBuffer: GPUBuffer | null = null;
   private schedulePipeline!: GPUComputePipeline;
   private traceJobs: GPUTexture | null = null;
@@ -272,10 +278,12 @@ export class HybridGaussianPtEngine {
   private readonly movingCoverage?: SkyCoverage;
   private gameResolveActive = false;
   private gameResolvePipeline?: GPUComputePipeline;
-  private metalPipeline?: GPUComputePipeline;
-  private mirrorPipeline?: GPUComputePipeline;
+  private metalPipeline?: ScenePipeline;
+  private mirrorPipeline?: ScenePipeline;
   private hasMirror=false;
-  private hasGloss=false; private hasLocalPolish=false;
+  private hasGloss=false;
+  private hasLocalPolish=false;
+  private hasNativePolish=false;
   private readonly refineMetal:boolean;
   private readonly weave:boolean;
   // Only bias base-color gradients when the temporal sampler can combine
@@ -284,19 +292,29 @@ export class HybridGaussianPtEngine {
     return this.weave && jittered && !lens && !this.hasRefractor && !this.hasSssMaterials ? .54 : 1;
   }
   private readonly opticalPass:boolean;
-  private contactPipeline?: GPUComputePipeline;
-  private larchPair?:GPUComputePipeline;
-  private larchGuide?:GPUComputePipeline;
+  private contactPipeline?: ScenePipeline;
+  private larchGuide?: ScenePipeline;
   private larchTable?:GPUBuffer;
   private reflectionLinks?: GPUComputePipeline;
   private linkCount=0;
   private visibilityPipeline?: GPUComputePipeline;
   private additionalPipeline?:GPUComputePipeline;
-  private finiteGuide?:GPUComputePipeline;
-  private finiteReceiver?:GPUComputePipeline;
+  private additionalFilter?:GPUComputePipeline;
+  private finiteGuide?: ScenePipeline;
+  private finiteProject?: ScenePipeline;
+  private finiteSample?: ScenePipeline;
+  private finiteGather?: ScenePipeline;
+  private finiteReceiver?: ScenePipeline;
   private readonly quadLights:boolean;
   private readonly sourceLanes:number;
-  private windowPipeline?:GPUComputePipeline;
+  private countGlass?: ScenePipeline;
+  private traceWindows?: ScenePipeline;
+  private windowPipeline?: ScenePipeline;
+  private opticalValid=false;
+  // Opaque TLAS slots changed since the glass paths were captured.
+  private opticalEdits=0;
+  private opticalDepthKey=0;
+  private readonly opticalProjection=new THREE.Matrix4();
   private readonly layerCoverage:boolean;
   private readonly reconstructLayers:boolean;
   private readonly resolveEconomy:boolean;
@@ -513,7 +531,6 @@ export class HybridGaussianPtEngine {
   private atlasRects = new Float32Array(MAX_ATLAS_TEXTURES * 4);
   private transCenter = new THREE.Vector3();
   private transRadius = 0;
-  private readonly extentCenter = new THREE.Vector3();
   private instanceCount = 1;
   private instanceUniformData = new Float32Array(MAX_TLAS_INSTANCES * TLAS_INSTANCE_FLOATS);
   private interiorAperture: InteriorApertureDescriptor | null = null;
@@ -575,10 +592,15 @@ export class HybridGaussianPtEngine {
   private scratchReconstructAb = new ArrayBuffer(304 + (MAX_TLAS_INSTANCES - 1) * DYN_MOTION_FLOATS * 4);
   private readonly packetTraversal:boolean;
   private scratchSurfelAb = new ArrayBuffer(3200+VISIT_BYTES);
-  private scratchCausticAb = new ArrayBuffer(2880);
-  private scratchTraceAb = new ArrayBuffer(4288+VISIT_BYTES+16);
+  private readonly causticWords = new Uint32Array(2880 / 4);
+  private readonly causticFloats = new Float32Array(this.causticWords.buffer);
+  private readonly submittedCaustics = new Uint32Array(this.causticWords.length);
+  private scratchTraceAb = new ArrayBuffer(4288+VISIT_BYTES+16+MAX_TLAS_INSTANCES*(SHADOW_BOUND_FLOATS+4)*4);
+  private readonly transmissionSpheres = new Float32Array(this.scratchTraceAb,
+    4288 + VISIT_BYTES + 16 + MAX_TLAS_INSTANCES * SHADOW_BOUND_FLOATS * 4);
   private scratchRestirAb = new ArrayBuffer(2752+VISIT_BYTES);
   private scratchTemporalAb = new ArrayBuffer(288+MAX_TLAS_INSTANCES*32);
+  private readonly temporalBoxes = new Float32Array(this.scratchTemporalAb,288);
   private scratchAtrousAb = new ArrayBuffer(96);
   private readonly areaSources?:Float32Array;
   private scratchVolAb = new ArrayBuffer(3088);
@@ -618,6 +640,7 @@ export class HybridGaussianPtEngine {
   private readonly cosineTrial: boolean;
   public get worldSupported() { return this.world.planned; }
   public fitsWorld(receivers: number) { return this.world.fits(receivers); }
+  public get receiverCount() { return this.l0Count; }
   public get worldStatus() { return this.world.status; }
   constructor(device: GPUDevice, worldLighting = false, experiment?: LightingExperiment, initialScene?: THREE.Scene) {
     this.device = device;
@@ -747,10 +770,11 @@ export class HybridGaussianPtEngine {
     if (worldLighting && usesFieldReuse(experiment?.variant)) {
       this.directField = new DirectField(experiment?.variant === 'prismBank' || experiment?.variant === 'prismStore');
     }
+    const mobileLookupWGSL = rigidGridWGSL + '\n' + mobileHelpersWGSL;
     const surfelModule = makeModule('Surfel lighting', [bvhCommonWGSL,instanceVisitsWGSL,sweptShadowWGSL,fieldBinding(!!this.directField),directFieldWGSL,updateSurfelWGSL,
       worldLighting ? [mobileLookupWGSL,worldTransportWGSL,storeSource].join('\n') : ''].join('\n'));
-    const causticModule = makeModule('HybridCausticSplatsV9', bvhCommonWGSL + '\n' + causticSplatsWGSL);
-    const commonTrace = [bvhCommonWGSL, instanceVisitsWGSL, surfaceHitWGSL, traceDielectricWGSL, traversalStackWGSL, ''].join('\n');
+    const causticModule = makeModule('HybridCausticSplatsV9', [bvhCommonWGSL, causticGridWGSL, causticSplatsWGSL].join('\n'));
+    const commonTrace = [bvhCommonWGSL, instanceVisitsWGSL, surfaceHitWGSL, traceDielectricWGSL, traversalStackWGSL, shadowBoundsWGSL, ''].join('\n');
     const windows=usesWindowVisibility(experiment?.variant);
     this.packetTraversal=usesVisitPacket(experiment?.variant);
     const slots=usesLightSlots(experiment?.variant);
@@ -759,7 +783,7 @@ export class HybridGaussianPtEngine {
     const hull=usesHull(experiment?.variant);
     this.hullCapable=hull;
     const noHull='fn hullVisits(node:u32,q:vec3f,z:f32)->vec4u{return vec4u(0u);}';
-    const glassModule = makeModule('GlassTransport', commonTrace + noHull+'\n'+pairedDiskWGSL+'\n'+glassTraceWGSL+(windows?'':'\nfn diskVisibility(o:vec3f,d:vec3f,r:f32,lo:f32,hi:f32,solar:bool,first:bool)->f32{return -1.;}\n')+
+    const glassModule = makeModule('GlassTransport', commonTrace + noHull+'\n'+pairedDiskWGSL+'\n'+mobileLookupWGSL+'\n'+glassTraceWGSL+(windows?'':'\nfn shareOptical(n:vec4f,p:vec4f,am:vec4f)->bool{return false;}\nfn diskVisibility(o:vec3f,d:vec3f,r:f32,lo:f32,hi:f32,solar:bool,first:bool)->f32{return -1.;}\n')+
       (slots?'\n'+additionalLightsWGSL:'')+(windows?'\n'+(experiment?.variant==='prismWeave'?lensVisibilityWGSL:usesOpticalShadow(experiment?.variant) && (experiment?.variant==='prismDiskEdge'||experiment?.variant==='prismLink')?coneVisibilityWGSL:
         'fn diskVisibility(o:vec3f,d:vec3f,r:f32,lo:f32,hi:f32,solar:bool,first:bool)->f32{return -1.0;}')+'\n'+windowVisibilityWGSL:''));
     const contacts=usesContactRays(experiment?.variant);
@@ -800,7 +824,7 @@ export class HybridGaussianPtEngine {
       }
     `:'fn usesGlossMean(p:vec2i,r:f32)->bool{return qr_freshLobe && r<0.55;}';
     const traceModule = makeModule('Hybrid1BounceTraceV15', [commonTrace, sampleScheduleWGSL,
-      stratifiedSampleWGSL, pairedDiskWGSL, scatteringWGSL, hybridTraceWGSL, mobileLookupWGSL, adaptiveCacheWGSL,
+      stratifiedSampleWGSL, pairedDiskWGSL, scatteringWGSL, polishedMetalWGSL, hybridTraceWGSL, mobileLookupWGSL, adaptiveCacheWGSL,
       lookupSource,hull?sunHullWGSL:noHull,contacts?(this.weave?contactVisibilityWGSL:standardContactWGSL)+'\n'+contactQuery:'',edgeSource,casterSourceWGSL,
       reflectedFieldWGSL,mirrors?mirrorDetailWGSL:'',
       contacts?(usesCone(experiment?.variant)?coneVisibilityWGSL:
@@ -1083,11 +1107,51 @@ fn beamGather(c:vec2i,m:vec4f,original:vec3f)->vec3f{
   }
   return angular;
 }
+// One ray per native glossy pixel. Pair adjacent samples on either side
+// of the center so each texel in the 13x13 footprint contributes once.
+// The singleton center row/column has half the mass of a bilinear pair.
+fn glossFootprint(c:vec2i,m:vec4f)->vec3f{
+  let size=vec2i(textureDimensions(prevWorldPosTex));
+  let inv=1./vec2f(size);
+  let key=textureLoad(geomNormTex,c,0).w;
+  let wn=textureLoad(worldNormTex,c,0);
+  let origin=textureLoad(worldPosTex,c,0).xyz;
+  let pixel=max(.00001,(-m.a-2.)*inv.y);
+  let alpha=max(.003,wn.w*wn.w);
+  let slope=.26/(alpha*alpha);
+  var sum=vec4f(0.);
+  for(var y=-3;y<=3;y++){
+    for(var x=-3;x<=3;x++){
+      let pair=vec2i(x,y);
+      let lo=2*pair-vec2i(pair>vec2i(0));
+      let upper=lo+vec2i(pair!=vec2i(0));
+      let offset=.5*vec2f(lo+upper);
+      let uv=(vec2f(c)+.5+offset)*inv;
+      let sample=textureSampleLevel(prevWorldPosTex,envSampler,uv,0.);
+      let tap=c+lo+vec2i(pair<vec2i(0));
+      let nn=textureLoad(worldNormTex,tap,0);
+      let delta=textureLoad(worldPosTex,tap,0).xyz-origin;
+      let visible=all(c+lo>=vec2i(0)) && all(c+upper<size) &&
+        abs(sample.w-m.w)<.008+pixel*22. && abs(nn.w-wn.w)<.095 &&
+        textureLoad(geomNormTex,tap,0).w==key &&
+        abs(dot(delta,nn.xyz+wn.xyz))<=pixel*2.2;
+      let dn=wn.xyz-nn.xyz;
+      let w=1./(1.+dot(dn,dn)*slope+.014*dot(offset,offset));
+      let mass=select(1.,.5,x==0)*select(1.,.5,y==0);
+      let weight=mass*w*w/(1.+.095*dot(sample.rgb,vec3f(.2126,.7152,.0722)));
+      sum+=select(vec4f(0.),vec4f(sample.rgb,1.)*weight,visible);
+    }
+  }
+  // Keep a valid local reflection on isolated slivers and silhouettes.
+  let center=mix(.55,0.,smoothstep(.045,.85,sum.w));
+  return (sum.rgb+m.rgb*center)/(sum.w+center);
+}
 fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
       let m=textureLoad(prevWorldPosTex,c,0);
       // The negative depth tag identifies a curved metal sample. It cannot
       // mix with a mirror (-1), an unretraced pixel (0) or a different layer.
       if(qr_filament && m.a < -2.0){
+        if((u32(params.reflections.w)&2048u)!=0u){return glossFootprint(c,m);}
         if((u32(params.reflections.w)&1024u)!=0u){
           let filtered=beamGather(c,m,v);
           if(filtered.x>=0.){return filtered;}
@@ -1117,28 +1181,53 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     // reprojection binds rgba32float positions there. Even a runtime branch
     // guarded by 'split' makes WebGPU infer a filtering sampler for it.
     const assembleTaa = (mirror: string) => makeModule('HybridUpsampleTaaV10',
-      [bvhCommonWGSL, scatteringWGSL, finiteGlossWGSL, upsampleTaaWGSL, moreLight,
+      [bvhCommonWGSL, scatteringWGSL, polishedMetalWGSL, finiteGlossWGSL, causticGridWGSL, upsampleTaaWGSL, moreLight,
        mirror, refineVisibility, casterSourceWGSL, contacts ? resolveSunWGSL : ''].join('\n'));
     const taaModule = assembleTaa(readMirror);
     const legacyModule = mirrors ? assembleTaa(noMirror) : taaModule;
     const bloomModule = makeModule('HybridOpticalBloomV20', opticalBloomWGSL);
     const particleRenderModule = makeModule('HybridParticleRenderV21', particleRenderWGSL);
 
-    // V25 Parallel Async WebGPU Pipeline Compilation: compiles all 18 compute/render shaders concurrently
-    // on Dawn worker threads WHILE scene GLTF/HDRI assets stream over the network!
+    // The native shadow passes are mutually exclusive at draw time. Keep the
+    // alternate descriptors available for edits without compiling both upfront.
+    if (mirrors) this.mirrorPipeline = new ScenePipeline(device, 'Reflected edges', traceModule, 'mirrorDetail');
+    if (this.refineMetal) this.metalPipeline = new ScenePipeline(device, 'Metal footprint',
+      makeModule('MetalFootprint', metalResolveWGSL), 'metalResolve');
+    if (windows) {
+      this.countGlass = new ScenePipeline(device, 'Visible glass area', glassModule, 'countOptical');
+      this.traceWindows = new ScenePipeline(device, 'Native refraction', glassModule, 'traceWindows');
+      this.windowPipeline = new ScenePipeline(device, 'Sun transmittance', glassModule, 'windowVisibility');
+      if (slots) {
+        this.finiteGuide = new ScenePipeline(device, 'Classify disk receivers', glassModule, 'finiteGuide');
+        this.finiteProject = new ScenePipeline(device, 'Project opaque disks', glassModule, 'finiteProject');
+        this.finiteSample = new ScenePipeline(device, 'Sample through glass', glassModule, 'finiteSample');
+        this.finiteGather = new ScenePipeline(device, 'Gather disk visibility', glassModule, 'finiteGather');
+        this.finiteReceiver = new ScenePipeline(device, 'Disk reconstruction', glassModule, 'finiteReceiver');
+      }
+    }
+    if (contacts) {
+      this.contactPipeline = new ScenePipeline(device, 'Native contact visibility', traceModule, 'mainContact');
+      if (this.weave) {
+        this.larchGuide = new ScenePipeline(device, 'Classify shadow receivers', traceModule, 'larchGuide');
+      }
+    }
+    if (hull) this.fitPipeline = new ScenePipeline(device, 'Fit sun hulls', traceModule, 'fitHulls');
+    this.causticTracePipeline = new ScenePipeline(device, 'HybridCausticTraceV9', causticModule, 'traceCaustics');
+    this.causticResolvePipeline = new ScenePipeline(device, 'HybridCausticResolveV9', causticModule, 'resolveCaustics');
+
     const pair = (constants?: Record<string, number>): [ScenePipeline, ScenePipeline] => [
-      new ScenePipeline(device, 'HybridTraceEvenV15', traceModule, 'mainEven', constants),
-      new ScenePipeline(device, 'HybridTraceOddV15', traceModule, 'mainOdd', constants)
+      new ScenePipeline(device, 'Trace reflections', traceModule, 'tracePhase', { ...constants, traceGloss: 1 }),
+      new ScenePipeline(device, 'Trace lighting', traceModule, 'tracePhase', constants)
     ];
     this.traceFull = pair();
     this.traceOpaque = this.weave ? pair({ opaqueBounceOnly: 1 }) : this.traceFull;
     this.glass = new ScenePipeline(device, 'TraceGlass', glassModule, 'main');
     this.legacyTaa = new ScenePipeline(device, 'HybridUpsampleTaaV10', legacyModule, 'main');
 
-    // Start the two longest jobs before the BVH has been built. This is only
-    // a queue hint. The uploaded triangle counts select the actual pipelines,
-    // including after any scene change or material edit.
-    let likelyGlass = !this.weave || !initialScene;
+    // With a complete scene, start both trace stages before the BVH build.
+    // An asynchronous load can add or remove glass. Give the upload a
+    // chance to select the pair while the shared passes compile.
+    let likelyGlass = !this.weave;
     if (!likelyGlass) initialScene?.traverseVisible(obj => {
       if (likelyGlass || !(obj as THREE.Mesh).isMesh) return;
       const m = (obj as THREE.Mesh).material;
@@ -1146,7 +1235,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
         (mat as THREE.MeshPhysicalMaterial)?.transmission > 0.05);
     });
     const initialPair = likelyGlass ? this.traceFull : this.traceOpaque;
-    const initialPaths = Promise.all([
+    const initialPaths = this.weave && !initialScene ? Promise.resolve() : Promise.all([
       initialPair[0].prepare(), initialPair[1].prepare(),
       likelyGlass ? this.glass.prepare() : undefined,
       this.weave ? undefined : this.legacyTaa.prepare(),
@@ -1155,10 +1244,8 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
       makePipeAsync('AdaptiveRaySchedule', [bvhCommonWGSL,sweptShadowWGSL,sampleScheduleWGSL,adaptiveScheduleWGSL].join('\n')),
       makePipeAsync('HybridDepthPos32V5', packSource+changeSource+'\n'+reconstructPos32WGSL),
       device.createComputePipelineAsync({label:'Surfel sources', layout:'auto', compute:{module:surfelModule,entryPoint:'main'}}),
-      device.createComputePipelineAsync({ label: 'HybridCausticTraceV9', layout: 'auto', compute: { module: causticModule, entryPoint: 'traceCaustics' } }),
-      device.createComputePipelineAsync({ label: 'HybridCausticResolveV9', layout: 'auto', compute: { module: causticModule, entryPoint: 'resolveCaustics' } }),
       makePipeAsync('HybridRestirGiV9', [bvhCommonWGSL,instanceVisitsWGSL,traversalStackWGSL,sampleScheduleWGSL,restirGiWGSL].join('\n')),
-      makePipeAsync('HybridSvgfTemporalV9', bvhCommonWGSL + '\n' + casterSourceWGSL + freshSupport + svgfTemporalWGSL),
+      makePipeAsync('HybridSvgfTemporalV9', bvhCommonWGSL + '\n' + casterSourceWGSL + freshSupport + '\n' + rigidGridWGSL + '\n' + svgfTemporalWGSL),
       makePipeAsync('HybridSvgfAtrousV5', svgfAtrousWGSL),
       makePipeAsync('HybridVolumetricFogV9', bvhCommonWGSL + '\n' + volumetricFogWGSL),
       device.createComputePipelineAsync({ label: 'HybridLightingOnlyV52', layout: 'auto', compute: { module: taaModule, entryPoint: 'main_lighting_only' } }),
@@ -1199,38 +1286,22 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
       this.movingCoverage?.ready ?? Promise.resolve(),
       this.changeTable ? makePipeAsync('Irradiance changes',bvhCommonWGSL+'\n'+fieldChangeWGSL)
         .then(p=>{this.changePipeline=p;}) : Promise.resolve(),
-      slots && windows ? device.createComputePipelineAsync({label:'Disk samples',layout:'auto',
-        compute:{module:glassModule,entryPoint:'finiteGuide'}}).then(p=>{this.finiteGuide=p;}) : Promise.resolve(),
-      slots && windows ? device.createComputePipelineAsync({label:'Disk reconstruction',layout:'auto',
-        compute:{module:glassModule,entryPoint:'finiteReceiver'}}).then(p=>{this.finiteReceiver=p;}) : Promise.resolve(),
+      // In dynamic mode prepareScenePipelines queues these after the mesh upload.
+      this.weave ? undefined : this.prepareMaterialPasses(true),
       slots ? device.createComputePipelineAsync({label:'Additional emitters',layout:'auto',
         compute:{module:glassModule,entryPoint:this.quadLights?'additionalQuad':'additionalVisibility'}}).then(p=>{this.additionalPipeline=p;}) : Promise.resolve(),
-      windows ? device.createComputePipelineAsync({label:'Sun transmittance',layout:'auto',
-        compute:{module:glassModule,entryPoint:'windowVisibility'}}).then(p=>{this.windowPipeline=p;}) : Promise.resolve(),
+      slots ? device.createComputePipelineAsync({label:'Additional receiver',layout:'auto',
+        compute:{module:glassModule,entryPoint:'additionalReceiver'}}).then(p=>{this.additionalFilter=p;}) : Promise.resolve(),
       worldLighting && this.world.directional ? device.createComputePipelineAsync({
        label:'Directional reflection integration',layout:'auto',compute:{module:surfelModule,entryPoint:'filterReflection'}
       }).then(p=>{this.reflectionLinks=p}) : Promise.resolve(),
       usesVisibilityPass(experiment?.variant) ? device.createComputePipelineAsync({label:'Primary visibility',layout:'auto',
         compute:{module:traceModule,entryPoint:'visibilityPass'}}).then(p=>{this.visibilityPipeline=p;}) : Promise.resolve(),
-      hull ? device.createComputePipelineAsync({label:'Fit sun hulls',layout:'auto',
-        compute:{module:traceModule,entryPoint:'fitHulls'}}).then(p=>{this.fitPipeline=p;}) : Promise.resolve(),
-      contacts && this.weave ? device.createComputePipelineAsync({label:'Classify shadow receivers',layout:'auto',
-        compute:{module:traceModule,entryPoint:'larchGuide'}}).then(p=>{this.larchGuide=p;}) : Promise.resolve(),
-      contacts && this.weave ? device.createComputePipelineAsync({label:'Sun and sphere visibility',layout:'auto',
-        compute:{module:traceModule,entryPoint:'mainContact',constants:{larchTwo:1}}}).then(p=>{this.larchPair=p;}) : Promise.resolve(),
-      contacts ? device.createComputePipelineAsync({label:'Native contact visibility',layout:'auto',
-        compute:{module:traceModule,entryPoint:'mainContact'}}).then(p=>{this.contactPipeline=p;}) : Promise.resolve(),
-      this.refineMetal ? device.createComputePipelineAsync({label:'Metal footprint',layout:'auto',
-        compute:{module:makeModule('MetalFootprint',metalResolveWGSL),entryPoint:'metalResolve'}}).then(p=>{this.metalPipeline=p;}) : Promise.resolve(),
-      mirrors ? device.createComputePipelineAsync({label:'Reflected edges',layout:'auto',
-        compute:{module:traceModule,entryPoint:'mirrorDetail'}}).then(p=>{this.mirrorPipeline=p;}) : Promise.resolve(),
     ]).then((pipes) => {
       [
         this.schedulePipeline,
         this.reconstructPipeline,
         this.surfelPipeline,
-        this.causticTracePipeline,
-        this.causticResolvePipeline,
         this.restirPipeline,
         this.temporalPipeline,
         this.atrousPipeline,
@@ -1296,7 +1367,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     });
     // Surfel, trace and resolve include 8 x 32 bytes of rectangular emitter axes.
     this.surfelUniformBuf = device.createBuffer({ size: this.scratchSurfelAb.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    this.causticUniformBuf = device.createBuffer({ size: 2880, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this.causticUniformBuf = device.createBuffer({ size: this.causticWords.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.traceUniformBuf = device.createBuffer({ size: this.scratchTraceAb.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.restirUniformBuf = device.createBuffer({ size: this.scratchRestirAb.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.temporalUniformBuf = device.createBuffer({ size: this.scratchTemporalAb.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
@@ -1411,18 +1482,62 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     };
   }
 
+  /** Fill idle compiler time during a long asset download. Scene upload
+   * still selects the actual trace pair, even if glass arrives later. */
+  public async prepareOpaqueTraces(): Promise<void> {
+    await Promise.all(this.traceOpaque.map(pass => pass.prepare()));
+  }
+
   private tracePair() { return this.hasTransmissive ? this.traceFull : this.traceOpaque; }
 
-  /** Called after upload, concurrently with common passes and raster warmup. */
+  private async prepareMaterialPasses(allMaterials: boolean): Promise<void> {
+    // Match the draw branches. A light edit can change the number of shadow
+    // rays or activate caustics, so prepare every pass the materials can use.
+    const glass = allMaterials || this.hasTransmissive;
+    const contacts = allMaterials || !this.hasTransmissive || !this.windowPipeline;
+    const reflect = allMaterials || this.hasMirror || this.hasGloss || this.hasLocalPolish;
+    await Promise.all([
+      ...(glass ? [this.countGlass, this.traceWindows, this.windowPipeline, this.finiteGuide,
+        this.finiteProject, this.finiteSample, this.finiteGather, this.finiteReceiver] : []),
+      ...(allMaterials || this.hasRefractor ? [this.causticTracePipeline, this.causticResolvePipeline] : []),
+      ...(contacts ? [this.contactPipeline, this.larchGuide, this.fitPipeline] : []),
+      reflect ? this.mirrorPipeline : undefined,
+      allMaterials || this.hasGloss ? this.metalPipeline : undefined,
+    ].map(pass => pass?.prepare()));
+  }
+
+  /** Wait for reconstruction and any material variants selected by a dynamic upload. */
   public async prepareScenePipelines(mode: UpscaleMode, allMaterials = false): Promise<void> {
-    if (!this.weave) return;
+    // setSize starts reconstruction separately from the common pipelines.
+    // If it finishes after the first draw, the fallback grid and jitter
+    // change mid-frame sequence and invalidate the accumulated history.
+    const reconstruction = mode === 'legacy-taa' || mode === 'off' || !this.temporalUpscaler
+      ? this.legacyTaa.prepare() : this.upscalerPreparation;
+    if (!this.weave) return reconstruction;
     const traces = allMaterials ? [...this.traceOpaque, ...this.traceFull] : this.tracePair();
     await Promise.all([
       ...traces.map(pass => pass.prepare()),
       allMaterials || this.hasTransmissive ? this.glass.prepare() : undefined,
-      mode === 'legacy-taa' || mode === 'off' || !this.temporalUpscaler
-        ? this.legacyTaa.prepare() : this.upscalerPreparation,
+      this.prepareMaterialPasses(allMaterials),
+      reconstruction,
     ]);
+  }
+
+  private useNativeSamples(mode:UpscaleMode,lensRadius:number):boolean {
+    // Masked coverage already evaluates UV and discard at each of four
+    // sample positions. A cutout elsewhere in the scene should not jitter
+    // every primary ray or invalidate paths through unrelated glass.
+    // Fractional opacity still uses the paired temporal samples below.
+    return !!(!this.coverage?.hasBlendedMasks && this.weave && mode==='dlaa' && lensRadius===0 &&
+      (!this.hasTransmissive || this.layerCoverage) && !this.hasSssMaterials && this.coverage?.hasDepthLayers);
+  }
+
+  // Temporal upscaling, particles and the forward overlay require hardware
+  // depth. Use view-linear depth only when the native resolve owns every read.
+  public useLinearDepth(camera:THREE.PerspectiveCamera,settings:HybridPtSettings):boolean {
+    return this.useNativeSamples(settings.upscaleMode??'legacy-taa',settings.lensRadius??0) &&
+      !this.hasForwardAlpha && (settings.particleMode??'off')==='off' &&
+      camera.isPerspectiveCamera && !camera.reversedDepth && Number.isFinite(camera.far) && camera.far>0;
   }
 
   /** Compile during asset loading so the first frames use the final trace grid. */
@@ -1431,7 +1546,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     if(this.gameResolveActive)return;
     if (!this.temporalUpscaler || mode === 'off' || mode === 'legacy-taa') return;
     const desired = getUpscaleRenderSize(dW, dH, mode);
-    const centered=!!(!this.coverage?.hasMasks && this.weave && mode==='dlaa' && lensRadius===0 && (!this.hasTransmissive || this.layerCoverage) && !this.hasSssMaterials && !!this.coverage?.hasDepthLayers);
+    const centered=this.useNativeSamples(mode,lensRadius);
     if (
       centered!==this.nativeFootprints || this.upscalerDispW !== dW ||
       this.upscalerDispH !== dH ||
@@ -1517,7 +1632,8 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     // Allocation resets the temporal clock. Finish it before selecting
     // a phase, or the first frame after resize uses two different offsets.
     if(this.weave)this.ensureTargets(this.upscalerRenW,this.upscalerRenH,dW,dH);
-    this.temporalUpscaler.paired=!!(this.weave && this.coverage?.hasMasks && mode==='dlaa' && lensRadius===0 && !this.hasSssMaterials && this.temporalUpscaler.jitterPhaseCount%8===0);
+    this.temporalUpscaler.paired=!!(this.weave && this.coverage?.hasBlendedMasks && mode==='dlaa' &&
+      lensRadius===0 && !this.hasSssMaterials && this.temporalUpscaler.jitterPhaseCount%8===0);
     const jit = this.temporalUpscaler.beginFrame();
     return {
       renderW: this.upscalerRenW,
@@ -1532,30 +1648,45 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     scene: THREE.Scene,
     hierarchy: GaussianProxyHierarchy,
     dynamicRoot?: THREE.Object3D | THREE.Object3D[] | null,
-    maxSafeTriangles?: number
+    maxSafeTriangles?: number,
+    fallbackBudget?: number
   ): { bvhMs: number; hashMs: number } {
     const limitTris =
       maxSafeTriangles ??
       Math.max(65_536, Math.min(900_000, Math.floor((this.device.limits.maxStorageBufferBindingSize * 0.8) / 96)));
     const maxAtlasDim = Math.min(4096, this.device.limits.maxTextureDimension2D || 2048);
     const bvh = buildGpuSceneBvh(scene, dynamicRoot ?? null, limitTris, maxAtlasDim);
-    const hash = buildGaussianHashGrid(hierarchy);
-    // Preserve every static bucket and index. Rigid receivers live in a
-    // separate tail, addressed through their actual BLAS triangles.
+    // An all-rigid scene can have a full fallback proxy. Its positions are
+    // from the initial pose, so never publish them in the static hash when
+    // the solve is attached to the rigid bodies.
     const staticCount = bvh.instanceUniformData[39] > 0.5 ? hierarchy.l0Count : 0;
-    const mobile = this.mobileEnabled && this.world.planned && this.world.fits(staticCount) && bvh.instanceCount>1
-      ? buildMobileReceivers(bvh,hierarchy.l0Data,hash.indices) : undefined;
+    const rigidOnly = staticCount === 0 && this.mobileEnabled && this.world.planned && bvh.instanceCount > 1;
+    const prefix = rigidOnly ? { ...hierarchy, l0Count: 0, l0Data: new Float32Array(0),
+      boundsMin: bvh.boundsMin, boundsMax: bvh.boundsMax } : hierarchy;
+    const budget = rigidOnly ? Math.min(1536, Math.floor(fallbackBudget ?? hierarchy.l0Count)) : 384;
+    let hash = buildGaussianHashGrid(prefix);
+    const mobile = this.mobileEnabled && this.world.planned && (rigidOnly || this.world.fits(staticCount)) && bvh.instanceCount>1
+      ? buildMobileReceivers(bvh,prefix.l0Data,hash.indices,budget, this.world.directional || this.reflectedField) : undefined;
     const limit = Math.min(this.device.limits.maxStorageBufferBindingSize,this.device.limits.maxBufferSize);
+    const rowBytes = this.world.directional ? directionalStride + 288 : 0;
+    let grid = (this.world.directional || this.reflectedField) && mobile?.count
+      ? buildMobileGrid(bvh,mobile) : undefined;
+    // The grid is part of the same binding as the hash and directional rows.
+    // Never publish mobile IDs unless every lookup table can be uploaded.
     this.mobileCount = mobile && this.world.fits(staticCount+mobile.count) &&
-      mobile.indices.byteLength<=limit && mobile.data.byteLength<=limit ? mobile.count : 0;
+      mobile.indices.byteLength<=limit && mobile.data.byteLength<=limit &&
+      hash.bucketMeta.byteLength + rowBytes*(staticCount+mobile.count) + (grid?.byteLength ?? 0) <= limit
+      ? mobile.count : 0;
+    if (!this.mobileCount) grid = undefined;
+    if (!this.mobileCount && (rigidOnly || fallbackBudget !== undefined)) {
+      if (fallbackBudget !== undefined) hierarchy = buildGaussianProxyFromScene(scene, fallbackBudget, true);
+      hash = buildGaussianHashGrid(hierarchy);
+    }
     const rows = this.mobileCount ? mobile!.data : hierarchy.l0Data;
     const indices = this.mobileCount ? mobile!.indices : hash.indices;
     const receivers = staticCount + this.mobileCount;
     this.linkCount=receivers;
-    const directionalBytes = this.world.directional ? receivers * (directionalStride + 288) : 0;
-    const grid = (this.world.directional || this.reflectedField) && this.mobileCount && mobile
-      ? buildMobileGrid(bvh,mobile) : undefined;
-    if(grid && grid.byteLength !== (bvh.instanceCount-1)*132*8) throw new Error('Mobile reflection grid size');
+    const directionalBytes = receivers * rowBytes;
     const tailBytes = directionalBytes + (grid?.byteLength ?? 0);
     this.world.setScene(hash.bucketMeta.byteLength + tailBytes <= limit ? receivers : 0);
     this.bvhData = bvh;
@@ -1567,14 +1698,16 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
       this.rasterSlots = owners;
     }
     this.hashData = hash;
-    this.l0Count = hierarchy.l0Count + this.mobileCount;
+    this.l0Count = this.mobileCount ? receivers : hierarchy.l0Count;
     this.emissiveCount = bvh.emissiveCount;
     this.atlasTexCount = bvh.atlasTexCount;
     this.atlasRects.set(bvh.atlasRects);
     this.hasTransmissive = bvh.transmissiveTriCount > 0 ? 1 : 0;
     this.hasRefractor=bvh.hasRefractor??!!this.hasTransmissive;
     this.hasMirror=false;
-    this.hasGloss=false;this.hasLocalPolish=false;
+    this.hasGloss=false;
+    this.hasLocalPolish=false;
+    this.hasNativePolish=false;
     let foundSss = false;
     let fieldRects = 0;
     this.hasForwardAlpha=false;
@@ -1591,7 +1724,10 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
         : [(obj as THREE.Mesh).material as THREE.Material];
       for (const m of mats) {
         const metal=m as THREE.MeshStandardMaterial;
-        if(this.refineMetal && metal.metalness>.35 && (metal.roughness<.41 || metal.roughnessMap))this.hasLocalPolish=true;
+        if(this.refineMetal && metal.metalness>.35){
+          if(metal.roughness<.41 || metal.roughnessMap)this.hasLocalPolish=true;
+          if(metal.roughness<.58 || metal.roughnessMap)this.hasNativePolish=true;
+        }
         if(this.refineMetal && metal.metalness>=.89 && (metal.roughness<.30 || metal.roughnessMap)) this.hasGloss=true;
         if(metal.metalness>=0.89 && (metal.roughness<=.056 || metal.roughnessMap)) this.hasMirror=true;
         if(forwardAlpha(m)){
@@ -1652,6 +1788,14 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     this.instanceCount = bvh.instanceCount;
     this.instanceUniformData.set(bvh.instanceUniformData);
     this.refitPackets();
+    // Local shadow bounds follow the existing emitter bounds. Refit changes
+    // the ray transform only. Clear all 16 slots when replacing the scene.
+    const shadowBounds = new Float32Array(this.scratchTraceAb, 4288 + VISIT_BYTES + 16,
+      MAX_TLAS_INSTANCES * SHADOW_BOUND_FLOATS);
+    shadowBounds.fill(0);
+    for (const entry of bvh.dynamicInstances) {
+      if (entry.shadowBound) shadowBounds.set(entry.shadowBound, entry.slot * SHADOW_BOUND_FLOATS);
+    }
     this.interiorAperture = null;
     this.sceneDiag = Math.max(1.0, bvh.boundsMax.distanceTo(bvh.boundsMin));
     this.sceneBoundsMin.copy(bvh.boundsMin);
@@ -1738,6 +1882,8 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
       size: causticByteSize,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
+    // The field and its immutable triangle buffers share a scene lifetime.
+    this.submittedCaustics[0] = 0; // active photon budgets are always positive
 
     // The packed normal XY, roughness G and metalness B are linear data.
     // Reuse the albedo sampler. Neither resource is bound during shadow-only passes.
@@ -1791,6 +1937,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
   }
 
   private refitPackets(){
+    if (this.bvhData) this.transmissionSpheres.set(this.bvhData.transmissionSpheres);
     if(!this.packetTraversal)return;
     const rows=new Float32Array(this.scratchTraceAb,4288,VISIT_BYTES/4);
     packVisits(this.instanceUniformData,this.instanceCount,rows);
@@ -1803,6 +1950,14 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     if (!this.bvhData || this.bvhData.dynamicInstances.length === 0) return;
     refitDynamicInstances(this.bvhData);
     for (const entry of this.bvhData.dynamicInstances) {
+      // A refit may update several roots, including one below the motion
+      // threshold. Track every edit relative to the immutable capture.
+      const active=entry.slot*TLAS_INSTANCE_FLOATS+39;
+      if(this.opticalValid && (this.instanceUniformData[active]!==this.bvhData.instanceUniformData[active] ||
+          !entry.curModelMatrix.equals(entry.prevModelMatrix))){
+        if(entry.hasTransmissive)this.opticalValid=false;
+        else this.opticalEdits|=1<<entry.slot;
+      }
       this.world.moved(this.instanceUniformData, this.bvhData.instanceUniformData, entry.slot, entry.movedThisFrame);
     }
     this.instanceCount = this.bvhData.instanceCount;
@@ -1833,7 +1988,17 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     this.lightGlideFrames = Math.max(this.lightGlideFrames, 4);
   }
 
+  // Photons use a fixed sequence and no view or frame history. Compare
+  // the actual uniform bits, including small edits below motion thresholds.
+  private causticsChanged(): boolean {
+    for (let i = 0; i < this.causticWords.length; i++) {
+      if (this.causticWords[i] !== this.submittedCaustics[i]) return true;
+    }
+    return false;
+  }
+
   public resetHistory(): void {
+    this.opticalValid=false;
     this.solar?.invalidate();
     this.directField?.invalidate();
     this.gameFrames=0;
@@ -1882,10 +2047,14 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     this.displayH = displayH;
     this.fullW = renderW;
     this.fullH = renderH;
-    if(this.solar){
-      this.solarBuffer?.destroy();
-      const size=this.solar.resize(renderW,renderH,this.device.limits.maxStorageBufferBindingSize);
-      this.solarBuffer=this.device.createBuffer({label:'Sun visibility phases',size,
+    // The contact and through-glass kernels are mutually exclusive.
+    // Reuse the sun history allocation. Two vec4s suffice for an unpopulated
+    // optical pool on a target that exceeds the history budget.
+    this.opticalValid=false;
+    if(this.solar || this.windowPipeline){
+      this.nativeVisibilityBuffer?.destroy();
+      const size=this.solar?.resize(renderW,renderH,this.device.limits.maxStorageBufferBindingSize) ?? 0;
+      this.nativeVisibilityBuffer=this.device.createBuffer({label:'Sun or glass visibility',size:Math.max(32,size),
         usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST});
     }
     this.autoHalf = autoHalf;
@@ -2038,7 +2207,8 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     writeRawGi = false,
     displayWidth?: number,
     displayHeight?: number,
-    trackEnvironmentReflections = false
+    trackEnvironmentReflections = false,
+    linearDepth = false
   ): void {
     if (
       !this.pipelinesReady ||
@@ -2203,6 +2373,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
       const limit=k>=3?.00001:lightData[(i&~7)+3]>.5?.05:.3;
       if(Math.abs(lightData[i]-this.prevLightData[i])>limit || Math.abs(axes[i]-this.prevRectData[i])>.00001)consistent=false;
     }
+    const fixedSun=lightData[3]===1 && !sunMoved && this.prevLightCount>0 && !this.interiorAperture;
     const panelSweep=consistent && steadyAreaRig(lightData,this.prevLightData,numLights);
     const relaySweep=consistent && broadSky && this.hasTransmissive &&
         slowSunTurn(lightData,this.prevLightData,numLights);
@@ -2232,7 +2403,12 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
 
     const curViewProj = new THREE.Matrix4().multiplyMatrices(unjitteredProj, camera.matrixWorldInverse);
     const invCurViewProj = curViewProj.clone().invert();
-    const invJitteredViewProj = new THREE.Matrix4().multiplyMatrices(jitteredProj, camera.matrixWorldInverse).invert();
+    // With linear Z, inverse projection at clip w=1 yields the view ray
+    // at unit axial depth. Rotate it separately to avoid cancellation
+    // between a distant camera and a very short near plane.
+    const invJitteredViewProj = linearDepth
+      ? camera.matrixWorldInverse.clone().invert().setPosition(0,0,0).multiply(jitteredProj.clone().invert())
+      : new THREE.Matrix4().multiplyMatrices(jitteredProj, camera.matrixWorldInverse).invert();
     const camPos = camera.getWorldPosition(tmpPos);
     const camFwd = camera.getWorldDirection(this.scratchTmpFwd).normalize();
     if (!this.hasPrevViewProj) {
@@ -2313,7 +2489,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
       new Float32Array(ab, 80, 16).set(curM);
       new Float32Array(ab, 144, 16).set(prevM);
       new Float32Array(ab, 208, 16).set(invCurM);
-      new Float32Array(ab, 272, 4).set([camPos.x, camPos.y, camPos.z, 0]);
+      new Float32Array(ab, 272, 4).set([camPos.x, camPos.y, camPos.z, linearDepth ? camera.far : 0]);
       new Float32Array(ab, 288, 4).set([this.prevCamPos.x, this.prevCamPos.y, this.prevCamPos.z, 0]);
       this.device.queue.writeBuffer(this.reconstructUniformBuf, 0, ab);
     }
@@ -2473,11 +2649,18 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
       this.particleResetFlag = false;
     }
 
+    const lensJitter = (settings.lensRadius ?? 0) > 0 &&
+      this.activeUpscaleMode !== 'off' && this.activeUpscaleMode !== 'legacy-taa' &&
+      this.isTemporalUpscalerReady() ? this.temporalUpscaler!.jitter : null;
+    // Smooth solid glass can resolve a deterministic endpoint on either
+    // grid. Linked worlds already propagate light through the cache.
+    const stableGlass = this.hasRefractor && !lensJitter;
+    const opticalCache = stableGlass && !this.world.active && !this.weave && multiBounce > 0;
     {
       const ab = this.scratchSurfelAb;
       new Uint32Array(ab, 0, 8).set([
         this.l0Count, numLights, tableMask, this.frameIndex,
-        this.emissiveCount, lightChanged, this.frameIndex < 2 ? 1 : 0, numParticleLights,
+        this.emissiveCount, lightChanged, (this.frameIndex < 2 ? 1 : 0) | (opticalCache ? 2 : 0), numParticleLights,
       ]);
       new Float32Array(ab, 32, 8).set([
         cellSize, multiBounce, skyIntensity, hdriFlag,
@@ -2524,37 +2707,37 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     const causticMask=sphereMask|(sunMask<<8);
     const shape=causticsActive && sunMask!==0?launchEllipse(this.bvhData,this.instanceUniformData,this.transRadius):null;
     const photonPitch = causticsActive ? Math.max(.003,(shape?.radius??this.transRadius)*Math.sqrt(36/Math.min(8192,effectiveCausticPhotons)+Math.min(.05,sunWidth)**2)) : 0;
+    let runCausticPass = false;
     if (causticsActive) {
-      const ab = this.scratchCausticAb;
-      new Uint32Array(ab, 0, 8).set([
-        effectiveCausticPhotons, numLights, shape?.slot??0, causticMask,
-        this.l0Count, lightChanged, this.frameIndex < 2 ? 1 : 0, this.instanceCount,
+      this.causticWords.set([
+        effectiveCausticPhotons, numLights, shape?.slot ?? 0, causticMask,
+        this.l0Count, 0, 0, this.instanceCount,
       ]);
-      new Float32Array(ab, 32, 8).set([
+      this.causticFloats.set([
         this.transCenter.x, this.transCenter.y, this.transCenter.z, this.transRadius,
-        photonPitch, shape?.photonAxes[0]??1, shape?.photonAxes[1]??0, shape?.photonAxes[2]??0,
-      ]);
-      new Float32Array(ab, 64, 64).set(lightData);
-      new Float32Array(ab, 320, MAX_TLAS_INSTANCES * TLAS_INSTANCE_FLOATS).set(this.instanceUniformData);
-      this.device.queue.writeBuffer(this.causticUniformBuf, 0, ab);
+        photonPitch, shape?.photonAxes[0] ?? 1, shape?.photonAxes[1] ?? 0, shape?.photonAxes[2] ?? 0,
+      ], 8);
+      this.causticFloats.set(lightData, 16);
+      this.causticFloats.set(this.instanceUniformData, 80);
+      runCausticPass = this.causticsChanged();
+      if (runCausticPass) this.device.queue.writeBuffer(this.causticUniformBuf, 0, this.causticWords);
     }
 
     // The G-buffer covers +/-0.5 render pixels per jitter cycle. At half
     // trace resolution sample the other half of each axis too, by stepping
     // one pixel opposite the jitter on half the frames (R2 sequence).
     // Bits 24..25 and 26..27 encode x and y as 0 = stay, 1 = +1, 2 = -1.
-    const lensJitter = (settings.lensRadius ?? 0) > 0 &&
-      this.activeUpscaleMode !== 'off' && this.activeUpscaleMode !== 'legacy-taa' &&
-      this.isTemporalUpscalerReady() ? this.temporalUpscaler!.jitter : null;
     let glassSample = 0;
     if (lensJitter && div === 2) {
       const dx = (this.frameIndex * 0.754877666) % 1 < 0.5 ? (lensJitter.x < 0 ? 1 : 2) : 0;
       const dy = (this.frameIndex * 0.569840291) % 1 < 0.5 ? (lensJitter.y < 0 ? 1 : 2) : 0;
       glassSample = (dx << 24) | (dy << 26);
     }
+    // A correlated change requires the same visibility and camera. Fast
+    // edits, new geometry and camera motion keep the responsive estimator.
     const forecast = lightChanged===2 && !!this.previousField && this.world.active && this.frameIndex>2 &&
-      this.world.directional && broadSky && multiBounce>.001 && !guideChanged && sourceMotion &&
-      !hardReset && sameEnvironment && !geometryMoved && !particlesActive;
+      this.world.directional && broadSky && multiBounce>.001 && !guideChanged && (sourceMotion || sunMoved) &&
+      consistent && !cameraMoved && !hardReset && sameEnvironment && !geometryMoved && !particlesActive;
     const canCorrect = this.relightDelta && this.previousField && this.world.active && this.frameIndex>2 && lightingCut &&
       !geometryMoved && !particlesActive && !hardReset && !cameraMoved && sameEnvironment &&
       !this.hasTransmissive && !this.hasSssMaterials && !this.interiorAperture && !hasAreaLight &&
@@ -2582,10 +2765,20 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
       !particlesActive && !this.hasSssMaterials && (!this.hasTransmissive || (this.opticalSweep && !lensJitter)) && (!this.emissiveCount || fixedEmitters);
 
     const skyPolish=broadSky && this.weave && this.world.directional && multiBounce>.001;
-    const localPolish=(pathGuide || skyPolish) && !particlesActive && this.hasLocalPolish;const fineGloss=localPolish || (skyGuide && this.hasGloss);
-    const refineMirrors=this.mirrorPipeline && div>1 && (this.hasMirror || fineGloss);
+    const localPolish=(pathGuide || skyPolish) && !particlesActive && this.hasLocalPolish;
+    const fineGloss=localPolish || (skyGuide && this.hasGloss);
     const useSplitLighting = this.gameResolveActive || useTemporalSr || reqUpscaleMode === 'off';
+    // Keep the guided sky and local-light filters when available. For
+    // other lighting, gather one ray per native polished metal pixel.
+    const nativeMetal=!!(this.mirrorPipeline && this.opticalPass && div>1 && useSplitLighting &&
+      this.nativeFootprints && !particlesActive && this.hasNativePolish && !pathGuide && !skyPolish && !skyGuide);
+    const refineMirrors=this.mirrorPipeline && div>1 && (this.hasMirror || fineGloss);
     const separate=!!this.additionalPipeline && numLights>3 && useSplitLighting;
+    // Count visible polished interfaces on the GPU before tracing their
+    // native rays. A union of glass bounds includes empty space, hidden
+    // back layers and offscreen geometry, especially after a rigid edit.
+    const refineGlass=this.weave && stableGlass && !!this.windowPipeline && div>1 && useSplitLighting;
+    let opticalMode=0;
     let finiteVisibility=false;
     if(this.finiteGuide && this.finiteReceiver && this.weave && this.hasTransmissive &&
         useSplitLighting && numLights>=2 && (numLights<=3 || separate) && !particlesActive){
@@ -2593,6 +2786,17 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
         const b=i*8;
         if(lightData[b+3]===0 && lightData[b+7]>0 &&
             (lightData[b+4]>0 || lightData[b+5]>0 || lightData[b+6]>0)){finiteVisibility=true;break;}
+      }
+    }
+    // Bits 16–20 of lightMotion.x select soft visibility in slots 3–7.
+    // In glass scenes the finite disk pass already reconstructs point lights.
+    let additionalMask=0;
+    if(separate){
+      for(let i=3;i<numLights;i++){
+        const b=i*8, type=lightData[b+3];
+        if(type===0 && finiteVisibility)continue;
+        if(type!==-1 && lightData[b+7]<=0)continue;
+        if(lightData[b+4]>0 || lightData[b+5]>0 || lightData[b+6]>0)additionalMask|=1<<(i-3);
       }
     }
     const useReflectionLinks=this.world.active && this.world.directional && !!this.reflectionLinks &&
@@ -2639,7 +2843,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
         // A zero sky fraction is only meaningful after a world solve.
         const hasSkyGuide=this.world.active && !this.interiorAperture && this.hasHdriEnv &&
           giGain>.01 && multiBounce>.001 && !particlesActive && !this.emissiveCount;
-        new Float32Array(ab,96,4).set([live?1/multiBounce:0,hasSkyGuide?(this.weave && broadSky && this.hasTransmissive && Math.abs(multiBounce-1)<.001?2:1):0,skyGuide?1:0,pathGuide && !particlesActive?1:0]);
+        new Float32Array(ab,96,4).set([live?1/multiBounce:0,hasSkyGuide?(this.weave && broadSky && this.hasTransmissive && Math.abs(multiBounce-1)<.001?2:1):0,skyGuide?1:nativeMetal?-1:0,pathGuide && !particlesActive?1:0]);
       }
       new Float32Array(ab, 368, MAX_ATLAS_TEXTURES * 4).set(this.atlasRects);
       new Float32Array(ab, 1392, MAX_TLAS_INSTANCES * TLAS_INSTANCE_FLOATS).set(this.instanceUniformData);
@@ -2661,32 +2865,32 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
         new Float32Array(ab, 3968, 12).fill(0);
       }
       new Float32Array(ab, 4016, 64).set(axes);
-      // Bits 24..27 of traceFlags are occupied by the glass sampling phase.
-      // Keep visibility reuse independent of lens jitter and transmission.
-
-
-      const stableGlass=this.hasRefractor && this.weave && !lensJitter;
-      let area=0;
-      if(stableGlass && this.bvhData){
-        const b=this.bvhData;
-        if(b.staticTransRadius>0)area=(b.staticTransRadius/Math.max(.01,b.staticTransCenter.distanceTo(camPos)))**2;
-        if(b.dynamicHasTransmissive){
-          const center=this.extentCenter;
-          for(const obj of b.dynamicInstances){
-            if(!obj.hasTransmissive || !obj.root.visible)continue;
-            const world=obj.curModelMatrix;
-            center.copy(obj.transLocalCenter).applyMatrix4(world);
-            area+=(obj.transLocalRadius*world.getMaxScaleOnAxis()/Math.max(.01,center.distanceTo(camPos)))**2;
-          }
-        }
-      }
-      const extent=this.fullH*unjitteredProj.elements[5]*Math.sqrt(area);
-      const refine=this.hasRefractor && this.weave && div>1 && useSplitLighting && !lensJitter ?
-        Math.min(1,Math.max(0,(670-extent)/270)):0;
+      // Only centered native samples have deterministic primary glass paths.
+      // Test exact transforms, including edits below the motion thresholds.
+      const capture=refineGlass && this.nativeFootprints &&
+        !particlesActive && !hardReset && (this.nativeVisibilityBuffer?.size ?? 0)>32 &&
+        maxMatDiff===0 && this.prevCamPos.equals(camPos) && this.hasPrevViewProj &&
+        this.bvhData?.dynamicInstances.every(obj=>!obj.root.visible || obj.curModelMatrix.equals(obj.root.matrixWorld));
+      // glassBudget uses bits 8..12 and bit 4. An aperture also changes
+      // which visibility estimator is appropriate at the exit surface.
+      const depthKey=(traceFlags&0x1f10)|(this.interiorAperture?1:0);
+      // During opaque motion keep the original paths, validating individual
+      // segments on the GPU. Refresh the whole pool when motion stops, so
+      // newly uncovered pixels and sun receivers get a complete history.
+      const replay=this.opticalValid && depthKey===this.opticalDepthKey && this.opticalProjection.equals(jitteredProj) &&
+        (geometryMoved ? this.opticalEdits!==0 : this.opticalEdits===0);
+      const movingGlass=geometryMoved && this.bvhData?.dynamicInstances.some(obj=>obj.hasTransmissive && obj.movedThisFrame);
+      opticalMode=capture && !movingGlass ? (replay?2:1) : 0;
+      if(opticalMode!==2)this.opticalEdits=0;
+      if(opticalMode===1)this.opticalProjection.copy(jitteredProj);
+      this.opticalDepthKey=depthKey;
+      this.opticalValid=opticalMode!==0;
       new Uint32Array(ab, 4272, 4).set([
-        (this.diskFilter && (!geometryMoved || mixedEdit) && !particlesActive ? unchangedShadows : 0) | (separate?256:0) | (groupLobes?1024:0) | (useReflectionLinks?0x80000000:0) | (finiteVisibility?2048:0),
+        (this.diskFilter && (!geometryMoved || mixedEdit) && !particlesActive ? unchangedShadows : 0) | (separate?256:0) | (groupLobes?1024:0) | (useReflectionLinks?0x80000000:0) | (finiteVisibility?2048:0) |
+          (additionalMask<<16) | (opticalMode<<12) | (opticalMode===2 && !this.opticalEdits && fixedSun?16384:0),
         lightChanged !== 0 && !propOnly && sourceMotion ? 1 : 0,
-        this.diskFilter && lightChanged === 2 && !propOnly ? 1 : 0, this.recoveringDisks | (causticsActive?256:0) | (stableGlass?512:0) | (causticMask===0?1024:0) | (Math.round(refine*65535)<<16),
+        this.diskFilter && lightChanged === 2 && !propOnly ? 1 : 0,
+        this.recoveringDisks | (causticsActive?256:0) | (stableGlass?512:0) | (causticMask===0?1024:0) | (refineGlass?2048:0) | (this.opticalEdits<<16),
       ]);
       if(this.solar){
         // visit.hi.w is reserved for the per-frame native contact phase.
@@ -2729,10 +2933,20 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
         !hardReset && (!geometryMoved || mixedEdit) && !particlesActive ? unchangedShadows : 0;
       // Rectangles estimate uncertainty independently of the remaining lights.
       const areaMask=this.areaSources
-        ? packAreaSources(this.areaSources,lightData,axes,numLights,separate,!!this.hasTransmissive) : 0;
-      const historyFlags = (forecast?262144:0) | traceHistoryReset | (carryMask << 1) | (this.world.active ? 16 : 0) |
+        ? packAreaSources(this.areaSources,lightData,axes,numLights,separate) : 0;
+      const rigidGrid = this.world.active && this.world.directional && this.mobileCount > 0;
+      // Bits 20..23 are the count of translating objects in the shared
+      // uniform tail. Discrete light cuts use the same bytes for bounds.
+      const contactCount = this.weave && geometryMoved && this.bvhData && this.world.active &&
+        !traceHistoryReset && !particlesActive && this.hasPrevViewProj
+        ? packContactMotion(this.bvhData.dynamicInstances,this.temporalBoxes) : 0;
+      // Bits 20–23 hold the contact count. Separate concentrated environments
+      // from broad sky so that missing a bright HDR direction isn't treated
+      // as evidence against the area-light estimate.
+      const areaHistory = hasAreaLight ? (broadEnvironment ? 1 << 17 : 1 << 24) : 0;
+      const historyFlags = (contactCount<<20) | (rigidGrid?524288:0) | (forecast?262144:0) | traceHistoryReset | (carryMask << 1) | (this.world.active ? 16 : 0) |
         (canCorrect?32:0) | (propOnly?64:0) | (lightingCut && sourceMotion?128:0) |
-        (this.recoveringDisks << 8) | (skyGuide ? 2048 : 0) | (areaMask << 12) | (broadEnvironment && hasAreaLight ? 131072 : 0) |
+        (this.recoveringDisks << 8) | (skyGuide ? 2048 : 0) | (areaMask << 12) | areaHistory |
          (panelSweep && lightChanged===2 && sameEnvironment &&
            !guideChanged && !geometryMoved && !hardReset && !particlesActive ? 32768 : 0) |
          (relaySweep && lightChanged===2 && sameEnvironment &&
@@ -2764,18 +2978,16 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
         this.world.active && !this.interiorAperture && !this.emissiveCount ? cellSize : 0,
         giGain, multiBounce, tableMask,
       ]);
-      // The G-buffer tags only actively moving instances. On a stationary
-      // lamp switch use the same current TLAS bounds as the transport solve
-      // to narrow receiver candidates. Do not add per-frame raster work.
       if(canCorrect){
-        const boxes=new Float32Array(ab,288,MAX_TLAS_INSTANCES*8);
+        const boxes=this.temporalBoxes;
         boxes[0]=this.instanceCount;
         for(let slot=1;slot<this.instanceCount;slot++){
           const off=slot*TLAS_INSTANCE_FLOATS+32;
           for(let j=0;j<8;j++)boxes[slot*8+j]=this.instanceUniformData[off+j];
         }
       }
-      this.device.queue.writeBuffer(this.temporalUniformBuf,0,ab,0,canCorrect?ab.byteLength:224);
+      const uploadBytes=canCorrect?ab.byteLength:contactCount?288+(contactCount+1)*32:224;
+      this.device.queue.writeBuffer(this.temporalUniformBuf,0,ab,0,uploadBytes);
     }
 
     // A third filter pass on the small GI buffer reduces noise on large
@@ -2931,7 +3143,8 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
       ]);
       new Float32Array(ab, 576, 64).set(axes);
       new Float32Array(ab, 832, 4).set([viewMotion, this.reflectionMotion, filterEnv ? 1 : 0,
-        unchangedShadows | (guidedCoverage?512:0) | (separate?128:0) | (cameraMoved?8:0) | (this.inspection?.directOnly?16:0) | (localPolish?1024:0) | (fineGloss?256:0) | (refineMirrors?32:0) | (this.mirrorPipeline && geometryMoved?64:0)]);
+        unchangedShadows | (guidedCoverage?512:0) | (separate?128:0) | (cameraMoved?8:0) | (this.inspection?.directOnly?16:0) |
+        (nativeMetal?2048:0) | (localPolish?1024:0) | (fineGloss?256:0) | (refineMirrors?32:0) | (this.mirrorPipeline && geometryMoved?64:0)]);
       this.device.queue.writeBuffer(this.taaUniformBuf, 0, ab);
     }
 
@@ -3042,7 +3255,6 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
       (filterEnv && geometryMoved) || (this.frameIndex % surfelStride) === 0;
     const stableLimit = this.world.active && !hasAreaLight ? 4 : 64;
     const runSurfelPass = surfelDue && this.stableSurfelPasses < stableLimit;
-    const runCausticPass = causticsActive && (this.frameIndex < 2 || this.forceResetHistory || geometryMoved || lightChanged !== 0 || (this.frameIndex % surfelStride) === 0);
     const gIn = this.gaussianBufPair[this.surfelPing];
     const gActiveIdx = runSurfelPass ? 1 - this.surfelPing : this.surfelPing;
     const gOut = this.gaussianBufPair[gActiveIdx];
@@ -3130,7 +3342,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
 
     // Pass 1: Flicker-Free Surfel Radiance Cache (8-ray multi-bounce + explicit Emissive NEE, half-rate once converged!)
     if (runSurfelPass) {
-      const bg = this.getBg(`p1_${this.surfelPing}`, () =>
+      const sources = (ping: number) => this.getBg(`p1_${ping}`, () =>
         this.device.createBindGroup({
           layout: this.surfelPipeline.getBindGroupLayout(0),
           entries: [
@@ -3138,8 +3350,8 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
             { binding: 1, resource: { buffer: this.bvhNodesBuf! } },
             { binding: 2, resource: { buffer: this.triGeomBuf! } },
             { binding: 3, resource: { buffer: this.triShadeBuf! } },
-            { binding: 4, resource: { buffer: gIn } },
-            { binding: 5, resource: { buffer: gOut } },
+            { binding: 4, resource: { buffer: this.gaussianBufPair![ping] } },
+            { binding: 5, resource: { buffer: this.gaussianBufPair![1 - ping] } },
             { binding: 6, resource: { buffer: this.hashMetaBuf! } },
             { binding: 7, resource: { buffer: this.hashIndicesBuf! } },
             { binding: 8, resource: { buffer: this.emissiveBuf! } },
@@ -3154,8 +3366,19 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
         timestampWrites: this.profiler.timestampWritesFor('1. Surfel Cache (8-ray + NEE)'),
       });
       pass.setPipeline(this.surfelPipeline);
-      pass.setBindGroup(0, bg);
-      pass.dispatchWorkgroups(Math.ceil(this.l0Count * this.sourceLanes / 64));
+      const groups = Math.ceil(this.l0Count * this.sourceLanes / 64);
+      const forward = sources(this.surfelPing);
+      // A fresh cache has no incident radiance at secondary hits. Propagate
+      // two bounces before the first visible solve, returning to the same
+      // input buffer. A history reset or light edit never repeats this work.
+      if (opticalCache && this.frameIndex === 0) {
+        pass.setBindGroup(0, forward);
+        pass.dispatchWorkgroups(groups);
+        pass.setBindGroup(0, sources(gActiveIdx));
+        pass.dispatchWorkgroups(groups);
+      }
+      pass.setBindGroup(0, forward);
+      pass.dispatchWorkgroups(groups);
       pass.end();
       this.directField?.commit(this.scratchSurfelAb);
     } else {
@@ -3205,9 +3428,11 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     }
     // Pass 1b (V15): Spectral Caustic Photon Splatting into O(1) Gaussian Surfel Cache (half-rate once converged!)
     if (runCausticPass) {
+      const photonTrace = this.causticTracePipeline.get();
+      const photonResolve = this.causticResolvePipeline.get();
       const traceBg = this.getBg(`p1bt_${gActiveIdx}`, () =>
         this.device.createBindGroup({
-          layout: this.causticTracePipeline.getBindGroupLayout(0),
+          layout: photonTrace.getBindGroupLayout(0),
           entries: [
             { binding: 0, resource: { buffer: this.causticUniformBuf } },
             { binding: 1, resource: { buffer: this.bvhNodesBuf! } },
@@ -3219,7 +3444,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
       );
       const resolveBg = this.getBg('p1br', () =>
         this.device.createBindGroup({
-          layout: this.causticResolvePipeline.getBindGroupLayout(0),
+          layout: photonResolve.getBindGroupLayout(0),
           entries: [
             { binding: 0, resource: { buffer: this.causticUniformBuf } },
             { binding: 6, resource: { buffer: this.causticAccumBuf! } },
@@ -3231,10 +3456,10 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
         label: 'CausticSplatsV15',
         timestampWrites: this.profiler.timestampWritesFor('1b. Caustic Photons -> Surfels'),
       });
-      pass.setPipeline(this.causticTracePipeline);
+      pass.setPipeline(photonTrace);
       pass.setBindGroup(0, traceBg);
       pass.dispatchWorkgroups(Math.ceil((sphereMask && effectiveCausticPhotons >= 16384 ? effectiveCausticPhotons * 2.5 : effectiveCausticPhotons) / 64),causticMask?numLights:1);
-      pass.setPipeline(this.causticResolvePipeline);
+      pass.setPipeline(photonResolve);
       pass.setBindGroup(0, resolveBg);
       pass.dispatchWorkgroups(262144/64);
       pass.end();
@@ -3278,7 +3503,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
       pass.end();
     }
 
-    // Pass 2 (V15.5): Zero-Barrier Single-Pass Half-Width Checkerboard Split (0 GPU drain stalls, 1x G-Buffer read!)
+    // Both trace stages use the same padded queue and checkerboard mapping.
     {
       const halfW = Math.ceil(this.traceW / 2);
       const wgX = useRayQueue ? Math.ceil(halfW / 16) * 2 : Math.ceil(halfW / 8);
@@ -3311,46 +3536,10 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
         pass.dispatchWorkgroups(wgX,wgY,2);
         pass.end();
       }
-      const pair = this.tracePair();
-      const traceEvenPipeline = pair[0].get(), traceOddPipeline = pair[1].get();
-      const bgEven = this.getBg(`p2e_${this.hasTransmissive}_${gActiveIdx}_${gCur}_${tRead}`, () =>
-        this.device.createBindGroup({
-          layout: traceEvenPipeline.getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: { buffer: this.traceUniformBuf } },
-            { binding: 1, resource: this.getView(curWorldPosTex) },
-            { binding: 2, resource: this.getView(worldNormGPU) },
-            { binding: 3, resource: this.getView(albedoMetGPU) },
-            { binding: 4, resource: this.getView(matExtraGPU) },
-            { binding: 5, resource: this.getView(this.albedoAtlasTex!) },
-            { binding: 6, resource: this.atlasSampler },
-            { binding: 22, resource: this.getView(this.surfaceAtlasTex!) },
-            { binding: 23, resource: { buffer: this.surfaceMaterialsBuf! } },
-            { binding: 24, resource: this.getView(emissiveGPU) },
-            { binding: 7, resource: { buffer: this.bvhNodesBuf! } },
-            { binding: 8, resource: { buffer: this.triGeomBuf! } },
-            { binding: 9, resource: { buffer: this.triShadeBuf! } },
-            { binding: 10, resource: { buffer: gOut } },
-            { binding: 11, resource: { buffer: this.hashMetaBuf! } },
-            { binding: 12, resource: { buffer: this.hashIndicesBuf! } },
-            { binding: 14, resource: { buffer: this.candResBuf! } },
-            { binding: 15, resource: this.getView(this.rawDirectTex!) },
-            { binding: 16, resource: this.getView(this.rawSpecTex!) },
-            { binding: 17, resource: this.getView(this.rawEmiNeeTex!) },
-            { binding: 18, resource: this.getView(this.hdriGpu.texture) },
-            { binding: 19, resource: this.hdriGpu.sampler },
-            { binding: 21, resource: this.getView(curGeomNormTex) },
-            { binding: 25, resource: this.getView(this.traceJobs!) },
-            { binding: 26, resource: this.getView(this.tempIndPair![tRead]) },
-            { binding: 27, resource: this.getView(visibilityInput) },
-            { binding: 28, resource: this.getView(this.tempSpecPair![tRead]) },
-            ...(this.localCaster?[{binding:30,resource:{buffer:this.surfelUniformBuf}}]:[]),
-          ],
-        })
-      );
-      const bgOdd = this.getBg(`p2o_${this.hasTransmissive}_${gActiveIdx}_${gCur}_${tRead}`, () =>
-        this.device.createBindGroup({
-          layout: traceOddPipeline.getBindGroupLayout(0),
+      const [reflection, lighting] = this.tracePair();
+      const bindTrace = (pipeline: GPUComputePipeline, stage: string, specOutput = this.rawSpecTex!) =>
+        this.getBg(`p2_${stage}_${this.hasTransmissive}_${gActiveIdx}_${gCur}_${tRead}`, () => this.device.createBindGroup({
+          layout: pipeline.getBindGroupLayout(0),
           entries: [
             { binding: 0, resource: { buffer: this.traceUniformBuf } },
             { binding: 1, resource: this.getView(curWorldPosTex) },
@@ -3371,7 +3560,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
             { binding: 13, resource: { buffer: this.emissiveBuf! } },
             { binding: 14, resource: { buffer: this.candResBuf! } },
             { binding: 15, resource: this.getView(this.rawDirectTex!) },
-            { binding: 16, resource: this.getView(this.rawSpecTex!) },
+            { binding: 16, resource: this.getView(specOutput) },
             { binding: 17, resource: this.getView(this.rawEmiNeeTex!) },
             { binding: 18, resource: this.getView(this.hdriGpu.texture) },
             { binding: 19, resource: this.hdriGpu.sampler },
@@ -3383,30 +3572,54 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
             { binding: 28, resource: this.getView(this.tempSpecPair![tRead]) },
             ...(this.localCaster?[{binding:30,resource:{buffer:this.surfelUniformBuf}}]:[]),
           ],
-        })
-      );
+        }));
+      const reflections = reflection.get(), lights = lighting.get();
+      const reflectionGroup = bindTrace(reflections, 'reflection');
+      const lightingGroup = bindTrace(lights, 'lighting');
       const pass = enc.beginComputePass({
-        label: 'HybridTraceV15Split',
+        label: 'Hybrid reflection and lighting',
         timestampWrites: this.profiler.timestampWritesFor('2. Opaque/SSS Trace + RIS + TLAS'),
       });
-      pass.setPipeline(traceEvenPipeline);
-      pass.setBindGroup(0, bgEven);
+      // The first dispatch writes the reflected radiance into the first
+      // vec4 of each candidate. The second reads it before filling that
+      // reservoir. Separate dispatches order the storage accesses on GPU.
+      pass.setPipeline(reflections);
+      pass.setBindGroup(0, reflectionGroup);
       pass.dispatchWorkgroups(wgX, wgY, 2);
-      pass.setPipeline(traceOddPipeline);
-      pass.setBindGroup(0, bgOdd);
-      pass.dispatchWorkgroups(wgX, wgY);
+      pass.setPipeline(lights);
+      pass.setBindGroup(0, lightingGroup);
+      pass.dispatchWorkgroups(wgX, wgY, 2);
       pass.end();
+      if(nativeMetal){
+        // Reuse the compiled reflection traversal. One Z group addresses
+        // the native grid directly, two groups run the scheduled jobs above.
+        // The uncommitted history slot is free until lighting resolve reads it.
+        const detail=bindTrace(reflections, 'metal_'+taaWrite, this.taaHistPair![taaWrite]);
+        const polish=enc.beginComputePass({label:'Native polished metal',
+          timestampWrites:this.profiler.timestampWritesFor('2a. Native polished metal')});
+        polish.setPipeline(reflections);
+        polish.setBindGroup(0,detail);
+        polish.dispatchWorkgroups(Math.ceil(this.fullW/8),Math.ceil(this.fullH/8));
+        polish.end();
+      }
     }
 
     // Pass 2b. Trace only glass and tagged light paths.
     let effectiveRawDirect = this.rawDirectTex;
     let effectiveRawSpec = this.rawSpecTex;
     if (this.hasTransmissive !== 0) {
+      // The first word counts allocated tiles. The second counts visible
+      // glass, including paths that reuse history. Keep cached tiles intact.
+      if(refineGlass){
+        if(opticalMode===1)enc.clearBuffer(this.nativeVisibilityBuffer!,0,8);
+        else enc.clearBuffer(this.nativeVisibilityBuffer!,4,4);
+      }
       const glassPipeline = this.glass.get();
       const bg = this.getBg(`p2b_${gActiveIdx}_${gCur}`, () =>
         this.device.createBindGroup({
           layout: glassPipeline.getBindGroupLayout(0),
           entries: [
+            ...(this.windowPipeline?[{binding:25,resource:{buffer:this.nativeVisibilityBuffer!}}]:[]),
             { binding: 0, resource: { buffer: this.traceUniformBuf } },
             { binding: 1, resource: this.getView(curWorldPosTex) },
             { binding: 2, resource: this.getView(worldNormGPU) },
@@ -3436,6 +3649,55 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
         label: 'GlassTraceV15',
         timestampWrites: this.profiler.timestampWritesFor('2b. Glass Refraction + Shadows'),
       });
+      // Dispatch boundaries make the coverage count and the aligned raw
+      // specular writes visible before the coarse glass pass reads them.
+      if(refineGlass){
+        const count=this.countGlass!.get();
+        const inputs=this.getBg('optical_area_'+gCur,()=>this.device.createBindGroup({
+          layout:count.getBindGroupLayout(0),
+          entries:[
+            {binding:0,resource:{buffer:this.traceUniformBuf}},
+            {binding:1,resource:this.getView(curWorldPosTex)},
+            {binding:2,resource:this.getView(worldNormGPU)},
+            {binding:3,resource:this.getView(albedoMetGPU)},
+            {binding:4,resource:this.getView(matExtraGPU)},
+            {binding:25,resource:{buffer:this.nativeVisibilityBuffer!}},
+          ],
+        }));
+        pass.setPipeline(count);
+        pass.setBindGroup(0,inputs);
+        pass.dispatchWorkgroups(Math.ceil(this.traceW/8),Math.ceil(this.traceH/8));
+
+        const optics=this.traceWindows!.get();
+        const group=this.getBg('optics_'+gCur+'_'+gActiveIdx,()=>this.device.createBindGroup({
+          layout:optics.getBindGroupLayout(0),
+          entries:[
+            {binding:0,resource:{buffer:this.traceUniformBuf}},
+            {binding:1,resource:this.getView(curWorldPosTex)},
+            {binding:2,resource:this.getView(worldNormGPU)},
+            {binding:3,resource:this.getView(albedoMetGPU)},
+            {binding:4,resource:this.getView(matExtraGPU)},
+            {binding:5,resource:this.getView(this.albedoAtlasTex!)},
+            {binding:6,resource:this.atlasSampler},
+            {binding:9,resource:{buffer:this.bvhNodesBuf!}},
+            {binding:10,resource:{buffer:this.triGeomBuf!}},
+            {binding:11,resource:{buffer:this.triShadeBuf!}},
+            {binding:12,resource:{buffer:gOut}},
+            {binding:13,resource:{buffer:this.hashMetaBuf!}},
+            {binding:14,resource:{buffer:this.hashIndicesBuf!}},
+            {binding:15,resource:this.getView(this.renderSssOutTex!)},
+            {binding:16,resource:this.getView(this.rawSpecTex!)},
+            {binding:17,resource:this.getView(this.hdriGpu.texture)},
+            {binding:18,resource:this.hdriGpu.sampler},
+            {binding:22,resource:this.getView(this.surfaceAtlasTex!)},
+            {binding:23,resource:{buffer:this.surfaceMaterialsBuf!}},
+            {binding:25,resource:{buffer:this.nativeVisibilityBuffer!}},
+          ]
+        }));
+        pass.setPipeline(optics);
+        pass.setBindGroup(0,group);
+        pass.dispatchWorkgroups(Math.ceil(this.fullW/8),Math.ceil(this.fullH/8));
+      }
       pass.setPipeline(glassPipeline);
       pass.setBindGroup(0, bg);
       pass.dispatchWorkgroups(Math.ceil(this.traceW / 8), Math.ceil(this.traceH / 8));
@@ -3529,6 +3791,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
             { binding: 20, resource: { buffer: this.hashIndicesBuf! } },
             { binding: 21, resource: { buffer: this.diffuseTiles ?? gOut } },
             { binding: 22, resource: { buffer: this.previousField ?? gOut } },
+            { binding: 24, resource: { buffer: this.surfelUniformBuf } },
             {binding:31, resource:{buffer:this.candResBuf!}},
             ...(this.opticalPass?[{binding:23,resource:this.getView(albedoMetGPU)}]:[]),
             ...(this.localCaster?[{binding:30,resource:{buffer:this.surfelUniformBuf}}]:[]),
@@ -3731,7 +3994,10 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     if (useSplitLighting) {
       if(separate && this.additionalPipeline){
         const pipeline=this.additionalPipeline;
-        const bg=this.getBg('additional_'+gCur,()=>this.device.createBindGroup({
+        // Glass and temporal filtering have consumed opaque visibility.
+        // Reconstruct before the finite disk guide borrows it again.
+        const reconstruct=additionalMask!==0;
+        const bg=this.getBg('additional_'+gCur+'_'+Number(reconstruct),()=>this.device.createBindGroup({
           layout:pipeline.getBindGroupLayout(0),entries:[
             {binding:0,resource:{buffer:this.traceUniformBuf}},
             {binding:1,resource:this.getView(curWorldPosTex)},
@@ -3741,7 +4007,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
             {binding:9,resource:{buffer:this.bvhNodesBuf!}},
             {binding:10,resource:{buffer:this.triGeomBuf!}},
             {binding:11,resource:{buffer:this.triShadeBuf!}},
-            {binding:15,resource:this.getView(this.rawEmiNeeTex!)},
+            {binding:15,resource:this.getView(reconstruct?this.rawDirectTex!:this.rawEmiNeeTex!)},
             {binding:21,resource:this.getView(curGeomNormTex)},
             {binding:23,resource:{buffer:this.surfaceMaterialsBuf!}}
           ]}));
@@ -3752,49 +4018,77 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
         const block=this.quadLights?4:8;
         pass.dispatchWorkgroups(Math.ceil(this.traceW/block),Math.ceil(this.traceH/block));
         pass.end();
+        if(reconstruct){
+          const receiver=this.additionalFilter!;
+          const inputs=this.getBg('additionalReceiver_'+gCur,()=>this.device.createBindGroup({
+            layout:receiver.getBindGroupLayout(0),entries:[
+              {binding:0,resource:{buffer:this.traceUniformBuf}},
+              {binding:1,resource:this.getView(curWorldPosTex)},
+              {binding:7,resource:this.getView(this.rawDirectTex!)},
+              {binding:15,resource:this.getView(this.rawEmiNeeTex!)},
+              {binding:21,resource:this.getView(curGeomNormTex)}
+            ]}));
+          const resolve=enc.beginComputePass({label:'Additional receiver',
+            timestampWrites:this.profiler.timestampWritesFor('5b. Additional receiver')});
+          resolve.setPipeline(receiver);
+          resolve.setBindGroup(0,inputs);
+          resolve.dispatchWorkgroups(Math.ceil(this.traceW/8),Math.ceil(this.traceH/8));
+          resolve.end();
+        }
       }
       // Borrow the full-size scattering target before it is used. The small
       // set of native shadow corrections stays out of the temporal history.
-      const lp=new Float32Array(this.scratchTraceAb);
-      const fastPair=this.larchPair && div===3 && numLights===2 && lp[31]===1 && lp[39]===0 && lp[43]>0 &&
-        (lp[27]>.5 || (lp[27]<.5 && (traceFlags&0x2000)!==0 && lp[19]>.5));
-      const contact=fastPair?this.larchPair:this.contactPipeline;
       if(finiteVisibility){
+        // ReSTIR consumed rRead in pass 3 and wrote next frame's history
+        // into rWrite. Reuse the old 48 bytes per cell for both queues.
+        // Only the counters need clearing. Every active cell replaces its mask.
+        enc.clearBuffer(rRead,0,8);
         const pass=enc.beginComputePass({label:'Finite source visibility',timestampWrites:this.profiler.timestampWritesFor('5d. Disk visibility')});
-        const run=(ray:boolean)=>{
-          const pipeline=ray?this.finiteGuide!:this.finiteReceiver!;
-          const group=this.getBg('finite_'+ray+'_'+gCur+'_'+lastAtrousIdx,()=>this.device.createBindGroup({
-            layout:pipeline.getBindGroupLayout(0),
-            entries:[
-              {binding:0,resource:{buffer:this.traceUniformBuf}},
+        const workers=Math.min(2048,Math.ceil(this.traceW*this.traceH/128));
+        const run=(stage:'guide'|'project'|'sample'|'gather'|'receiver',step:ScenePipeline)=>{
+          const pipeline=step.get();
+          const trace=stage==='project' || stage==='sample';
+          const group=this.getBg('finite_'+stage+'_'+this.resPing+'_'+gCur+'_'+lastAtrousIdx,()=>{
+            const receiver=stage==='receiver';
+            const entries:GPUBindGroupEntry[]=[{binding:0,resource:{buffer:this.traceUniformBuf}}];
+            if(stage!=='gather')entries.push(
               {binding:1,resource:this.getView(curWorldPosTex)},
-              {binding:21,resource:this.getView(curGeomNormTex)},
-              {binding:7,resource:this.getView(ray?lastDirDst:this.rawDirectTex!)},
-              {binding:8,resource:this.getView(ray?this.rawEmiNeeTex!:this.rawSpecTex!)},
-              {binding:15,resource:this.getView(ray?this.rawDirectTex!:lastDirDst)},
-              {binding:16,resource:this.getView(ray?this.rawSpecTex!:this.rawEmiNeeTex!)},
-              ...(ray?[
-                {binding:2,resource:this.getView(worldNormGPU)},
-                {binding:4,resource:this.getView(matExtraGPU)},
-                {binding:5,resource:this.getView(this.albedoAtlasTex!)},
-                {binding:6,resource:this.atlasSampler},
-                {binding:9,resource:{buffer:this.bvhNodesBuf!}},
-                {binding:10,resource:{buffer:this.triGeomBuf!}},
-                {binding:11,resource:{buffer:this.triShadeBuf!}},
-                {binding:23,resource:{buffer:this.surfaceMaterialsBuf!}}
-              ]:[])
-            ]
-          }));
+              {binding:21,resource:this.getView(curGeomNormTex)});
+            if(stage!=='project')entries.push(
+              {binding:7,resource:this.getView(receiver?this.rawDirectTex!:lastDirDst)},
+              {binding:8,resource:this.getView(receiver?this.rawSpecTex!:this.rawEmiNeeTex!)});
+            if(receiver || stage==='gather')entries.push(
+              {binding:15,resource:this.getView(receiver?lastDirDst:this.rawDirectTex!)},
+              {binding:16,resource:this.getView(receiver?this.rawEmiNeeTex!:this.rawSpecTex!)});
+            if(trace || stage==='guide')entries.push({binding:2,resource:this.getView(worldNormGPU)});
+            if(stage==='guide')entries.push({binding:4,resource:this.getView(matExtraGPU)});
+            // A projected disk and its fallback rays only read geometry.
+            if(trace)entries.push(
+              {binding:9,resource:{buffer:this.bvhNodesBuf!}},
+              {binding:10,resource:{buffer:this.triGeomBuf!}});
+            if(stage==='sample')entries.push(
+              {binding:5,resource:this.getView(this.albedoAtlasTex!)},
+              {binding:6,resource:this.atlasSampler},
+              {binding:11,resource:{buffer:this.triShadeBuf!}},
+              {binding:23,resource:{buffer:this.surfaceMaterialsBuf!}});
+            if(!receiver)entries.push({binding:26,resource:{buffer:rRead}});
+            return this.device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries});
+          });
           pass.setPipeline(pipeline);
           pass.setBindGroup(0,group);
-          pass.dispatchWorkgroups(Math.ceil(this.traceW/8),Math.ceil(this.traceH/8));
+          // Workers stride through the actual job count on GPU. No readback.
+          if(trace)pass.dispatchWorkgroups(workers);
+          else pass.dispatchWorkgroups(Math.ceil(this.traceW/8),Math.ceil(this.traceH/8));
         };
-        run(true);
-        run(false);
+        run('guide',this.finiteGuide!);
+        run('project',this.finiteProject!);
+        run('sample',this.finiteSample!);
+        run('gather',this.finiteGather!);
+        run('receiver',this.finiteReceiver!);
         pass.end();
       }
       if(this.windowPipeline && this.hasTransmissive && div>1){
-        const pipeline=this.windowPipeline;
+        const pipeline=this.windowPipeline.get();
         const group=this.getBg('window_'+gCur+'_'+lastAtrousIdx+'_'+gActiveIdx,()=>this.device.createBindGroup({
           layout:pipeline.getBindGroupLayout(0),
           entries:[
@@ -3805,13 +4099,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
             {binding:5,resource:this.getView(this.albedoAtlasTex!)},
             {binding:6,resource:this.atlasSampler},
             {binding:7,resource:this.getView(lastDirDst)},
-            {binding:3,resource:this.getView(albedoMetGPU)},
-            {binding:12,resource:{buffer:gOut}},
-            {binding:13,resource:{buffer:this.hashMetaBuf!}},
-            {binding:14,resource:{buffer:this.hashIndicesBuf!}},
-            {binding:17,resource:this.getView(this.hdriGpu.texture)},
-            {binding:18,resource:this.hdriGpu.sampler},
-            {binding:22,resource:this.getView(this.surfaceAtlasTex!)},
+            {binding:25,resource:{buffer:this.nativeVisibilityBuffer!}},
             {binding:9,resource:{buffer:this.bvhNodesBuf!}},
             {binding:10,resource:{buffer:this.triGeomBuf!}},
             {binding:11,resource:{buffer:this.triShadeBuf!}},
@@ -3826,20 +4114,21 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
         pass.setBindGroup(0,group);
         pass.dispatchWorkgroups(Math.ceil(this.fullW/8),Math.ceil(this.fullH/8));
         pass.end();
-      }else if(contact && div>1){
+      }else if(this.contactPipeline && div>1){
+        const contact=this.contactPipeline.get();
         if(this.hull?.fit){
           const fit=enc.beginComputePass({label:'Sun hull fit',
             timestampWrites:this.profiler.timestampWritesFor('5h. Sun hull fit')});
-          this.hull.record(this.device,fit,this.fitPipeline!,this.traceUniformBuf,this.bvhNodesBuf!,this.triGeomBuf!);
+          this.hull.record(this.device,fit,this.fitPipeline!.get(),this.traceUniformBuf,this.bvhNodesBuf!,this.triGeomBuf!);
           fit.end();
         }
-        if(this.solar?.clear)enc.clearBuffer(this.solarBuffer!);
-        const group=this.getBg((fastPair?'paired_':'contact_')+gCur+'_'+lastAtrousIdx,()=>this.device.createBindGroup({
+        if(this.solar?.clear)enc.clearBuffer(this.nativeVisibilityBuffer!);
+        const group=this.getBg('contact_'+gCur+'_'+lastAtrousIdx,()=>this.device.createBindGroup({
           layout:contact.getBindGroupLayout(0),
           entries:[
             ...(this.larchGuide?[{binding:34,resource:{buffer:this.larchTable!}}]:[]),
             ...(this.hull?[{binding:32,resource:{buffer:this.hull.buffer}}]:[]),
-            ...(this.solarBuffer?[{binding:31,resource:{buffer:this.solarBuffer}}]:[]),
+            ...(this.solar?[{binding:31,resource:{buffer:this.nativeVisibilityBuffer!}}]:[]),
             {binding:0,resource:{buffer:this.traceUniformBuf}},
             {binding:1,resource:this.getView(curWorldPosTex)},
             {binding:2,resource:this.getView(worldNormGPU)},
@@ -3856,7 +4145,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
         }));
         const pass=enc.beginComputePass({label:'Native contact visibility',
           timestampWrites:this.profiler.timestampWritesFor('5c. Native contact visibility')});
-        const guide=this.larchGuide;
+        const guide=this.larchGuide?.get();
         if(guide){
           const bin=this.getBg('larch_'+gCur+'_'+lastAtrousIdx,()=>this.device.createBindGroup({
             layout:guide.getBindGroupLayout(0),
@@ -3878,7 +4167,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
       // During split resolve this frame's history output is still free.
       // Reuse it until TSR writes it. No persistent mirror buffers.
       if(this.mirrorPipeline && refineMirrors){
-        const p=this.mirrorPipeline;
+        const p=this.mirrorPipeline.get();
         const bg=this.getBg(`mirror_${taaWrite}_${gCur}_${gActiveIdx}_${lastAtrousIdx}`,()=>this.device.createBindGroup({
           layout:p.getBindGroupLayout(0),
           entries:[
@@ -4012,7 +4301,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
         pass.end();
         srInputTex = sssOut;
       }else if(metalFilter){
-        const p=this.metalPipeline!;
+        const p=this.metalPipeline!.get();
         const bg=this.getBg('metalFilter_'+gCur,()=>this.device.createBindGroup({
           layout:p.getBindGroupLayout(0),entries:[
             {binding:0,resource:{buffer:this.traceUniformBuf}},
@@ -4129,7 +4418,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
               edges:this.edgeHistory?{
                 // Reuse the native visibility target only on the matching opaque path.
                 sun:this.weave?this.renderSssOutTex!:undefined,
-                useSun:guidedCoverage && !!contact && div>1 && lightData[3]===1 && lightData[7]>0
+                useSun:guidedCoverage && !!this.contactPipeline && div>1 && lightData[3]===1 && lightData[7]>0
                   ? (sunMoved?2:geometryMoved?1:0) : 0,
                 old:this.taaHistPair![taaRead],next:this.taaHistPair![taaWrite],
                 frame:this.frameIndex,reuse:guidedCoverage && !particlesActive && !hardReset && lightChanged===0 && this.lightingAge>0 && !geometryMoved &&
@@ -4458,6 +4747,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     // V28 Zero-Copy Ping-Pong History Swap (eliminates 31.1 MB/frame VRAM copyTextureToTexture!)
     this.profiler.endFrame(enc);
     this.device.queue.submit([enc.finish()]);
+    if (runCausticPass) this.submittedCaustics.set(this.causticWords);
     this.profiler.submitAndScheduleRead();
     if (scheduleAfReadback) {
       this.afReadbackInFlight = true;
@@ -4535,7 +4825,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     this.surfelUniformBuf.destroy();
     this.causticUniformBuf.destroy();
     this.hull?.dispose();
-    this.solarBuffer?.destroy();
+    this.nativeVisibilityBuffer?.destroy();
     this.traceUniformBuf.destroy();
     this.restirUniformBuf.destroy();
     this.temporalUniformBuf.destroy();
