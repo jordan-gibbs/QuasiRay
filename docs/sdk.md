@@ -10,7 +10,7 @@ On each `gi.render()` call, rasterization determines which surfaces are visible.
 
 ## Install the local package
 
-Download the SDK `.tgz` from the artifacts on a [successful main build](https://github.com/jordan-gibbs/QuasiRay/actions/workflows/ci.yml?query=branch%3Amain), or create it from the [QuasiRay checkout](https://github.com/jordan-gibbs/QuasiRay) with Node 24.
+Download [quasiray-0.2.0-alpha.2.tgz](https://quasiray.pages.dev/quasiray-0.2.0-alpha.2.tgz) or build it from the [QuasiRay checkout](https://github.com/jordan-gibbs/QuasiRay) with Node 24. The renderer now accepts an optional `loadScene` callback during initialization, so model loading and shader compilation can overlap. Existing `await gi.init()` calls still work.
 
 ```sh
 npm ci
@@ -20,7 +20,7 @@ npm run pack:sdk
 Copy the resulting archive into a Vite app. From the app directory, substitute the actual archive name if the version has changed.
 
 ```sh
-npm install ./quasiray-0.2.0-alpha.1.tgz three@0.187.0
+npm install ./quasiray-0.2.0-alpha.2.tgz three@0.187.0
 npm install -D @types/three@0.186.0
 ```
 

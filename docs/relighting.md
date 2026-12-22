@@ -325,6 +325,19 @@ The improvement is concentrated in glass. Full-frame MAE in the open court went 
 
 `afterStop` is the mean absolute change per RGB channel on a 0–255 scale between the last moving frame and the seventh held frame. It includes residual lighting changes and changes in temporal reconstruction. A frozen, blurry or inaccurate frame can also score well. Inspect the images and the isolated light response alongside the metric. These checks do not measure distance to a Cycles reference or guarantee performance on another GPU.
 
+## Motion checks for 0.2.0-alpha.2
+
+This alpha updates moving shadows, glass, caustics and indirect light. To isolate the last filter change, we compared it with 5bebe96, the preceding build on the development branch. These measurements cover that change alone. Both SDKs used the same six scan groups at 1920 × 1080 on Ultra with a 640 × 360 trace grid.
+
+| Camera, objects and lights moving together | Three-frame windows | Large excursions before | Large excursions after | Worst block before | Worst block after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Forward glide | 414 | 82,315 | 40,173 | 9.596 | 8.337 |
+| Reverse glide with stops | 306 | 92,787 | 59,891 | 10.332 | 10.332 |
+
+The counts sum pixel excursions above 12 levels out of 255. Genuine motion can contribute, and a pixel can count more than once. Fine details seen through clear glass still shimmer. From the final moving draw to held draw 36, mean RGB drift fell from 0.3904 to 0.3846 on the reverse route and rose from 0.5994 to 0.6015 on the full-speed route.
+
+In two 360-draw headless Chrome runs per case on an RTX 5070 Ti, the revised build averaged 70.2 completed draws/s in the mixed dusk court and 62.0 on five scans with two lenses. These use queue pacing. The regular scan replay averaged 57.2 fps with browser animation callbacks. Timing varies by machine and load. The [demo film](quasiray.mp4) uses fixed simulation steps and frame-by-frame capture.
+
 ## Local validation of 0.2.0-alpha.1
 
 Tested on Windows with an NVIDIA GeForce RTX 5070 Ti, driver 610.88, Node 24.11.1, Three.js 0.187.0 and Dawn through `webgpu` 0.6.2. The comparison uses 24 fixture variations at four fixed tiers. All rows use the same output size and camera path. Each lighting mode uses its own sampling and reconstruction defaults.
