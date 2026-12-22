@@ -1,5 +1,5 @@
 // Development-only browser test. Fixed output and trace grids, no image
-// readbacks, and the same bounded requestAnimationFrame loop as the viewer.
+// readbacks. Use the viewer's animation loop unless measuring throughput.
 import { PerspectiveCamera,Vector3,WebGPURenderer } from 'three/webgpu'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import { groupMotion,scanFixture } from './scan-rig.mjs'
@@ -12,6 +12,7 @@ import { makeCourt, Space, LightBalls, fitView, openingView, seedCourt, skyMap,
 
 const output=document.querySelector('output')
 const options=new URLSearchParams(location.search)
+const throughput=options.has('throughput')
 const rigid=options.has('rigid'),lights=options.has('lights')
 const columnOnly=!lights && options.has('column')
 const sky=options.has('daylight')?'daylight':'dusk'
@@ -112,7 +113,7 @@ async function run(){
     const s=gi.getStats()
     const {displayW,displayH,renderW,renderH,traceW,traceH}=s.resolution
     const glass=replay.roughness==null?'':' · Glass '+replay.roughness
-    return [label+glass+' · '+s.activeTier+' · '+displayW+' × '+displayH,
+    return [label+glass+' · '+s.activeTier+' · '+displayW+' × '+displayH+(throughput?' · GPU queue pacing':''),
       'Render '+renderW+' × '+renderH+' · Trace '+traceW+' × '+traceH+' · '+s.worldLighting,
       s.triangles.toLocaleString()+' triangles · '+s.instanceCount+' instances · '+adapter]
   }
@@ -150,10 +151,11 @@ async function run(){
     const slowest=browserIntervals(times,skipped,retired,submits,spans,tasks).slice(0,3)
     const ms=v=>v==null?'–':v.toFixed(1)
     submits.sort((a,b)=>a-b)
-    display([...stats(),total+' frames · '+fps.toFixed(1)+' FPS including final GPU drain',
+    const units=throughput?' completed draws/s including final GPU drain · presentation unmeasured':' FPS including final GPU drain'
+    display([...stats(),total+' frames · '+fps.toFixed(1)+units,
       'Browser with rendering paused · '+emptyFps.toFixed(1)+' callbacks/s over '+(idle.length-1)+' intervals',
-      'Frame intervals in ms · median '+quant(.5)+' · p95 '+quant(.95)+' · p99 '+quant(.99),
-      'Longest '+quant(1)+' ms · '+intervals.filter(t=>t>40).length+' over 40 ms · '+dropped+' queue skips',
+      'Submission intervals in ms · median '+quant(.5)+' · p95 '+quant(.95)+' · p99 '+quant(.99),
+      'Longest '+quant(1)+' ms · '+intervals.filter(t=>t>40).length+' over 40 ms'+(throughput?'':' · '+dropped+' queue skips'),
       'CPU submit · p95 '+submits[Math.ceil(submits.length*.95)-1].toFixed(2)+' · max '+submits.at(-1).toFixed(2)+' ms',
       ...gpuLine,
       'Time to first frame from SDK init '+ready.toFixed(2)+' s · including scene setup '+(ready+(start-setup)/1000).toFixed(2)+' s',
@@ -161,26 +163,7 @@ async function run(){
       'Longest intervals · ms · frame / elapsed / CPU / callback gap / skips / slot delay / GPU gap / long task',
       ...slowest.map(x=>[x.frame,ms(x.ms),ms(x.submit),ms(x.callbackGap),x.skips,ms(x.slotDelay),ms(x.gpuGap),ms(x.task)].join(' / '))])
   }
-  const stop=visibleFrames(time=>{
-    callbacks++
-    if(broken)return false
-    // Measure the browser's own animation cadence in this same visible tab.
-    // Start after the last queue fence and exclude idle callbacks from FPS.
-    if(frame===warmup+total){
-      if(!drained)return true
-      idle.push(time)
-      if(idle.length<=45)return true
-      finish()
-      return false
-    }
-    if(queue.full){
-      if(frame>=warmup){
-        dropped++
-        const callbacks=skipped[frame-warmup]??=[]
-        callbacks.push(performance.now())
-      }
-      return true
-    }
+  function draw(){
     try{
       const now=performance.now()
       const i=frame-warmup
@@ -201,13 +184,44 @@ async function run(){
         if(i===-warmup)ready=(t-start)/1000
         if(i>=-1)retired[i]=t
         if(last)drained=t
+        // In throughput mode start after warmup drains. Each fence frees
+        // a slot before this callback, including the final warmup fence.
+        if(throughput && i>=-1 && !last)fillQueue()
       },reject)
       frame++
       return true
     }catch(error){reject(error);return false}
+  }
+  function fillQueue(){
+    while(!broken && !document.hidden && frame<warmup+total && !queue.full){
+      if(!draw())break
+    }
+  }
+  const stop=visibleFrames(time=>{
+    callbacks++
+    if(broken)return false
+    // Measure the browser's own animation cadence in this same visible tab.
+    // Start after the last queue fence and exclude idle callbacks from FPS.
+    if(frame===warmup+total){
+      if(!drained)return true
+      idle.push(time)
+      if(idle.length<=45)return true
+      finish()
+      return false
+    }
+    if(throughput && frame>=warmup)return true
+    if(queue.full){
+      if(frame>=warmup){
+        dropped++
+        const callbacks=skipped[frame-warmup]??=[]
+        callbacks.push(performance.now())
+      }
+      return true
+    }
+    return draw()
   },()=>{
-    if(frame>warmup)reject(new Error('Tab hidden during measurement. Reload to restart.'))
+    if(frame>warmup || (throughput && frame===warmup))reject(new Error('Tab hidden during measurement. Reload to restart.'))
   })
-  window.addEventListener('pagehide',()=>{clearInterval(watch);observer?.disconnect();stop();gi.dispose();renderer.dispose();replay.dispose()},{once:true})
+  window.addEventListener('pagehide',()=>{broken=true;clearInterval(watch);observer?.disconnect();stop();gi.dispose();renderer.dispose();replay.dispose()},{once:true})
 }
 run().catch(fail)
