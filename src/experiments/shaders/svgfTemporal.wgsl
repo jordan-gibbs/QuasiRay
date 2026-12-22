@@ -770,7 +770,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
    }
    let curHitDist = curSpec4.a;
   // V52 Specular Ray Reconstruction:
-  //   - curHitDist == 0.0 (|hit| <= 0.001): transmissive glass (no planar reflection virtual-point)
+  //   - |hit| <= 0.001: transmissive glass. A positive key identifies
+  //     a current-frame rough material from glassTrace.
   //   - curHitDist < -0.001: mirror carrying its physical hit distance in abs(curHitDist)
   //   - curHitDist >  0.001: glossy / brushed metal / dielectric specular with physical hit distance
   let isGlass = abs(curHitDist) <= 0.001;
@@ -1857,6 +1858,13 @@ curIndirect*=1.+freshWeight*sgGate*clamp(sgY1,-.076,.076);
     let w=smoothstep(.065,.145,roughness)*(1.-smoothstep(.38,.55,roughness))*max(innovation,moveTPre);
     outSpec=mix(outSpec,arcMean,w*select(smoothstep(3.,7.,nCnt)*mix(.23,.78,smoothstep(.2,.98,specLumStd/(specLumMean+.006))),1.,glossMean));
     outHitDist=mix(outHitDist,curHitDist,select(0.,w,glossMean));
+  }
+  // A rigid surface can reproject onto itself even when the refracted
+  // background moved. The wavelet reconstructs these fixed GGX sites
+  // in the current frame. Preserve both the new path and its key.
+  if (isGlass && curHitDist > 0.) {
+    outSpec = curSpec4.rgb;
+    outHitDist = curHitDist;
   }
   textureStore(outSpecTex, tCoord, vec4<f32>(outSpec, outHitDist));
   textureStore(outMomentsTex, tCoord, vec4<f32>(outMom.x, outMom.y, outHistLen, outAO));

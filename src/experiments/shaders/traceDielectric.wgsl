@@ -138,12 +138,22 @@ struct InternalReflection {
   remaining: u32,
 };
 
+// Fixed quadrature on the visible GGX disk. A horizontal or vertical
+// three-tap kernel cancels the opposing slopes. Exchange axes and rotate
+// the rear pattern to avoid repeating the entry facet at every exit.
+fn glassSite(px:vec2u, roughness:f32, rear:bool, layer:u32)->vec2f {
+  let p = vec2f(select(px, px.yx, rear));
+  let phase = select(0., .125 + .25 * f32(layer), rear);
+  let radius2 = .43 * smoothstep(.12, .38, roughness);
+  return vec2f(radius2, fract(dot(p, vec2f(.25, .5)) + phase));
+}
+
 // No recursion. A primary ray follows transmission deterministically and
 // reservoirs one internal reflection. Secondary rays sample one Fresnel
 // branch per interface. Only paths still inside glass spend the extra steps.
 fn walkGlassLayers(origin:vec3f, first: HitInfo, incident: vec3<f32>, start: GlassMedia,
              cone: f32, px: vec2<u32>, frame: u32, salt: u32, limit: u32,
-             primary: bool, optical: bool, sheetSite: i32,
+             primary: bool, optical: bool, roughBeam: bool, sheetSite: i32,
              branch: ptr<function, InternalReflection>) -> GlassPath {
   var ray = incident;
   var media = start;
@@ -170,8 +180,9 @@ fn walkGlassLayers(origin:vec3f, first: HitInfo, incident: vec3<f32>, start: Gla
       let paired=sheetSite>=0 && h.thinWall && h.ior>1.0001;
       let u=vec2f(.5,fract(f32(sheetSite)/3.+.25+f32(i)*.381966));
       let cls=select(h.roughness,0.,paired && sheetSite==3);
+      let site = select(pixelR2Sample(px, frame, salt + i * 2u), glassSite(px, cone, true, i), roughBeam);
       let facet = scatterGlass(ray, h.normal, h.geomNormal, eta, cls,h.thinWall && !paired,
-                               select(pixelR2Sample(px, frame, salt + i * 2u),u,paired));
+                               select(site,u,paired));
       let roll = randIndep(px, frame, salt + i * 2u + 1u);
       let tir = facet.F >= 1.0;
       var side = 1.0;
@@ -233,5 +244,5 @@ fn followSpecular(first: HitInfo, incident: vec3<f32>, cone: f32,
 fn walkGlass(first: HitInfo, incident: vec3<f32>, start: GlassMedia,
              cone: f32, px: vec2<u32>, frame: u32, salt: u32, limit: u32,
              primary: bool, optical: bool, branch: ptr<function, InternalReflection>) -> GlassPath {
-  return walkGlassLayers(vec3f(0.),first,incident,start,cone,px,frame,salt,limit,primary,optical,-1,branch);
+  return walkGlassLayers(vec3f(0.),first,incident,start,cone,px,frame,salt,limit,primary,optical,false,-1,branch);
 }

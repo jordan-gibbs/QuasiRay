@@ -793,10 +793,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,@builtin(local_invocation_
         if (dot(surface, incident) >= 0.0) { surface = normal; }
       }
     }
+    // With a pinhole camera split Fresnel energy on the first frame. The
+    // wavelet passes combine neighboring GGX sites on the same surface.
+    // Keep the sampled paths for lens jitter and the coated-lens endpoint.
+    let coated = (u32(hitMaterials[u32(clamp(id, 0.0, 255.0))].tintFlags.w) & 8u) != 0u;
+    let lens = (params.lightMotion.w & 512u) != 0u && !thin && (rawRoughness <= .045 || (!coated && id > 0.));
+    let roughBeam = lens && rawRoughness > .045;
+    let optical = thin || lens || coated;
     let front = scatterGlass(incident, normal, surface, 1.0 / ior, select(rawRoughness,0.,thin), false,
-                             pixelR2Sample(px, frame, 37u));
-    let polished=(params.lightMotion.w&512u)!=0u && !thin && rawRoughness<=.045;
-    let optical = thin || polished || (u32(hitMaterials[u32(clamp(id, 0.0, 255.0))].tintFlags.w) & 8u) != 0u;
+                             select(pixelR2Sample(px, frame, 37u), glassSite(px, rawRoughness, false, 0u), roughBeam));
     let detailed = (params.counts2.z & 16u) != 0u || optical;
     let transWeight = (1.0 - front.F) * front.transmitG * glassTint(am.rgb, thin);
     var radiance = vec3<f32>(0.0);
@@ -858,15 +863,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,@builtin(local_invocation_
       var sheetSite=select(-1,3,thin);
       if(thin && branch==1u && nt==3u){sheetSite=i32(j-nr);}
       let path = walkGlassLayers(start, first, dir, media, rawRoughness, px, frame, (branch + 1u) * 100u,
-                           limit, j == nr && detailed, optical, sheetSite, &ghost);
-      let emitter=glassEmitter(path);
-    if(emitter.w>0.){
-      radiance+=weight*path.weight*emitter.rgb;
-      continue;
-    }
-    // For coated optics the barrel is lit from the cache. A second
-      // stochastic continuation here would add fireflies to a sharp image.
-      if (polished || thin) {
+                           limit, j == nr && detailed, optical, roughBeam, sheetSite, &ghost);
+      // The reflection direction turns twice as fast as the microfacet.
+      // For transmission combine the Snell slopes of two rough interfaces.
+      let slope = select(2., 1.414214 * (ior - 1.), branch == 1u);
+      // Approximate the unsampled part within one quadrature site.
+      // Using the full lobe here would broaden glints twice.
+      let width = select(0., rawRoughness * rawRoughness * slope * .32, roughBeam);
+      let emitter = glassEmitter(path, width);
+      if (emitter.a > 0.) {
+        radiance += weight * path.weight * emitter.rgb;
+        if (emitter.a >= 1.) { continue; }
+        weight *= 1. - emitter.a;
+      }
+      if (lens || thin) {
         radiance += weight * lensRadiance(path,sunDir,branch,weight,false);
       } else if (optical) {
         radiance += weight * glassEndpoint(path, sunDir);
@@ -878,7 +888,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,@builtin(local_invocation_
     // Clamp only the final weighted energy to the representable FP16 range.
     textureStore(rawDirectOut, outCoord, curDirect);
     let finalColor = clamp(radiance * params.tuning.y, vec3<f32>(0.0), vec3<f32>(65504.0));
-    textureStore(rawSpecOut, outCoord, vec4<f32>(finalColor, 0.0));
+    // Specular alpha reserves |a| <= .001 for glass. Other hits start
+    // at .02. Encode material IDs 1..255 exactly in normal fp16 values
+    // between 2^-11 and 2^-10. Zero keeps the sampled glass history.
+    let glassKey = select(0., (256. + id) / 524288., roughBeam);
+    textureStore(rawSpecOut, outCoord, vec4<f32>(finalColor, glassKey));
     return;
   }
 
@@ -1145,9 +1159,10 @@ fn lensRadiance(path:GlassPath,sun:vec3f,branch:u32,throughput:vec3f,nativeGrid:
     return path.weight*(outgoing+(diffuse+gloss)*mix(indirect*.25,bounce.rgb,bounce.w));
 }
 
-fn glassEmitter(path:GlassPath)->vec4f{
-  var nearest=select(120.,path.surface.t,path.surface.hit);
-  var value=vec4f(0.);
+fn glassEmitter(path:GlassPath, width:f32)->vec4f{
+  let bound = select(120.,path.surface.t,path.surface.hit);
+  var nearest = bound;
+  var value = vec4f(0.);
   for(var i=0u;i<params.counts.x;i++){
     if(params.rects[i].v.w<=0.){continue;}
     let l=params.lights[i];
@@ -1156,12 +1171,30 @@ fn glassEmitter(path:GlassPath)->vec4f{
     let d=to-path.dir*axial;
     let r=l.colorInt.w;
     let h2=r*r-dot(d,d);
-    if(h2<=0.){continue;}
-    let chord=sqrt(h2);
-    let t=axial-chord;
-    if(t<=0. || t>=nearest){continue;}
-    value=vec4f(l.colorInt.rgb/max(.00001,PI*r*r),1.);
-    nearest=t;
+    let flux = l.colorInt.rgb/max(.00001,PI*r*r);
+    if(width == 0.){
+      if(h2<=0.){continue;}
+      let t=axial-sqrt(h2);
+      if(t<=0. || t>=nearest){continue;}
+      value=vec4f(flux,1.);
+      nearest=t;
+      continue;
+    }
+    if(axial<=0. || axial-r>=bound || dot(to,to)<=r*r || r<=0.){continue;}
+    // Integral of the normalized, circular GGX slope density over the
+    // projected emitter disk. Clip the disk to the first opaque hit.
+    let depth = max(0.,axial-bound);
+    let radius2 = max(0.,r*r-depth*depth);
+    let a2 = (width*axial)*(width*axial);
+    let x = radius2-dot(d,d)-a2;
+    let area = saturate(.5+.5*x*inverseSqrt(max(1.e-30,x*x+4.*radius2*a2)));
+    let source = vec4f(flux,1.)*area;
+    if(axial<nearest){
+      value=source+(1.-area)*value;
+      nearest=axial;
+    }else{
+      value+=(1.-value.w)*source;
+    }
   }
   return value;
 }

@@ -47,8 +47,9 @@ The release run builds the SDK, exercises its original public example, switches 
 | Workload | What it checks |
 | --- | --- |
 | [Lifecycle](../tools/sdk-lifecycle.mjs) | Seven reconstruction modes on two lighting paths, landscape and portrait buffers, odd widths, environment changes, light insertion and removal, hidden objects, tier changes and disposal |
-| [Fixture matrix](../tools/lighting-fixtures.mjs) | 24 variations of a common 384 × 256 setup at four quality tiers on each lighting path. Covers glass, rough and polished surfaces, textures, cutouts, skin, scale, up to eight lights and moving geometry |
+| [Fixture matrix](../tools/lighting-fixtures.mjs) | 25 variations of a common 384 × 256 setup at four quality tiers on each lighting path. Covers clear, tinted and frosted glass, rough and polished surfaces, textures, cutouts, skin, scale, up to eight lights and moving geometry |
 | [Polished glass](../tools/sdk-matrix.mjs) | For clear, tinted, paired and moving glass on Ultra, compare a 51 × 51 region inside the sphere at startup and after motion. The report records mean absolute differences per RGB channel on a 0–255 scale. |
+| [Frosted glass](../tools/sdk-frosted.mjs) | Check startup and post-motion drift across the visible glass, including its rim, in six moving views at 1280 × 720. |
 | [Light-only step](../tools/sdk-matrix.mjs) | At fixed camera and geometry, change light power and color. First and later responses must both exceed three times the held-view change and the image must shift warmer |
 | [Glass replay](../tools/sdk-optics.mjs) | Fresh tracing and cached tracing must match on each frame as lights, materials, glass, camera and path depth change |
 | [Showcase](../tools/sdk-showcase.mjs) | 1920 × 1080 Ultra offscreen replay with a 640 × 360 ray grid. Camera orbit, moving studio key and three bouncing emitters in both scenes |
@@ -148,6 +149,26 @@ The estimate fades as the surface covers less of the receiving hemisphere or the
 
 Run `npm run test:rigid` to build the SDK and run the rigid motion tests, or `node tools/sdk-contact.mjs` after a build for just the 768 × 512 contact tests. The latter checks fast, slow and simultaneous motions. Only the mixed case sends light notifications. The test fails if at least 3% of pixels differ from the independently held pose by 10 or more levels on average across RGB. `drift` compares the last moving frame with the seventh held frame. `error` compares it with the same pose after a history reset and 48 fresh frames. `control` measures the next 12 held frames. Each reports mean absolute RGB error in 8-bit levels and the percentage of pixels with an average absolute channel difference of at least 10. To repeat with a previous build, set `QUASIRAY_REFERENCE` to its SDK entry file.
 
+### Rough solid glass
+
+Use the [frosted court replay](http://localhost:5173/tools/browser-replay.html?glass-roughness=0.32) for a moving camera, objects and lights. On any court replay, the `glass-roughness` query parameter accepts the same 0 to 1 range as the Cycles comparison.
+
+With a pinhole camera, the renderer computes reflection and transmission weights for the current view on every draw. For rough solid glass it distributes four directions in the GGX distribution across neighboring pixels. The rear face rotates that pattern to sample another set of slopes. Each path estimates how much of a spherical emitter it sees, including partial coverage near the edge.
+
+The existing wavelet passes combine those directions within a single frame. A material ID in the unused glass portion of the hit-distance channel tells the temporal filter to skip history for these paths. The refracted background can move independently of the glass. The spatial filter checks the material, rigid object, surface angle and depth, and limits the influence of very bright samples. Thin panes use separate sampling. Small highlights and steeply curved rims can still differ from Cycles, particularly when a lens occupies only a few pixels on the trace grid.
+
+The table compares `10cf299` with this change on an RTX 5070 Ti. Each pair gives the previous and new mean absolute RGB error on visible glass, relative to the same 128-sample denoised Cycles images. Lower is closer. These are 960 × 540 Ultra dynamic renders. The first draw uses pose 6 without warmup. Live and held average six poses each. Change measures the error in the difference between successive live poses.
+
+| Cycles replay arguments | First draw | Live | Change | Held |
+| --- | ---: | ---: | ---: | ---: |
+| `open --glass-roughness=0.145` | 11.97 → 5.99 | 9.25 → 5.73 | 6.29 → 2.72 | 8.58 → 5.73 |
+| `open --glass-roughness=0.32 --studio-hdri --area-key` | 38.09 → 4.59 | 14.37 → 4.05 | 16.22 → 1.82 | 6.25 → 4.05 |
+| `room --glass-roughness=0.4` | 15.34 → 6.33 | 7.88 → 7.73 | 10.48 → 6.24 | 5.76 → 7.73 |
+
+The smaller lens in the enclosed room lost accuracy when held. The fixed samples softened bright reflections near the rim. These three cases informed the filter design, so they measure the tradeoff on those inputs only.
+
+The [rough glass regression test](../tools/sdk-frosted.mjs) moves the camera, objects and lights over a checkerboard. A knot, stacked panes, a carafe, a crystal and two draw orders for a backed pane exercise different paths. At 1280 × 720 it measures only visible glass, including the rim. It compares the first and fifteenth draws, then the last moving draw with the next draw and with the same pose after 14 more draws. Each mean absolute RGB change must stay below one level and fewer than 1% of glass pixels may change by more than 12 levels. This checks stability and a visible motion response. Run `node tools/sdk-frosted.mjs` after the SDK build or include it in `npm run test:release`.
+
 ### Reusing optical intersections
 
 In dynamic mode, a fixed view with centered native samples can reuse glass intersections while lights change. The renderer records up to four ray intersections per eligible pixel. Each hit retains the triangle, rigid instance, contact flag, distance and barycentric coordinates. The GPU shades the endpoints again with the current lighting. If the first light is a directional source with unchanged direction and radius, the renderer can also reuse that source's visibility at each endpoint.
@@ -242,6 +263,8 @@ node tools/sdk-cycles.mjs open --preview
 node tools/sdk-cycles.mjs open --rigid
 node tools/sdk-cycles.mjs open --startup --pose=35
 ```
+
+To compare rough glass with Cycles, add `--glass-roughness=0.32` to both generation and replay in `open`, `wide`, `gallery` or `room`. The value from 0 to 1 overrides the transmissive materials in both renderers. Each value gets a separate reference directory. Compare the first draw, live motion and held poses to catch both noise and excess blur.
 
 Use `--startup` to upload a fixed reference pose before the first draw. Select pose 6 (default), 18, 27, 35, 51 or 70 with `--pose=`. The comparison scores draws 1, 2, 4, 6, 12, 24 and 64 against the same Cycles image with no warmup. The separate `drift` field compares the entire output with draw 64, including visible lamps. It reports mean absolute RGB change, the largest mean change in a 16 × 16 block and the count of pixels whose mean channel change exceeds 12 on the 0–255 scale. A stable image can still differ from the reference. The runner writes a JSON report and only saves the first and last images when you pass `--preview`.
 

@@ -13,6 +13,7 @@ import assert from 'node:assert/strict'
 import sharp from 'sharp'
 import {pathToFileURL} from 'node:url'
 import {scenes} from './load-showcase.mjs'
+import {applyGlassRoughness} from './lighting-fixtures.mjs'
 import {gpuTarget} from './gpu-target.mjs'
 import {receiverPattern,contactBand} from './light-response.mjs'
 import {localDrift,settlingTrace} from './measure-replay.mjs'
@@ -34,6 +35,9 @@ const room=name==='room',crossing=name==='crossing',contact=name==='contact'||cr
 const automatic=process.argv.includes('--auto-motion')
 assert(!automatic||(name==='contact'&&!startup),'Automatic object motion requires the moving contact scene')
 const world=contact?contactStage():room?transportRoom():s.makeCourt()
+const roughFlag='--glass-roughness='
+const roughArg=process.argv.find(arg=>arg.startsWith(roughFlag))?.slice(roughFlag.length)
+const glassRoughness=applyGlassRoughness(world.scene,roughArg)
 const space=room||contact?null:new s.Space(world)
 const balls=crossing?crossingLights(world,s.ballRadius):contact?null:
   room?roomLights(world,s.ballRadius):new s.LightBalls(space)
@@ -60,7 +64,7 @@ cam.updateMatrixWorld(true);world.scene.updateMatrixWorld(true)
 // Share the exact radiance samples. A concentrated environment uses
 // different indirect proposals from the broad daylight hemisphere.
 const hdri=studio?(await import('../src/experiments/hdriEnvMap.ts')).buildProceduralHdri('studio'):s.skyMap()
-const out='artifacts/cycles/'+name+(studio?'-studio':'') + (panel?'-key':'')
+const out='artifacts/cycles/'+name+(studio?'-studio':'') + (panel?'-key':'')+(roughArg?'-glass-'+glassRoughness:'')
 fs.mkdirSync(out,{recursive:true})
 const pack=a=>Buffer.from(a.buffer,a.byteOffset,a.byteLength).toString('base64')
 const surfaces=[],meshes=[],states=[],path=[]
@@ -165,27 +169,6 @@ async function groundMask(){
  }finally{read.destroy()}
 }
 
-// Use the same transmission threshold as the native glass pass. Read the
-// raster winner so an object hidden behind an opaque surface is excluded.
-async function glassMask(){
- const engine=gi.engine
- if(!engine.hasTransmissive)return null
- const texture=engine.cachedGbufRefs[4]
- assert(texture.width===w && texture.height===h && texture.format==='rgba16float')
- const device=gpu.device
- const read=device.createBuffer({size:w*h*8,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ})
- try{
-   const cmd=device.createCommandEncoder()
-   cmd.copyTextureToBuffer({texture},{buffer:read,bytesPerRow:w*8},[w,h])
-   device.queue.submit([cmd.finish()])
-   await read.mapAsync(GPUMapMode.READ)
-   const material=new Uint16Array(read.getMappedRange())
-   const mask=new Uint8Array(w*h)
-   for(let p=0;p<mask.length;p++)mask[p]=T.DataUtils.fromHalfFloat(material[p*4])>.05
-   return mask
- }finally{read.destroy()}
-}
-
 async function readColor() {
  const rgb=await gpu.pixels()
  if(gpu.bgra)for(let i=0;i<rgb.length;i+=4){const v=rgb[i];rgb[i]=rgb[i+2];rgb[i+2]=v}
@@ -209,7 +192,7 @@ async function score(index,mode,frame) {
  // Compare the *change* in illumination between poses as well. Constant
  // material or exposure errors are otherwise liable to hide lag.
  const floor=contact?await groundMask():null
-  const glass=await glassMask()
+  const glass=gi.engine.hasTransmissive?await gpu.glassMask(gi):null
   let nGlass=0,sumGlass=0,squareGlass=0,sharedGlass=0,errorGlass=0
  // At 540p the first two pixels are already scored in rim. Extend
  // out to about 16 pixels, keeping the outer transition separate.
@@ -308,7 +291,7 @@ async function opening(){
  const settling=trace?.summary()
  if(settling)console.log('Settling',JSON.stringify(settling))
  fs.writeFileSync(out+'/'+prefix+compare+'-startup-'+pose+'.json',
-   JSON.stringify({name,rigid,studio,areaKey:!!panel,adapter:gpu.adapter,sdk:checksum(entry),reference,rows,settling},null,2))
+   JSON.stringify({name,rigid,studio,glassRoughness,areaKey:!!panel,adapter:gpu.adapter,sdk:checksum(entry),reference,rows,settling},null,2))
 }
 async function motionReplay(){
  gi.notifyLightChanged();gi.resetHistory();await draw(39)
@@ -322,7 +305,7 @@ async function motionReplay(){
   set(path[i],i);gi.notifyLightChanged();gi.resetHistory();await draw(64);await score(i,'held')
  }
  assert.deepEqual(gpu.errors,[])
- fs.writeFileSync(out+'/'+prefix+compare+'.json',JSON.stringify({name,rigid,automatic,studio,areaKey:!!panel,adapter:gpu.adapter,sdk:checksum(entry),reference,rows},null,2))
+ fs.writeFileSync(out+'/'+prefix+compare+'.json',JSON.stringify({name,rigid,automatic,studio,glassRoughness,areaKey:!!panel,adapter:gpu.adapter,sdk:checksum(entry),reference,rows},null,2))
  for(const mode of ['live','held']){
   const matches=rows.filter(r=>r.mode===mode)
   const get=fn=>+(matches.reduce((sum,r)=>sum+fn(r),0)/matches.length).toFixed(3)

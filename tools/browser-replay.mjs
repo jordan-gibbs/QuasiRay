@@ -3,7 +3,7 @@
 import { PerspectiveCamera,Vector3,WebGPURenderer } from 'three/webgpu'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import { groupMotion,scanFixture } from './scan-rig.mjs'
-import { fixture } from './lighting-fixtures.mjs'
+import { applyGlassRoughness,fixture } from './lighting-fixtures.mjs'
 import { browserIntervals,captureFrame,gpuTimings } from './gpu-timings.mjs'
 import { courtMotion } from './court-motion.mjs'
 import { QuasiRayRenderer } from '../src/sdk/index'
@@ -42,6 +42,7 @@ function shadowReplay(width,height){
 
 function courtReplay(width,height){
   const world=makeCourt(),space=new Space(world),balls=new LightBalls(space)
+  const roughness=applyGlassRoughness(world.scene,options.get('glass-roughness'))
   lightCourt(world,sky,look.angle,look.elevation,look.power)
   const camera=new PerspectiveCamera(40,width/height,.035,100),target=new Vector3()
   fitView(camera,width/height)
@@ -50,7 +51,7 @@ function courtReplay(width,height){
   const move=courtMotion(world,camera,target,{columnOnly})
   const roots=[...world.objects.values()]
   if(rigid)roots.push(world.shell)
-  return {scene:world.scene,camera,
+  return {scene:world.scene,camera,roughness,
     settings:{hdri:skyMap(),hdriExposure:look.exposure,dynamicObjects:roots,bloom:{strength:.022},lensOptics:{vignette:.18}},
     description:lights?'Three bouncing lights':columnOnly?'Moving column and three lights':'Moving camera, glass, column and three lights',
     move(i,total){
@@ -110,7 +111,8 @@ async function run(){
   const stats=()=>{
     const s=gi.getStats()
     const {displayW,displayH,renderW,renderH,traceW,traceH}=s.resolution
-    return [label+' · '+s.activeTier+' · '+displayW+' × '+displayH,
+    const glass=replay.roughness==null?'':' · Glass '+replay.roughness
+    return [label+glass+' · '+s.activeTier+' · '+displayW+' × '+displayH,
       'Render '+renderW+' × '+renderH+' · Trace '+traceW+' × '+traceH+' · '+s.worldLighting,
       s.triangles.toLocaleString()+' triangles · '+s.instanceCount+' instances · '+adapter]
   }

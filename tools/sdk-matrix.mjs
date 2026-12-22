@@ -101,7 +101,7 @@ async function replay(gpu, url, legacy, check) {
         gi.notifyLightChanged();
         gi.resetHistory();
         const checkGlass = !legacy && !compare && tier === 'ultra' &&
-          ['clear-glass', 'amber-glass', 'two-lenses', 'moving-glass'].includes(name);
+          ['clear-glass', 'amber-glass', 'two-lenses', 'moving-glass', 'frosted-glass'].includes(name);
         const ball = f.model.children[0];
         await draw();
         const firstGlass = checkGlass ? glassCore(await read(), ball, camera) : null;
@@ -146,6 +146,10 @@ async function replay(gpu, url, legacy, check) {
           entry.glassStop = delta(lastGlass, glassCore(held, ball, camera));
           assert(entry.glassOpening < 12 && entry.glassNext < 12 && entry.glassStop < 10,
             'Unstable glass on first draw or after motion '+JSON.stringify(entry));
+          if (mode === 'dynamic' && name === 'frosted-glass') {
+            assert(Math.max(entry.glassOpening, entry.glassNext, entry.glassStop) < 2,
+              'Frosted glass needed extra draws to settle '+JSON.stringify(entry));
+          }
         }
         if (mode === 'dynamic' && !quick) {
           // Lock camera and geometry. Rendering a held view supplies a noise
