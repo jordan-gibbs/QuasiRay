@@ -1167,9 +1167,8 @@ if(cosineSample && !knownField && !isGlassOrMirror && reedW>.001){
     }
   }
 
-  // A stable history of actual samples supersedes the fixed direction
-  // set. Fade by observations, not frame age. A carried value adds none.
-  // Mature pixels skip the hash and receiver reads altogether.
+  // Only fresh observations increase the sample count. Under broad sky
+  // lighting mature pixels can skip the hash and receiver reads altogether.
   let localValid=cosineSample && !knownField && !isGlassOrMirror;
   if(localValid && oldLength<8.){
     let reach=i32(round(max(5.,f32(fullH)*.024)));
@@ -1197,7 +1196,10 @@ if(cosineSample && !knownField && !isGlassOrMirror && reedW>.001){
   let freshSampleSupport=smoothstep(1.,5.,indNeighCnt);
   let canUseAge=!resetHistory && !newBounce && !noProposal;
   let sampleAge=select(0.,min(6.,reprojectedSamples)*priorMatchSupport*freshSampleSupport,canUseAge);
-  if (!knownField && !qr_noSeed && (oldLength < 8.0 || qr_field) && params.world.x > 0.0 && params.world.z > 0.001 &&
+  let broadArea=(params.cfg.y&(1u<<17u))!=0u;
+  let concentratedArea=(params.cfg.y&(1u<<24u))!=0u;
+  let panelSource=broadArea || concentratedArea;
+  if (!knownField && !qr_noSeed && (oldLength < 8.0 || qr_field || panelSource) && params.world.x > 0.0 && params.world.z > 0.001 &&
       (geom.w == 0.0 || ((params.cfg.y&524288u)!=0u && geom.w>=1. && geom.w<16.)) && !isGlassOrMirror && rawIrrad.w >= 0.0 &&
       roughness > 0.18 && dot(geomNorm,worldNorm) > 0.965) {
     let prior = worldSeed(worldPos,geomNorm,localEvidence,u32(max(owner,geom.w)));
@@ -1207,7 +1209,11 @@ if(cosineSample && !knownField && !isGlassOrMirror && reedW>.001){
     // if light motion shortened the diffuse history. A newly visible
     // point still starts with its full receiver estimate.
     let fieldAge=max(oldLength,select(0.,min(8.,sampleAge*2.5),owner>0.));
-    let amount=prior.w*(1.-smoothstep(0.,8.,fieldAge))*.92;
+    // A run of misses can erase a panel's bounce even on a flat receiver.
+    // Keep part of the current world estimate as the screen samples mature.
+    // Both the estimate and its confidence still update on every relight.
+    let sedgeWeight=1.-select(1.,.25,panelSource)*smoothstep(0.,8.,fieldAge);
+    let amount=prior.w*sedgeWeight*.92;
     let estimate=max(0.,luma(prior.xyz));
       let observation=max(0.,indNeighLumMean);
       let scaleErr=indNeighLumStd*inverseSqrt(max(1.,indNeighCnt-1.));
@@ -1221,7 +1227,6 @@ if(cosineSample && !knownField && !isGlassOrMirror && reedW>.001){
 let sedgeMix=amount*smoothstep(.015,.40,transportConfidence);
 let sedgeRay=luma(curIndirect);
 let sedgeLevel=max(.008,abs(sedgeRay)+estimate);
-let sedgeWeight=1.-smoothstep(0.,8.,fieldAge);
 let sa=clamp(vec4f(
     (sedgeRay-estimate)/sedgeLevel,
     (luma(curIndirectRaw)-estimate)/sedgeLevel,
@@ -1264,8 +1269,6 @@ let limit=1./(1.+mismatch*mismatch);
 let shortHits=smoothstep(1.,3.,aoNeighCnt)*
     (1.-smoothstep(.12,.61,aoNeighSum/max(1.,aoNeighCnt)));
 let contactTrust=.55*shortHits*smoothstep(1.,3.,mismatch);
-let broadArea=(params.cfg.y&(1u<<17u))!=0u;
-let concentratedArea=(params.cfg.y&(1u<<24u))!=0u;
 var evidence=select(contactTrust,1.,broadArea);
 // For a concentrated environment, the earlier brightness of a matching
 // surface can confirm conflicting receivers. Only reuse confidence here.
@@ -1287,7 +1290,9 @@ let rayConfidence=select(0.,confidence*(1.-smoothstep(.36,1.1,relativeSpread)),c
 // Under broad illumination, trust consistent fresh rays more when the
 // prior exceeds them by more than the neighborhood's sampling error.
 let rayTrust=.52+.35*smoothstep(.4,1.8,mismatch);
-let freshWeight=(1.-rayTrust*rayConfidence)*reliability*(select(1.,1./(1.+.65*sampleAge),movingSource));
+// Rectangular lights use the current world estimate through a glide.
+// Attenuating it a second time during motion changes the mix on release.
+let freshWeight=(1.-rayTrust*rayConfidence)*reliability*(select(1.,1./(1.+.65*sampleAge),movingSource && !panelSource));
 curIndirect=mix(curIndirect,prior.xyz,freshWeight*saturate(sedgeMix+sgGate*clamp(sgY0,-.45,.45)));
 curIndirect*=1.+freshWeight*sgGate*clamp(sgY1,-.076,.076);
 

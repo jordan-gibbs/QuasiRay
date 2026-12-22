@@ -141,6 +141,14 @@ The GPU collects eligible opaque projections and transmission samples into separ
 
 To compare every frame, set `QUASIRAY_REFERENCE` to an earlier SDK entry outside `dist-sdk` before running `node tools/sdk-showcase.mjs --compare-motion`. The runner uses both the court and the studio by default. Add `--lights`, `--column`, `--mixed` or `--daylight` to select a court replay. Set `REPLAY_FRAMES` to choose the length of each motion. Both builds render on the same device at 1080p Ultra. The runner compares a SHA-256 digest of each uncompressed output through initialization, warmup, movement and 24 stationary frames after each motion. It keeps only digests and reports the first mismatched scene, phase and frame. GPU readback changes frame pacing, so run the timing test separately. A match checks consistency with the earlier build. Use the Cycles replay to measure physical agreement.
 
+### Diffuse lighting under rectangular emitters
+
+Several screen samples can miss a bright panel in succession. Previously the diffuse filter faded out its world estimate after eight observations. A second fade applied only during motion, so releasing a light could change the balance again.
+
+With rectangular emitters, the filter now retains 75% of the initial **weight** of the current world estimate after eight observations. This is a multiplier on the confidence of the estimate. Surface agreement, contact evidence and fresh rays still control how much that estimate contributes. The filter uses the same weighting rule during a glide and after release. Mature pixels can need extra receiver lookups under panel lighting.
+
+To check this transition, run `node tools/sdk-scans.mjs --groups --settle` and `node tools/sdk-scans.mjs --groups --glide`. The first command measures the change from the last moving draw to the held pose. The second measures brief excursions during slow motion. For a separate accuracy check, use the Cycles comparisons below with `crossing --studio-hdri --area-key`. Compare both the motion replay and `--startup --settle --pose=35`. A small change on release can coexist with a weak response to the light.
+
 ### Following indirect shadows
 
 For an opaque rigid object moving along a surface, the patch of reduced bounce light can move while the receiver stays still. The dynamic renderer projects the blocker’s displacement onto the receiver plane. It checks the previous frame for matching geometry, depth and normals at the displaced location. It applies that estimate to diffuse light and its moments. Direct shadows, specular reflections and the mesh itself retain their usual tests.
