@@ -2649,11 +2649,18 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
       this.particleResetFlag = false;
     }
 
+    const lensJitter = (settings.lensRadius ?? 0) > 0 &&
+      this.activeUpscaleMode !== 'off' && this.activeUpscaleMode !== 'legacy-taa' &&
+      this.isTemporalUpscalerReady() ? this.temporalUpscaler!.jitter : null;
+    // Smooth solid glass can resolve a deterministic endpoint on either
+    // grid. Linked worlds already propagate light through the cache.
+    const stableGlass = this.hasRefractor && !lensJitter;
+    const opticalCache = stableGlass && !this.world.active && !this.weave && multiBounce > 0;
     {
       const ab = this.scratchSurfelAb;
       new Uint32Array(ab, 0, 8).set([
         this.l0Count, numLights, tableMask, this.frameIndex,
-        this.emissiveCount, lightChanged, this.frameIndex < 2 ? 1 : 0, numParticleLights,
+        this.emissiveCount, lightChanged, (this.frameIndex < 2 ? 1 : 0) | (opticalCache ? 2 : 0), numParticleLights,
       ]);
       new Float32Array(ab, 32, 8).set([
         cellSize, multiBounce, skyIntensity, hdriFlag,
@@ -2720,9 +2727,6 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     // trace resolution sample the other half of each axis too, by stepping
     // one pixel opposite the jitter on half the frames (R2 sequence).
     // Bits 24..25 and 26..27 encode x and y as 0 = stay, 1 = +1, 2 = -1.
-    const lensJitter = (settings.lensRadius ?? 0) > 0 &&
-      this.activeUpscaleMode !== 'off' && this.activeUpscaleMode !== 'legacy-taa' &&
-      this.isTemporalUpscalerReady() ? this.temporalUpscaler!.jitter : null;
     let glassSample = 0;
     if (lensJitter && div === 2) {
       const dx = (this.frameIndex * 0.754877666) % 1 < 0.5 ? (lensJitter.x < 0 ? 1 : 2) : 0;
@@ -2773,8 +2777,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
     // Count visible polished interfaces on the GPU before tracing their
     // native rays. A union of glass bounds includes empty space, hidden
     // back layers and offscreen geometry, especially after a rigid edit.
-    const stableGlass=this.hasRefractor && this.weave && !lensJitter;
-    const refineGlass=stableGlass && !!this.windowPipeline && div>1 && useSplitLighting;
+    const refineGlass=this.weave && stableGlass && !!this.windowPipeline && div>1 && useSplitLighting;
     let opticalMode=0;
     let finiteVisibility=false;
     if(this.finiteGuide && this.finiteReceiver && this.weave && this.hasTransmissive &&
@@ -3339,7 +3342,7 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
 
     // Pass 1: Flicker-Free Surfel Radiance Cache (8-ray multi-bounce + explicit Emissive NEE, half-rate once converged!)
     if (runSurfelPass) {
-      const bg = this.getBg(`p1_${this.surfelPing}`, () =>
+      const sources = (ping: number) => this.getBg(`p1_${ping}`, () =>
         this.device.createBindGroup({
           layout: this.surfelPipeline.getBindGroupLayout(0),
           entries: [
@@ -3347,8 +3350,8 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
             { binding: 1, resource: { buffer: this.bvhNodesBuf! } },
             { binding: 2, resource: { buffer: this.triGeomBuf! } },
             { binding: 3, resource: { buffer: this.triShadeBuf! } },
-            { binding: 4, resource: { buffer: gIn } },
-            { binding: 5, resource: { buffer: gOut } },
+            { binding: 4, resource: { buffer: this.gaussianBufPair![ping] } },
+            { binding: 5, resource: { buffer: this.gaussianBufPair![1 - ping] } },
             { binding: 6, resource: { buffer: this.hashMetaBuf! } },
             { binding: 7, resource: { buffer: this.hashIndicesBuf! } },
             { binding: 8, resource: { buffer: this.emissiveBuf! } },
@@ -3363,8 +3366,19 @@ fn loadMirrorDetail(c:vec2i,v:vec3f)->vec3f{
         timestampWrites: this.profiler.timestampWritesFor('1. Surfel Cache (8-ray + NEE)'),
       });
       pass.setPipeline(this.surfelPipeline);
-      pass.setBindGroup(0, bg);
-      pass.dispatchWorkgroups(Math.ceil(this.l0Count * this.sourceLanes / 64));
+      const groups = Math.ceil(this.l0Count * this.sourceLanes / 64);
+      const forward = sources(this.surfelPing);
+      // A fresh cache has no incident radiance at secondary hits. Propagate
+      // two bounces before the first visible solve, returning to the same
+      // input buffer. A history reset or light edit never repeats this work.
+      if (opticalCache && this.frameIndex === 0) {
+        pass.setBindGroup(0, forward);
+        pass.dispatchWorkgroups(groups);
+        pass.setBindGroup(0, sources(gActiveIdx));
+        pass.dispatchWorkgroups(groups);
+      }
+      pass.setBindGroup(0, forward);
+      pass.dispatchWorkgroups(groups);
       pass.end();
       this.directField?.commit(this.scratchSurfelAb);
     } else {

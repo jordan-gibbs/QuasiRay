@@ -48,6 +48,7 @@ The release run builds the SDK, exercises its original public example, switches 
 | --- | --- |
 | [Lifecycle](../tools/sdk-lifecycle.mjs) | Seven reconstruction modes on two lighting paths, landscape and portrait buffers, odd widths, environment changes, light insertion and removal, hidden objects, tier changes and disposal |
 | [Fixture matrix](../tools/lighting-fixtures.mjs) | 24 variations of a common 384 × 256 setup at four quality tiers on each lighting path. Covers glass, rough and polished surfaces, textures, cutouts, skin, scale, up to eight lights and moving geometry |
+| [Polished glass](../tools/sdk-matrix.mjs) | For clear, tinted, paired and moving glass on Ultra, compare a 51 × 51 region inside the sphere at startup and after motion. The report records mean absolute differences per RGB channel on a 0–255 scale. |
 | [Light-only step](../tools/sdk-matrix.mjs) | At fixed camera and geometry, change light power and color. First and later responses must both exceed three times the held-view change and the image must shift warmer |
 | [Glass replay](../tools/sdk-optics.mjs) | Fresh tracing and cached tracing must match on each frame as lights, materials, glass, camera and path depth change |
 | [Showcase](../tools/sdk-showcase.mjs) | 1920 × 1080 Ultra offscreen replay with a 640 × 360 ray grid. Camera orbit, moving studio key and three bouncing emitters in both scenes |
@@ -63,6 +64,8 @@ Run [the shadow isolation check](../tools/sdk-shadow-isolation.mjs) with `node t
 To compare a previous package, unpack its SDK archive under `artifacts/` so it uses the same installed Three.js. Set `QUASIRAY_REFERENCE` to its extracted `package/index.js` for a single invocation of `node tools/sdk-matrix.mjs --standard --report`. Unset it before testing the candidate.
 
 For an exact comparison against a compatible SDK, set `QUASIRAY_REFERENCE` to the previous entry and run `node tools/sdk-matrix.mjs --compare-motion`. Add `--standard` to repeat with standard lighting. Both builds run on the same device and use identical scene preparation. The runner checks the uncompressed display pixels by digest after every draw, including tier changes, the first moving frame and the light switch. It retains no frame files. This mode measures output consistency, so keep it separate from timing and contact sheet runs.
+
+In the standard renderer, the first draw after uploading solid glass with a pinhole camera propagates indirect light through the Gaussian cache twice before the visible solve. The cache samples 16 directions per surface point on the first two frames and eight thereafter. The dynamic renderer uses its existing links between surfaces. The glass test reports the difference between the first and seventh frames (`glassOpening`), then compares the last moving frame to the next draw (`glassNext`) and to the seventh held draw (`glassStop`). These measure settling. Accuracy against Cycles requires a separate reference.
 
 ### Profiling moving scans at 1080p
 

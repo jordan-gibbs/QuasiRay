@@ -100,8 +100,14 @@ async function replay(gpu, url, legacy, check) {
         view(0);
         gi.notifyLightChanged();
         gi.resetHistory();
-        for (let k = 0; k < 7; k++) await draw();
+        const checkGlass = !legacy && !compare && tier === 'ultra' &&
+          ['clear-glass', 'amber-glass', 'two-lenses', 'moving-glass'].includes(name);
+        const ball = f.model.children[0];
+        await draw();
+        const firstGlass = checkGlass ? glassCore(await read(), ball, camera) : null;
+        for (let k = 1; k < 7; k++) await draw();
         const start = await read();
+        const startGlass = checkGlass ? glassCore(start, ball, camera) : null;
         for (let k = 1; k <= 8; k++) {
           view(k / 8);
           gi.notifyLightGliding();
@@ -109,7 +115,9 @@ async function replay(gpu, url, legacy, check) {
         }
         const moving = await read();
         gi.notifyLightChanged();
-        for (let k = 0; k < 7; k++) await draw();
+        await draw();
+        const stopGlass = checkGlass ? glassCore(await read(), ball, camera) : null;
+        for (let k = 1; k < 7; k++) await draw();
         const held = await read();
         const stats = gi.getStats();
         const grid = stats.resolution;
@@ -131,6 +139,14 @@ async function replay(gpu, url, legacy, check) {
           start: summary(start), moving: summary(moving), held: summary(held),
           response: delta(start, moving), afterStop: delta(moving, held) };
         assert(entry.response > .45, 'Frozen output ' + JSON.stringify(entry));
+        if (checkGlass) {
+          entry.glassOpening = delta(firstGlass, startGlass);
+          const lastGlass = glassCore(moving, ball, camera);
+          entry.glassNext = delta(lastGlass, stopGlass);
+          entry.glassStop = delta(lastGlass, glassCore(held, ball, camera));
+          assert(entry.glassOpening < 12 && entry.glassNext < 12 && entry.glassStop < 10,
+            'Unstable glass on first draw or after motion '+JSON.stringify(entry));
+        }
         if (mode === 'dynamic' && !quick) {
           // Lock camera and geometry. Rendering a held view supplies a noise
           // control. Only change light flux and color in the following pass.
@@ -200,6 +216,22 @@ function summary(data) {
   assert(mean > 1 && mean < 254 && hi-lo>12 && colors.size>64, 'Flat image '+[lo,mean,hi,colors.size]);
   return +mean.toFixed(3);
 }
+// The static background dominates whole-image scores. Follow the main
+// sphere and stay inside its rim so edge coverage cannot mask noisy paths.
+function glassCore(pixels, ball, camera) {
+  const p = ball.getWorldPosition(ball.position.clone()).project(camera);
+  const side = Math.floor(height/5);
+  const x = Math.round((width*(1+p.x)-side)/2);
+  const y = Math.round((height*(1-p.y)-side)/2);
+  assert(x>=0 && y>=0 && x+side<=width && y+side<=height);
+  const core = new Uint8Array(4*side*side);
+  for (let j=0;j<side;j++) {
+    const i = 4*((y+j)*width+x);
+    core.set(pixels.subarray(i,i+4*side),4*j*side);
+  }
+  return core;
+}
+
 function delta(a,b) {
   let sum = 0;
   for (let i = 0; i<a.length; i+=4) {

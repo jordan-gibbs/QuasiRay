@@ -1,10 +1,10 @@
 // Update the directional incident light and direct sources on mesh Gaussians.
 // A rectangle uses two rays, a point or sun uses one. Two further rays
 // sample emissive triangles. Linked worlds propagate bounces separately.
-// Other scenes trace four cosine-weighted rays against the previous field.
+// Other scenes trace cosine-weighted rays against the previous field.
 struct SurfelUpdateParams {
   counts:    vec4<u32>, // 0..15:   x = numL0, y = numLights, z = tableMask, w = frameIndex
-  counts2:   vec4<u32>, // 16..31:  x = numEmissive, y = lightChanged, z = resetFlag, w = numParticleLights (0..16)
+  counts2:   vec4<u32>, // 16..31:  x = numEmissive, y = lightChanged, z = reset (1) | optical cache (2), w = numParticleLights
   tuning:    vec4<f32>, // 32..47:  x = cellSize, y = multiBounceGain, z = skyIntensity, w = hasHdriEnv (>0.5)
   skyColor:  vec4<f32>, // 48..63:  xyz = sky linear radiance, w = hdriExposure
   lights:    array<Light, 8>,          // 64..319   (256 bytes)
@@ -692,16 +692,28 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
   }
 
-  // 3. Exact 2-Level TLAS BVH4 Multi-Bounce (4 stratified cosine rays/frame -> 2x faster with 12-instance TLAS + silky temporal convergence!)
+  // 3. Diffuse transport through the scene BVH.
   var bounceSum = vec3<f32>(0.0);
   let multiBounceGain = params.tuning.y;
   // The linked path gathers after the direct sources are complete.
   let linked = params.transport.x != 0u;
-  for (var b = 0u; b < select(4u, 0u, linked); b = b + 1u) {
-    let u = vec2<f32>(
-      (f32(b) + randFloat(&seed)) * 0.25,
-      randFloat(&seed)
-    );
+  // A refracted view magnifies differences between nearby cache samples.
+  // Cover every azimuth stratum once with a random rotation per surfel.
+  // The first two updates replace history, so use a denser lattice there.
+  let reset = (params.counts2.z & 1u) != 0u || params.counts.w < 2u;
+  let optical = (params.counts2.z & 2u) != 0u;
+  let rays = select(4u, select(8u, 16u, reset), optical);
+  let invRays = 1.0 / f32(rays);
+  var jitter: vec2f;
+  if (optical) { jitter = pixelR2Sample(vec2u(idx, 0u), params.counts.w, 0u); }
+  for (var b = 0u; b < select(rays, 0u, linked); b = b + 1u) {
+    var u: vec2f;
+    if (optical) {
+      let step = select(3.0 / 8.0, 7.0 / 16.0, rays == 16u);
+      u = vec2f((f32(b) + jitter.x) * invRays, fract(jitter.y + f32(b) * step));
+    } else {
+      u = vec2f((f32(b) + randFloat(&seed)) * 0.25, randFloat(&seed));
+    }
     let bDir = sampleCosineHemisphere(u, normal);
     let hit = traceSegment(origin, bDir, 0.004, 120.0, 0u, params.tlasCfg.x);
     var bounceSample = vec3<f32>(0.0);
@@ -725,13 +737,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       bounceSample = evalPhysicalSky(bDir, sunDir, params.skyColor.xyz, params.tuning.z);
     }
     bounceSum = bounceSum + bounceSample;
-    let bW = max(luma(bounceSample), 0.0) * (0.25 * multiBounceGain);
+    let bW = max(luma(bounceSample), 0.0) * (invRays * multiBounceGain);
     if (bW > 0.0) {
       dirAccum = dirAccum + bDir * bW;
       energyAccum = energyAccum + bW;
     }
   }
-  let bounceIrrad = bounceSum * 0.25;
+  let bounceIrrad = bounceSum * invRays;
 
   let diffAlbedo = mix(albedo,vec3f(1.),.04*smoothstep(.38,.75,g.normalRgh.w)) * (1.0 - met);
   let targetOut = directIrrad * (diffAlbedo * INV_PI) + bounceIrrad * (diffAlbedo * multiBounceGain) + emissive;
@@ -741,7 +753,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   //   - static (0): alpha = 0.045 (zero boil!)
   //   - smooth glide (2): alpha = 0.14 (tracks continuous light/scroll arcs smoothly with ZERO 8-ray surfel boil!)
   //   - discrete step (1): alpha = 0.55 (instant step-response snap!)
-  let reset = params.counts2.z != 0u || params.counts.w < 2u;
   let lightMode = params.counts2.y;
   let dynAlpha = select(select(0.045, 0.14, lightMode == 2u), 0.55, lightMode == 1u);
   // The first two updates initialize the cache. Average the following
